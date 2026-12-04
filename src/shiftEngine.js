@@ -144,32 +144,106 @@ function calculateOvertimeHours(extraMinutes, isFullDayEligible = true, options 
 }
 
 /**
+ * Normalizes all shift policy fields and feature toggles into a single consistent structure
+ * used across monthly context evaluation, check-in/check-out evaluation, and daily summaries.
+ *
+ * Rule Evaluation Priority Order:
+ *   1. Morning Grace Period Rules
+ *   2. Short Leave Conditions & Rules
+ *   3. Half Day & Full Day Calculation Rules
+ *   4. Overtime (OT) Calculation Rules
+ */
+function normalizeShiftRules(shift = {}) {
+  const s = shift || {};
+  const isFlagEnabled = (val, defaultVal = true) => {
+    if (val === undefined || val === null) return defaultVal;
+    return val !== 0 && val !== '0' && val !== false && val !== 'false';
+  };
+
+  const startTime = s.start_time || s.shift_start || '08:30';
+  const endTime = s.end_time || s.shift_end || '16:15';
+  const shiftStartMins = timeToMinutes(startTime);
+  const shiftEndMins = timeToMinutes(endTime);
+
+  const graceMins = parseInt(s.grace_period_mins, 10) || 30;
+  const maxMonthlyGraceDays = parseInt(s.monthly_grace_days, 10) || 2;
+  const maxMonthlyShortLeaves = parseInt(s.monthly_short_leaves, 10) || 2;
+
+  const mShortStartMins = timeToMinutes(s.morning_short_leave_start || '09:00');
+  const mShortEndMins = timeToMinutes(s.morning_short_leave_end || '10:00');
+  const eShortStartMins = timeToMinutes(s.evening_short_leave_start || '14:45');
+  const eShortEndMins = timeToMinutes(s.evening_short_leave_end || endTime);
+
+  const halfDayHours = parseFloat(s.half_day_hours) || 3.5;
+  const lateHalfDayHours = parseFloat(s.late_half_day_hours) || 4.0;
+  const standardHalfDayEndMins = shiftStartMins + Math.round(halfDayHours * 60);
+  const lateHalfDayDurationMins = Math.round(lateHalfDayHours * 60);
+  const lateHalfDayBaseMins = shiftStartMins + lateHalfDayDurationMins;
+
+  const otMinMins = parseInt(s.ot_min_mins, 10) || 60;
+  const otStepMins = parseInt(s.ot_step_mins, 10) || 15;
+
+  return {
+    startTime,
+    endTime,
+    shiftStartMins,
+    shiftEndMins,
+    // Priority 1: Morning Grace Period Rules
+    isMorningGraceEnabled: isFlagEnabled(s.enable_morning_grace, true),
+    graceMins,
+    maxMonthlyGraceDays,
+    // Priority 2: Short Leave Conditions & Rules
+    isShortLeaveEnabled: isFlagEnabled(s.enable_short_leave, true),
+    maxMonthlyShortLeaves,
+    mShortStartMins,
+    mShortEndMins,
+    eShortStartMins,
+    eShortEndMins,
+    disallowGraceAndShortLeaveSameDay: isFlagEnabled(s.disallow_grace_and_short_leave_same_day, true),
+    // Priority 3: Half Day & Full Day Calculation Rules
+    isHalfDayCalcEnabled: isFlagEnabled(s.enable_half_day_calc, true),
+    requireLateCover: isFlagEnabled(s.late_cover_end, true),
+    halfDayHours,
+    lateHalfDayHours,
+    standardHalfDayEndMins,
+    lateHalfDayDurationMins,
+    lateHalfDayBaseMins,
+    // Priority 4: Overtime (OT) Calculation Rules
+    isOvertimeEnabled: isFlagEnabled(s.enable_overtime, true),
+    otMinMins,
+    otStepMins,
+    workDays: s.work_days || '1,2,3,4,5'
+  };
+}
+
+/**
  * Evaluates punch punctuality against the assigned shift schedule.
  *
- * Policy Rules:
- * 1. Morning Grace Period:
- *    - Allowed only at start of day (arrival 08:30 - 09:00).
- *    - Max 2 days per calendar month.
- *    - Cannot be combined with Evening Short Leave on the same day.
+ * Strict Rule Evaluation Priority Order:
+ * 1. Morning Grace Period Rules:
+ *    - Allowed only at start of day (arrival within shift_start + grace_period_mins).
+ *    - Max N days per calendar month (monthly_grace_days).
+ *    - When granted, arrival is excused (no late covering required).
+ *    - If disallow_grace_and_short_leave_same_day is enabled, blocks Evening Short Leave on the same day.
+ *    - If monthly Grace quota is exhausted, falls through to Priority 2 (Short Leave) if arrival is within Short Leave window.
  *
- * 2. Short Leave Policy (Max 2 days per month):
- *    - Morning Short Leave: Arrival between 09:00 and 10:00.
- *      - If departs after 16:15 -> Full Day (Short Leave). NOT eligible for OT.
- *      - If departs after working 4 hours -> Half Day. NOT eligible for OT.
- *    - Arrival after 10:00:
- *      - Covers 4 hours -> Half Day (4h Covered). NOT eligible for OT.
- *    - Evening Short Leave: Departure between 14:45 and 16:15.
- *      - Allowed ONLY if arrived on time (<= 08:30) and did NOT use Morning Grace today.
- *      - Qualifies as Full Day (Short Leave Evening). NOT eligible for OT.
+ * 2. Short Leave Conditions & Rules:
+ *    - Morning Short Leave: Arrival within [morning_short_leave_start, morning_short_leave_end] (if not already handled by Priority 1 Grace).
+ *      - Departs >= shift end -> Full Day (Short Leave). NOT eligible for OT.
+ *      - Departs after covering late_half_day_hours (e.g. 4h) -> Half Day (Short Leave). NOT eligible for OT.
+ *    - Evening Short Leave: Departure within [evening_short_leave_start, min(evening_short_leave_end, shift_end)).
+ *      - Allowed when arrived on time (<= shift_start), or with Morning Grace only if same-day combination is permitted.
+ *      - Mutually exclusive with Morning Short Leave. Qualifies as Full Day (Short Leave Evening). NOT eligible for OT.
  *
- * 3. Regular Half Day & Full Day:
- *    - On-Time (<= 08:30): Half Day = 12:00, Full Day = 16:15.
- *    - Late (> 08:30): Half Day = 12:30 + Late Time, Full Day = 16:15 + Late Time.
+ * 3. Half Day & Full Day Calculation Rules:
+ *    - Arrival after morning_short_leave_end (when Short Leave cutoff applies):
+ *      - Covers late_half_day_hours (e.g. 4h) -> Half Day (4h Covered). NOT eligible for OT.
+ *    - On-Time or Grace-Excused: Half Day = shift_start + half_day_hours, Full Day = shift_end.
+ *    - Late (with late_cover_end): Half Day = shift_start + late_half_day_hours + late_mins, Full Day = shift_end + late_mins.
  *
- * 4. OT (Overtime) Calculation:
- *    - Short Leave Days & Half Days are NOT allowed for OT Calculation (OT = 0).
- *    - Starts after the first hour (60m) beyond required Full Day departure.
- *    - Adds each 15 minutes (1.0H, 1.25H, 1.5H, 1.75H, 2.0H, etc.).
+ * 4. Overtime (OT) Calculation Rules:
+ *    - Evaluated ONLY after Full Day is satisfied and NO Short Leave / Half Day applies.
+ *    - Starts after ot_min_mins (default 60m) beyond required Full Day departure, adding in ot_step_mins (default 15m) increments.
  *
  * @param {string} punchTimeStr - 'YYYY-MM-DD HH:MM:SS'
  * @param {Object} shift - Shift configuration object
@@ -187,20 +261,30 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
   const firstMins = context.firstMins !== undefined ? context.firstMins : punchMins;
   const isExplicitCheckOut = (punchState === 1 || punchState === 5);
 
-  const isMorningGraceEnabled = shift.enable_morning_grace !== 0 && shift.enable_morning_grace !== '0' && shift.enable_morning_grace !== false;
-  const isShortLeaveEnabled = shift.enable_short_leave !== 0 && shift.enable_short_leave !== '0' && shift.enable_short_leave !== false;
-  const isHalfDayCalcEnabled = shift.enable_half_day_calc !== 0 && shift.enable_half_day_calc !== '0' && shift.enable_half_day_calc !== false;
-  const isOvertimeEnabled = shift.enable_overtime !== 0 && shift.enable_overtime !== '0' && shift.enable_overtime !== false;
-
-  const shiftStartMins = timeToMinutes(shift.start_time || '08:30');
-  const shiftEndMins = timeToMinutes(shift.end_time || '16:15');
-  const graceMins = parseInt(shift.grace_period_mins, 10) || 30;
-  const maxMonthlyGraceDays = parseInt(shift.monthly_grace_days, 10) || 2;
-  const maxMonthlyShortLeaves = parseInt(shift.monthly_short_leaves, 10) || 2;
-  const halfDayHours = parseFloat(shift.half_day_hours) || 3.5;
-  const lateHalfDayHours = parseFloat(shift.late_half_day_hours) || 4.0;
-  const standardHalfDayEndMins = shiftStartMins + Math.round(halfDayHours * 60); // 08:30 + 3.5h = 12:00
-  const lateHalfDayBaseMins = shiftStartMins + Math.round(lateHalfDayHours * 60); // 08:30 + 4.0h = 12:30
+  const rules = normalizeShiftRules(shift);
+  const {
+    shiftStartMins,
+    shiftEndMins,
+    isMorningGraceEnabled,
+    graceMins,
+    maxMonthlyGraceDays,
+    isShortLeaveEnabled,
+    maxMonthlyShortLeaves,
+    mShortStartMins,
+    mShortEndMins,
+    eShortStartMins,
+    eShortEndMins,
+    disallowGraceAndShortLeaveSameDay,
+    isHalfDayCalcEnabled,
+    requireLateCover,
+    lateHalfDayHours,
+    standardHalfDayEndMins,
+    lateHalfDayDurationMins,
+    lateHalfDayBaseMins,
+    isOvertimeEnabled,
+    otMinMins,
+    otStepMins
+  } = rules;
 
   // ----------------------------------------------------
   // Determine punch role in the daily schedule:
@@ -235,7 +319,7 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
     let otHours = 0;
     if (isOvertimeEnabled && punchRole === 'CHECK_OUT' && punchMins > firstMins) {
       const workedMins = punchMins - firstMins;
-      otHours = calculateOvertimeHours(workedMins, true, { minOtMins: 60, otStepMins: 15 });
+      otHours = calculateOvertimeHours(workedMins, true, { minOtMins: otMinMins, otStepMins });
     }
 
     if (dayClassification.type === 'HOLIDAY') {
@@ -296,62 +380,41 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
     };
   }
 
-  const mShortStartMins = timeToMinutes(shift.morning_short_leave_start || '09:00');
-  const mShortEndMins = timeToMinutes(shift.morning_short_leave_end || '10:00');
-  const eShortStartMins = timeToMinutes(shift.evening_short_leave_start || '14:45');
-  const eShortEndMins = timeToMinutes(shift.evening_short_leave_end || '16:15');
-
+  const isMorningGraceUsed = isMorningGraceEnabled && !!context.isMorningGraceUsed;
+  const isEveningGraceUsed = isMorningGraceEnabled && !!context.isEveningGraceUsed;
   const isMorningShortLeaveUsed = isShortLeaveEnabled && !!context.isMorningShortLeave;
   const isEveningShortLeaveUsed = isShortLeaveEnabled && !!context.isEveningShortLeave;
-  const isMorningGraceUsed = isMorningGraceEnabled && !!context.isMorningGraceUsed;
   const morningLateMins = Math.max(0, parseInt(context.morningLateMinutes, 10) || 0);
 
   // ----------------------------------------------------
   // Check-Out Evaluation (Last punch of the day)
+  // Strict Order: Priority 1 (Grace) -> Priority 2 (Short Leave) -> Priority 3 (Half/Full Day) -> Priority 4 (OT)
   // ----------------------------------------------------
   if (punchRole === 'CHECK_OUT') {
-    // If Half Day / Custom calculation is DISABLED -> standard simple departure
-    if (!isHalfDayCalcEnabled) {
-      if (punchMins >= shiftEndMins) {
-        let otHours = 0;
-        if (isOvertimeEnabled) {
-          const extraMins = punchMins - shiftEndMins;
-          otHours = calculateOvertimeHours(extraMins, true, {
-            minOtMins: parseInt(shift.ot_min_mins, 10) || 60,
-            otStepMins: parseInt(shift.ot_step_mins, 10) || 15
-          });
-        }
-        const baseLabel = 'Full Day Completed';
-        const displayLabel = otHours > 0 ? `${baseLabel} (+${otHours}H OT)` : baseLabel;
-        return {
-          status: 'ON_TIME',
-          label: displayLabel,
-          baseLabel,
-          role: 'CHECK_OUT',
-          roleLabel: 'Check-Out',
-          roleBadge: 'badge-out',
-          otHours,
-          badgeClass: 'badge-on-time',
-          icon: '✓'
-        };
-      }
-      const earlyMins = Math.max(1, shiftEndMins - punchMins);
+    // ----------------------------------------------------
+    // PRIORITY 1: Evening Grace Period Sign-Off (LT - Grace)
+    // Allows signing off early in the evening window (up to monthly_grace_days) as Full Day
+    // without consuming Short Leave (SL) or incurring a Half Day (HD) penalty.
+    // ----------------------------------------------------
+    if (isMorningGraceEnabled && isEveningGraceUsed && punchMins >= eShortStartMins && punchMins <= eShortEndMins && punchMins < shiftEndMins) {
+      const graceOrd = parseInt(context.graceOrdinal, 10) || 1;
       return {
-        status: 'EARLY_OUT',
-        label: `Early Out (${earlyMins}m)`,
-        earlyMinutes: earlyMins,
+        status: 'ON_TIME_GRACE',
+        label: `Full Day (Grace Used ${graceOrd}/${maxMonthlyGraceDays})`,
+        graceOrdinal: graceOrd,
         role: 'CHECK_OUT',
         roleLabel: 'Check-Out',
         roleBadge: 'badge-out',
         otHours: 0,
-        badgeClass: 'badge-early-out',
-        icon: '⏰'
+        badgeClass: 'badge-on-time',
+        icon: '✓'
       };
     }
 
     // ----------------------------------------------------
-    // 1. Special Case: Morning Short Leave used today (Arrived 09:00 - 10:00) -> NO OT
+    // PRIORITY 2: Short Leave Conditions & Rules (evaluated BEFORE Half/Full Day & OT)
     // ----------------------------------------------------
+    // 2a. Morning Short Leave used today -> NO OT (Priority 4 disabled)
     if (isShortLeaveEnabled && isMorningShortLeaveUsed) {
       if (punchMins >= shiftEndMins) {
         return {
@@ -365,7 +428,7 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
           icon: '✓'
         };
       }
-      if (punchMins >= firstMins + 240) { // Covered 4 hours
+      if (isHalfDayCalcEnabled && punchMins >= firstMins + lateHalfDayDurationMins) {
         return {
           status: 'HALF_DAY',
           label: 'Half Day (Short Leave)',
@@ -377,7 +440,8 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
           icon: '🌓'
         };
       }
-      const shortMins = (firstMins + 240) - punchMins;
+      const targetMins = isHalfDayCalcEnabled ? (firstMins + lateHalfDayDurationMins) : shiftEndMins;
+      const shortMins = Math.max(1, targetMins - punchMins);
       return {
         status: 'EARLY_OUT',
         label: `Early Out (${shortMins}m)`,
@@ -391,11 +455,15 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
       };
     }
 
-    // ----------------------------------------------------
-    // 2. Special Case: Evening Short Leave used today (Departed 14:45 - 16:15, Arrived <= 08:30) -> NO OT
-    // Strict Mutual Exclusion: Only ONE Short Leave per day (Morning OR Evening, never both)
-    // ----------------------------------------------------
-    if (isShortLeaveEnabled && isEveningShortLeaveUsed && !isMorningShortLeaveUsed && !isMorningGraceUsed && punchMins >= eShortStartMins && punchMins < shiftEndMins) {
+    // 2b. Evening Short Leave used today -> NO OT (Priority 4 disabled)
+    // Strict Mutual Exclusion with Morning Short Leave, and with Morning Grace if configured.
+    // Supports both on-time arrivals (eShortStartMins <= out < shiftEndMins) and late arrivals whose late time
+    // is covered into the Evening Short Leave window (eShortStartMins + lateMins <= out < shiftEndMins + lateMins).
+    const eveningShortLeavePermitted = !isMorningShortLeaveUsed && (!disallowGraceAndShortLeaveSameDay || !isMorningGraceUsed);
+    const effectiveLateForSl = (isMorningGraceUsed || !requireLateCover) ? 0 : morningLateMins;
+    const requiredEveningSlMin = eShortStartMins + effectiveLateForSl;
+    const requiredFullDayEndForSl = shiftEndMins + effectiveLateForSl;
+    if (isShortLeaveEnabled && isEveningShortLeaveUsed && eveningShortLeavePermitted && punchMins >= requiredEveningSlMin && punchMins < requiredFullDayEndForSl) {
       return {
         status: 'ON_TIME_SHORT_LEAVE',
         label: 'Full Day (Short Leave Evening)',
@@ -409,23 +477,39 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
     }
 
     // ----------------------------------------------------
-    // 3. Special Case: Arrived after 10:00 -> Can cover 4 hours for Half Day -> NO OT
+    // PRIORITY 3: Half Day & Full Day Calculation Rules
+    // (incorporating Priority 1 Morning Grace excuse when isMorningGraceUsed === true)
     // ----------------------------------------------------
-    if (isShortLeaveEnabled && firstMins > mShortEndMins) {
-      const required4hMins = firstMins + 240;
-      if (punchMins >= required4hMins) {
+    const effectiveMorningLateMins = (isMorningGraceUsed || !requireLateCover) ? 0 : morningLateMins;
+    const requiredFullDayEndMins = shiftEndMins + effectiveMorningLateMins;
+
+    // 3a. If Half Day calculation is DISABLED -> simple Full Day check + Priority 4 OT
+    if (!isHalfDayCalcEnabled) {
+      if (punchMins >= requiredFullDayEndMins) {
+        const baseLabel = effectiveMorningLateMins > 0
+          ? 'Full Day (Late Covered)'
+          : 'Full Day Completed';
+
+        // PRIORITY 4: Overtime (OT) Calculation Rules
+        let otHours = 0;
+        if (isOvertimeEnabled) {
+          const extraMins = punchMins - requiredFullDayEndMins;
+          otHours = calculateOvertimeHours(extraMins, true, { minOtMins: otMinMins, otStepMins });
+        }
+        const displayLabel = otHours > 0 ? `${baseLabel} (+${otHours}H OT)` : baseLabel;
         return {
-          status: 'HALF_DAY',
-          label: 'Half Day (4h Covered)',
+          status: 'ON_TIME',
+          label: displayLabel,
+          baseLabel,
           role: 'CHECK_OUT',
           roleLabel: 'Check-Out',
           roleBadge: 'badge-out',
-          otHours: 0,
-          badgeClass: 'badge-half-day',
-          icon: '🌓'
+          otHours,
+          badgeClass: 'badge-on-time',
+          icon: '✓'
         };
       }
-      const earlyMins = required4hMins - punchMins;
+      const earlyMins = Math.max(1, requiredFullDayEndMins - punchMins);
       return {
         status: 'EARLY_OUT',
         label: `Early Out (${earlyMins}m)`,
@@ -439,31 +523,51 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
       };
     }
 
-    // ----------------------------------------------------
-    // 4. Standard Full Day & Half Day Target Calculation
-    // ----------------------------------------------------
-    const requireLateCover = shift.late_cover_end !== 0 && shift.late_cover_end !== '0';
-    const effectiveMorningLateMins = requireLateCover ? morningLateMins : 0;
+    // 3b. Arrival after Morning Short Leave cutoff (e.g. > 10:00) -> Can cover late_half_day_hours for Half Day -> NO OT
+    if (isShortLeaveEnabled && !isMorningGraceUsed && firstMins > mShortEndMins) {
+      const requiredHalfMins = firstMins + lateHalfDayDurationMins;
+      if (punchMins >= requiredHalfMins) {
+        return {
+          status: 'HALF_DAY',
+          label: `Half Day (${lateHalfDayHours}h Covered)`,
+          role: 'CHECK_OUT',
+          roleLabel: 'Check-Out',
+          roleBadge: 'badge-out',
+          otHours: 0,
+          badgeClass: 'badge-half-day',
+          icon: '🌓'
+        };
+      }
+      const earlyMins = Math.max(1, requiredHalfMins - punchMins);
+      return {
+        status: 'EARLY_OUT',
+        label: `Early Out (${earlyMins}m)`,
+        earlyMinutes: earlyMins,
+        role: 'CHECK_OUT',
+        roleLabel: 'Check-Out',
+        roleBadge: 'badge-out',
+        otHours: 0,
+        badgeClass: 'badge-early-out',
+        icon: '⏰'
+      };
+    }
 
-    const requiredFullDayEndMins = shiftEndMins + effectiveMorningLateMins;
-    const requiredHalfDayEndMins = effectiveMorningLateMins > 0 
-      ? (lateHalfDayBaseMins + effectiveMorningLateMins) 
+    // 3c. Standard Full Day & Half Day Target Calculation
+    const requiredHalfDayEndMins = effectiveMorningLateMins > 0
+      ? (lateHalfDayBaseMins + effectiveMorningLateMins)
       : standardHalfDayEndMins;
 
     // Full Day
     if (punchMins >= requiredFullDayEndMins) {
-      const baseLabel = effectiveMorningLateMins > 0 
-        ? 'Full Day (Late Covered)' 
+      const baseLabel = effectiveMorningLateMins > 0
+        ? 'Full Day (Late Covered)'
         : 'Full Day Completed';
 
-      // OT Calculation:
+      // PRIORITY 4: Overtime (OT) Calculation Rules (only after Full Day is met & no Short Leave)
       let otHours = 0;
       if (isOvertimeEnabled && !isMorningShortLeaveUsed && !isEveningShortLeaveUsed) {
         const extraMins = punchMins - requiredFullDayEndMins;
-        otHours = calculateOvertimeHours(extraMins, true, {
-          minOtMins: parseInt(shift.ot_min_mins, 10) || 60,
-          otStepMins: parseInt(shift.ot_step_mins, 10) || 15
-        });
+        otHours = calculateOvertimeHours(extraMins, true, { minOtMins: otMinMins, otStepMins });
       }
 
       const displayLabel = otHours > 0 ? `${baseLabel} (+${otHours}H OT)` : baseLabel;
@@ -481,10 +585,10 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
       };
     }
 
-    // Half Day -> NO OT
+    // Half Day -> NO OT (Priority 4 disabled on Half Days)
     if (punchMins >= requiredHalfDayEndMins) {
-      const label = effectiveMorningLateMins > 0 
-        ? 'Half Day (Late Covered)' 
+      const label = effectiveMorningLateMins > 0
+        ? 'Half Day (Late Covered)'
         : 'Half Day Completed';
       return {
         status: 'HALF_DAY',
@@ -498,7 +602,7 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
       };
     }
 
-    // Early Out
+    // Early Out -> NO OT
     const targetMins = (punchMins >= standardHalfDayEndMins && punchMins < requiredHalfDayEndMins)
       ? requiredHalfDayEndMins
       : requiredFullDayEndMins;
@@ -518,6 +622,7 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
 
   // ----------------------------------------------------
   // Morning Arrival / Check-In Evaluation
+  // Strict Order: On Time -> Priority 1 (Morning Grace) -> Priority 2 (Short Leave) -> Priority 3 (Late)
   // ----------------------------------------------------
   if (punchMins <= shiftStartMins) {
     return {
@@ -532,9 +637,15 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
     };
   }
 
-  // Arrival within Morning Grace window (08:30 - 09:00) when Grace is enabled
+  const hasContext = context && context.isMorningGraceUsed !== undefined;
+
+  // PRIORITY 1: Morning Grace Period Rules
   if (isMorningGraceEnabled && punchMins <= shiftStartMins + graceMins) {
-    if (context.isMorningGraceUsed || (context.isMorningGraceUsed === undefined && (parseInt(context.graceOrdinal, 10) || 1) <= maxMonthlyGraceDays)) {
+    const graceGranted = hasContext
+      ? Boolean(context.isMorningGraceUsed)
+      : ((parseInt(context.graceOrdinal, 10) || 1) <= maxMonthlyGraceDays);
+
+    if (graceGranted) {
       const graceOrdinal = parseInt(context.graceOrdinal, 10) || 1;
       return {
         status: 'ON_TIME_GRACE',
@@ -547,25 +658,17 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
         badgeClass: 'badge-on-time',
         icon: '✓'
       };
-    } else {
-      const lateMins = punchMins - shiftStartMins;
-      return {
-        status: 'LATE_IN',
-        label: `Late (${lateMins}m - Limit Exceeded)`,
-        lateMinutes: lateMins,
-        role: 'CHECK_IN',
-        roleLabel: 'Check-In',
-        roleBadge: 'badge-in',
-        otHours: 0,
-        badgeClass: 'badge-late-in',
-        icon: '⚠️'
-      };
     }
+    // Grace quota exceeded -> fall through to Priority 2 (Short Leave) if arrival is also in Morning Short Leave window!
   }
 
-  // Arrival within Morning Short Leave window (09:00 - 10:00) when Short Leave is enabled
+  // PRIORITY 2: Short Leave Conditions & Rules (Morning Short Leave)
   if (isShortLeaveEnabled && punchMins >= mShortStartMins && punchMins <= mShortEndMins) {
-    if (context.isMorningShortLeave || (context.isMorningShortLeave === undefined && (parseInt(context.shortLeaveOrdinal, 10) || 1) <= maxMonthlyShortLeaves)) {
+    const slGranted = hasContext
+      ? Boolean(context.isMorningShortLeave)
+      : ((parseInt(context.shortLeaveOrdinal, 10) || 1) <= maxMonthlyShortLeaves);
+
+    if (slGranted) {
       const shortLeaveOrdinal = parseInt(context.shortLeaveOrdinal, 10) || 1;
       return {
         status: 'SHORT_LEAVE_MORNING',
@@ -578,27 +681,33 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
         badgeClass: 'badge-on-time',
         icon: '✓'
       };
-    } else {
-      const lateMins = punchMins - shiftStartMins;
-      return {
-        status: 'LATE_IN',
-        label: `Late (${lateMins}m - Short Leave Exceeded)`,
-        lateMinutes: lateMins,
-        role: 'CHECK_IN',
-        roleLabel: 'Check-In',
-        roleBadge: 'badge-in',
-        otHours: 0,
-        badgeClass: 'badge-late-in',
-        icon: '⚠️'
-      };
     }
+
+    const lateMins = punchMins - shiftStartMins;
+    const slLateLabel = context.shortLeaveLimitExceeded
+      ? `Late (${lateMins}m - SL Limit Exceeded)`
+      : `Late (${lateMins}m)`;
+    return {
+      status: 'LATE_IN',
+      label: slLateLabel,
+      lateMinutes: lateMins,
+      role: 'CHECK_IN',
+      roleLabel: 'Check-In',
+      roleBadge: 'badge-in',
+      otHours: 0,
+      badgeClass: 'badge-late-in',
+      icon: '⚠️'
+    };
   }
 
-  // Standard Late Arrival
+  // PRIORITY 3: Standard Late Arrival (handled by Half Day / Full Day late-cover calculation)
   const lateMins = punchMins - shiftStartMins;
+  const lateLabel = context.graceLimitExceeded
+    ? `Late (${lateMins}m - Limit Exceeded)`
+    : `Late (${lateMins}m)`;
   return {
     status: 'LATE_IN',
-    label: `Late (${lateMins}m)`,
+    label: lateLabel,
     lateMinutes: lateMins,
     role: 'CHECK_IN',
     roleLabel: 'Check-In',
@@ -610,7 +719,17 @@ function evaluatePunchPunctuality(punchTimeStr, shift, dayClassification, punchS
 }
 
 /**
- * Builds monthly grace & short leave usage maps for all attendance records.
+ * Builds monthly grace & short leave usage maps for all attendance records
+ * enforcing strict priority:
+ *   1. Grace Period Rules (LT - up to monthly_grace_days per month):
+ *      - Only consumed when actually needed (employee did NOT cover late time).
+ *      - Morning Grace: arrived within grace window & signed off >= shift_end without covering late mins -> Full Day (LT).
+ *        (If employee stayed until shift_end + late_mins, counted as LC Late Covered and LT quota is preserved!)
+ *      - Evening Grace: arrived on time & signed off early in evening window -> Full Day (LT), without affecting Short Leave or Half Days.
+ *   2. Short Leave Conditions & Rules (SL - up to monthly_short_leaves per month)
+ *   3. Half Day & Full Day Calculation Rules (P / LC / HD)
+ *   4. Overtime (OT) Calculation Rules (evaluated in Check-Out)
+ *
  * @param {Array} records - Array of attendance records
  * @param {Array} holidays - Array of holidays
  */
@@ -630,6 +749,7 @@ function buildMonthlyGraceAndLateMap(records, holidays = []) {
   const userMonthGraceMap = {}; // { 'userId_YYYY-MM': [date1, date2] }
   const userMonthShortLeaveMap = {}; // { 'userId_YYYY-MM': [date1, date2] }
   const userDateInfo = {}; // { 'userId_YYYY-MM-DD': { ... } }
+  const todayStr = new Date().toISOString().slice(0, 10);
 
   const sortedKeys = Object.keys(userDateMap).sort();
 
@@ -647,27 +767,27 @@ function buildMonthlyGraceAndLateMap(records, holidays = []) {
     if (!userMonthGraceMap[monthKey]) userMonthGraceMap[monthKey] = [];
     if (!userMonthShortLeaveMap[monthKey]) userMonthShortLeaveMap[monthKey] = [];
 
-    const shift = {
-      start_time: firstPunch.shift_start || '08:30',
-      end_time: firstPunch.shift_end || '16:15',
-      grace_period_mins: firstPunch.grace_period_mins !== undefined ? firstPunch.grace_period_mins : 30,
-      monthly_grace_days: firstPunch.monthly_grace_days !== undefined ? firstPunch.monthly_grace_days : 2,
-      monthly_short_leaves: firstPunch.monthly_short_leaves !== undefined ? firstPunch.monthly_short_leaves : 2,
-      morning_short_leave_start: firstPunch.morning_short_leave_start || '09:00',
-      morning_short_leave_end: firstPunch.morning_short_leave_end || '10:00',
-      evening_short_leave_start: firstPunch.evening_short_leave_start || '14:45',
-      evening_short_leave_end: firstPunch.evening_short_leave_end || '16:15',
-      enable_morning_grace: firstPunch.enable_morning_grace,
-      enable_short_leave: firstPunch.enable_short_leave,
-      enable_half_day_calc: firstPunch.enable_half_day_calc,
-      enable_overtime: firstPunch.enable_overtime,
-      work_days: firstPunch.work_days || '1,2,3,4,5'
-    };
+    const rules = normalizeShiftRules(firstPunch);
+    const {
+      shiftStartMins,
+      shiftEndMins,
+      isMorningGraceEnabled,
+      graceMins,
+      maxMonthlyGraceDays,
+      isShortLeaveEnabled,
+      maxMonthlyShortLeaves,
+      mShortStartMins,
+      mShortEndMins,
+      eShortStartMins,
+      eShortEndMins,
+      disallowGraceAndShortLeaveSameDay,
+      requireLateCover,
+      standardHalfDayEndMins,
+      lateHalfDayBaseMins,
+      workDays
+    } = rules;
 
-    const isMorningGraceEnabled = shift.enable_morning_grace !== 0 && shift.enable_morning_grace !== '0' && shift.enable_morning_grace !== false;
-    const isShortLeaveEnabled = shift.enable_short_leave !== 0 && shift.enable_short_leave !== '0' && shift.enable_short_leave !== false;
-
-    const dayClass = getDayClassification(dateStr, shift, holidays);
+    const dayClass = getDayClassification(dateStr, { work_days: workDays }, holidays);
     if (!dayClass.isWorkingDay) {
       userDateInfo[key] = {
         firstPunchId: firstPunch.id,
@@ -684,68 +804,123 @@ function buildMonthlyGraceAndLateMap(records, holidays = []) {
 
     const firstMins = timeToMinutes(String(firstPunch.punch_time).slice(11, 16));
     const lastMins = timeToMinutes(String(lastPunch.punch_time).slice(11, 16));
-    const shiftStartMins = timeToMinutes(shift.start_time);
-    const shiftEndMins = timeToMinutes(shift.end_time);
-    const graceMins = parseInt(shift.grace_period_mins, 10) || 30;
-    const maxMonthlyGraceDays = parseInt(shift.monthly_grace_days, 10) || 2;
-    const maxMonthlyShortLeaves = parseInt(shift.monthly_short_leaves, 10) || 2;
-
-    const mShortStartMins = timeToMinutes(shift.morning_short_leave_start);
-    const mShortEndMins = timeToMinutes(shift.morning_short_leave_end);
-    const eShortStartMins = timeToMinutes(shift.evening_short_leave_start);
-    const eShortEndMins = timeToMinutes(shift.evening_short_leave_end);
 
     let morningStatus = 'ON_TIME';
     let morningLateMinutes = 0;
     let isMorningGraceUsed = false;
+    let isEveningGraceUsed = false;
     let isMorningShortLeave = false;
     let isEveningShortLeave = false;
     let graceOrdinal = 0;
     let shortLeaveOrdinal = 0;
+    let graceLimitExceeded = false;
+    let shortLeaveLimitExceeded = false;
 
-    // Evaluate Morning
-    if (firstMins <= shiftStartMins) {
-      // Arrived on-time / early (<= 08:30)
-      morningStatus = 'ON_TIME';
-      morningLateMinutes = 0;
+    const tryGrantEveningEarlySignOff = () => {
+      if (dayRecords.length < 2) return;
+      if (isMorningShortLeave) return;
+      if (!(lastMins >= eShortStartMins && lastMins <= eShortEndMins && lastMins < shiftEndMins)) return;
 
-      // Check Evening Short Leave (14:45 - 16:15) if enabled
-      if (isShortLeaveEnabled && lastMins >= eShortStartMins && lastMins < shiftEndMins) {
+      // PRIORITY 1: Evening Grace (LT) — sign off early without affecting Short Leave or Half Days
+      if (isMorningGraceEnabled && !isMorningGraceUsed) {
+        if (userMonthGraceMap[monthKey].length < maxMonthlyGraceDays) {
+          userMonthGraceMap[monthKey].push(dateStr);
+          isEveningGraceUsed = true;
+          graceOrdinal = userMonthGraceMap[monthKey].length;
+          return;
+        }
+        graceLimitExceeded = true;
+      }
+
+      // PRIORITY 2: Evening Short Leave (SL) — applies once Grace (LT) quota is exhausted
+      if (isShortLeaveEnabled && (!disallowGraceAndShortLeaveSameDay || !isMorningGraceUsed)) {
         if (userMonthShortLeaveMap[monthKey].length < maxMonthlyShortLeaves) {
           userMonthShortLeaveMap[monthKey].push(dateStr);
           isEveningShortLeave = true;
           shortLeaveOrdinal = userMonthShortLeaveMap[monthKey].length;
+        } else {
+          shortLeaveLimitExceeded = true;
         }
       }
-    } else if (isMorningGraceEnabled && firstMins <= shiftStartMins + graceMins) {
-      // Arrived during grace window (08:30 - 09:00) with Grace enabled
-      if (userMonthGraceMap[monthKey].length < maxMonthlyGraceDays) {
-        userMonthGraceMap[monthKey].push(dateStr);
-        isMorningGraceUsed = true;
-        graceOrdinal = userMonthGraceMap[monthKey].length;
-        morningStatus = 'ON_TIME_GRACE';
-        morningLateMinutes = 0; // Morning grace is granted: arrival is excused, no late penalty/covering!
-      } else {
-        morningStatus = 'LATE_IN';
-        morningLateMinutes = firstMins - shiftStartMins; // Monthly grace quota exceeded: counted as late!
-      }
-      // Cannot get Evening Short Leave on the same day!
-    } else if (isShortLeaveEnabled && firstMins >= mShortStartMins && firstMins <= mShortEndMins) {
-      // Arrived during Morning Short Leave window (09:00 - 10:00) with Short Leave enabled
-      if (userMonthShortLeaveMap[monthKey].length < maxMonthlyShortLeaves) {
-        userMonthShortLeaveMap[monthKey].push(dateStr);
-        isMorningShortLeave = true;
-        shortLeaveOrdinal = userMonthShortLeaveMap[monthKey].length;
-        morningStatus = 'SHORT_LEAVE_MORNING';
-        morningLateMinutes = 0;
-      } else {
-        morningStatus = 'LATE_IN';
-        morningLateMinutes = firstMins - shiftStartMins;
-      }
+    };
+
+    // Strict Priority 1 (LT Grace) -> Priority 2 (SL Short Leave) -> Priority 3 (Half/Full Day & LC)
+    if (firstMins <= shiftStartMins) {
+      // Arrived on-time / early
+      morningStatus = 'ON_TIME';
+      morningLateMinutes = 0;
+      // Check Evening early sign-off: Priority 1 (LT Grace) -> Priority 2 (SL Evening Short Leave)
+      tryGrantEveningEarlySignOff();
     } else {
-      // Arrived after 10:00 or when rules disabled
-      morningStatus = 'LATE_IN';
-      morningLateMinutes = firstMins - shiftStartMins;
+      const lateMins = firstMins - shiftStartMins;
+      const inGraceWindow = isMorningGraceEnabled && firstMins <= shiftStartMins + graceMins;
+      // If employee stayed late enough to cover their late minutes, count as LC (Late Covered) and preserve LT Grace quota!
+      const coveredLateTime = requireLateCover && dayRecords.length >= 2 && lastMins >= (shiftEndMins + lateMins);
+
+      // PRIORITY 1: Morning Grace Period Rules (LT)
+      // Consume Morning Grace ONLY when arrival is in the grace window, late time was NOT covered,
+      // and the employee completed both punches signing off at normal shift end (>= shiftEndMins).
+      // Single-punch days go directly to Half Day without consuming Grace or Short Leave quotas.
+      if (inGraceWindow && !coveredLateTime && dayRecords.length >= 2 && lastMins >= shiftEndMins) {
+        if (userMonthGraceMap[monthKey].length < maxMonthlyGraceDays) {
+          userMonthGraceMap[monthKey].push(dateStr);
+          isMorningGraceUsed = true;
+          graceOrdinal = userMonthGraceMap[monthKey].length;
+          morningStatus = 'ON_TIME_GRACE';
+          morningLateMinutes = 0; // Excused by Morning Grace (Full Day without touching Short Leave or Half Day)
+        } else {
+          graceLimitExceeded = true;
+        }
+      }
+
+      // PRIORITY 2: Short Leave Conditions & Rules (Morning Short Leave)
+      // Applies if Priority 1 (Morning Grace) was not granted, employee has both punches, and did NOT already cover late time in grace window
+      const skipSlBecauseCoveredInGrace = inGraceWindow && coveredLateTime;
+      if (dayRecords.length >= 2 && !isMorningGraceUsed && !skipSlBecauseCoveredInGrace && isShortLeaveEnabled && firstMins >= mShortStartMins && firstMins <= mShortEndMins) {
+        if (userMonthShortLeaveMap[monthKey].length < maxMonthlyShortLeaves) {
+          userMonthShortLeaveMap[monthKey].push(dateStr);
+          isMorningShortLeave = true;
+          shortLeaveOrdinal = userMonthShortLeaveMap[monthKey].length;
+          morningStatus = 'SHORT_LEAVE_MORNING';
+          morningLateMinutes = 0;
+        } else {
+          shortLeaveLimitExceeded = true;
+        }
+      }
+
+      // PRIORITY 3: Late Arrival -> feeds Half Day & Full Day / Late Covered calculation
+      if (!isMorningGraceUsed && !isMorningShortLeave) {
+        morningStatus = 'LATE_IN';
+        morningLateMinutes = lateMins;
+
+        // Before applying Half Day, check remaining Short Leaves:
+        // If Short Leaves remain AND late time is covered into the Evening Short Leave threshold
+        // (lastMins >= eShortStartMins + effectiveLateMins && lastMins < requiredFullDayEndMins),
+        // apply Evening Short Leave (SL) instead of Half Day!
+        if (!coveredLateTime && isShortLeaveEnabled && dayRecords.length >= 2) {
+          const effectiveLateMins = requireLateCover ? lateMins : 0;
+          const requiredFullDayEndMins = shiftEndMins + effectiveLateMins;
+          const requiredHalfDayEndMins = effectiveLateMins > 0
+            ? (lateHalfDayBaseMins + effectiveLateMins)
+            : standardHalfDayEndMins;
+          const requiredEveningSlMin = eShortStartMins + effectiveLateMins;
+
+          if (
+            firstMins <= mShortEndMins &&
+            lastMins >= requiredHalfDayEndMins &&
+            lastMins < requiredFullDayEndMins &&
+            lastMins >= requiredEveningSlMin
+          ) {
+            if (userMonthShortLeaveMap[monthKey].length < maxMonthlyShortLeaves) {
+              userMonthShortLeaveMap[monthKey].push(dateStr);
+              isEveningShortLeave = true;
+              shortLeaveOrdinal = userMonthShortLeaveMap[monthKey].length;
+            } else {
+              shortLeaveLimitExceeded = true;
+            }
+          }
+        }
+      }
     }
 
     userDateInfo[key] = {
@@ -759,10 +934,13 @@ function buildMonthlyGraceAndLateMap(records, holidays = []) {
       morningStatus,
       morningLateMinutes,
       isMorningGraceUsed,
+      isEveningGraceUsed,
       graceOrdinal,
+      graceLimitExceeded,
       isMorningShortLeave,
       isEveningShortLeave,
-      shortLeaveOrdinal
+      shortLeaveOrdinal,
+      shortLeaveLimitExceeded
     };
   });
 
@@ -880,7 +1058,7 @@ function computeDailyAttendanceSummary(records, holidays = [], allEmployees = []
     const mins = workedMinutes % 60;
     const workFormatted = workedMinutes > 0 ? `${hours}h ${mins}m` : '-';
 
-    // Determine Overall Daily Status
+    // Determine Overall Daily Status (Priority: 1. Morning Grace -> 2. Short Leave -> 3. Half/Full Day -> 4. OT)
     let dailyStatus = 'Present';
     let dailyBadge = 'badge-on-time';
 
@@ -888,14 +1066,21 @@ function computeDailyAttendanceSummary(records, holidays = [], allEmployees = []
       dailyStatus = dayClass.label;
       dailyBadge = 'badge-worked-off';
     } else if (dayRecords.length === 1) {
+      // One-time (single) punch on a working day counts as Half Day without consuming Grace or Short Leave
+      dailyStatus = 'Half Day (Single Punch)';
+      dailyBadge = 'badge-half-day';
+    } else if (checkOutEval.status === 'ON_TIME_GRACE') {
+      dailyStatus = checkOutEval.label;
+      dailyBadge = 'badge-on-time';
+    } else if (checkOutEval.status === 'ON_TIME_SHORT_LEAVE') {
       if (checkInEval.status === 'ON_TIME_GRACE') {
-        dailyStatus = `Grace Used (${context.graceOrdinal}/${shiftObj.monthly_grace_days || 2}) - Single Punch`;
+        dailyStatus = `Full Day (Grace Used ${context.graceOrdinal}/${shiftObj.monthly_grace_days || 2} + Short Leave Evening)`;
         dailyBadge = 'badge-on-time';
       } else {
-        dailyStatus = 'Single Punch (Check-In Only)';
-        dailyBadge = 'badge-tag';
+        dailyStatus = checkOutEval.label;
+        dailyBadge = 'badge-on-time';
       }
-    } else if (checkOutEval.status === 'ON_TIME' || checkOutEval.status === 'ON_TIME_SHORT_LEAVE') {
+    } else if (checkOutEval.status === 'ON_TIME') {
       if (checkInEval.status === 'ON_TIME_GRACE') {
         const otText = otHours > 0 ? ` (+${otHours}H OT)` : '';
         dailyStatus = `Full Day (Grace Used ${context.graceOrdinal}/${shiftObj.monthly_grace_days || 2})${otText}`;
@@ -916,12 +1101,18 @@ function computeDailyAttendanceSummary(records, holidays = [], allEmployees = []
       if (checkInEval.status === 'ON_TIME_GRACE') {
         dailyStatus = `Early Out (${checkOutEval.earlyMinutes || ''}m) - Grace Used (${context.graceOrdinal}/${shiftObj.monthly_grace_days || 2})`;
         dailyBadge = 'badge-early-out';
+      } else if (checkInEval.status === 'SHORT_LEAVE_MORNING') {
+        dailyStatus = `Early Out (${checkOutEval.earlyMinutes || ''}m) - Short Leave Morning`;
+        dailyBadge = 'badge-early-out';
       } else {
         dailyStatus = checkOutEval.label;
         dailyBadge = 'badge-early-out';
       }
     } else if (checkInEval.status === 'ON_TIME_GRACE') {
       dailyStatus = `Grace Used (${context.graceOrdinal}/${shiftObj.monthly_grace_days || 2})`;
+      dailyBadge = 'badge-on-time';
+    } else if (checkInEval.status === 'SHORT_LEAVE_MORNING') {
+      dailyStatus = `Short Leave Morning (${context.shortLeaveOrdinal}/${shiftObj.monthly_short_leaves || 2})`;
       dailyBadge = 'badge-on-time';
     } else if (checkInEval.status === 'LATE_IN') {
       dailyStatus = checkInEval.label;
@@ -1150,6 +1341,7 @@ function computeDailyAttendanceSummary(records, holidays = [], allEmployees = []
 module.exports = {
   DAY_NAMES,
   timeToMinutes,
+  normalizeShiftRules,
   getDayClassification,
   calculateOvertimeHours,
   evaluatePunchPunctuality,

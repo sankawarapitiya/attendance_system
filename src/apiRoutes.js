@@ -4324,6 +4324,84 @@ router.post('/auth/sync-users-from-cloud', async (req, res) => {
   }
 });
 
+// ============================================================================
+// MOBILE APP USERS MANAGEMENT API ROUTES (organizations/{orgId}/mobile_app_users)
+// ============================================================================
+
+// 1. List all Mobile App Users for an organization
+router.get('/mobile-users', async (req, res) => {
+  try {
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.query.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const result = await firebaseService.getMobileAppUsers(targetOrg);
+    if (!result.success) {
+      return res.status(503).json(result);
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2. Enroll or Update a Mobile App User
+router.post('/mobile-users', async (req, res) => {
+  try {
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.body?.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const result = await firebaseService.saveMobileAppUser(targetOrg, req.body || {});
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json({
+      ...result,
+      message: result.isNew
+        ? `Mobile app user "${result.user.fullName}" enrolled successfully`
+        : `Mobile app user "${result.user.fullName}" updated successfully`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. Toggle Mobile App Access (Enable / Disable)
+router.patch('/mobile-users/:docId/toggle', async (req, res) => {
+  try {
+    const docId = req.params.docId;
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.body?.orgId || req.query.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : true;
+    const result = await firebaseService.toggleMobileAppUserStatus(targetOrg, docId, enabled);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json({
+      ...result,
+      message: enabled ? 'Mobile app access enabled' : 'Mobile app access disabled'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. Delete Mobile App User
+router.delete('/mobile-users/:docId', async (req, res) => {
+  try {
+    const docId = req.params.docId;
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.query.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const result = await firebaseService.deleteMobileAppUser(targetOrg, docId);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json({
+      ...result,
+      message: 'Mobile app user deleted from Firestore'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 
 
 // ============================================================================

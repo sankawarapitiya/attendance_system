@@ -1591,6 +1591,260 @@ class FirebaseService {
     }
   }
 
+  // =========================================================================
+  // MOBILE APP USERS MANAGEMENT (organizations/{orgId}/mobile_app_users)
+  // =========================================================================
+
+  /**
+   * Lists mobile app users from Firestore organizations/{orgId}/mobile_app_users
+   * enriched with local SQLite employee profile metadata. Filters out internal docs (e.g. _app_update).
+   */
+  async getMobileAppUsers(orgId = null) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+
+    const snap = await this.firestore.collection(`organizations/${targetOrg}/mobile_app_users`).get();
+
+    // Load local employees for metadata enrichment (name, service ID, dept, email)
+    let empById = new Map();
+    let empByServiceId = new Map();
+    try {
+      const emps = await dbAll(`SELECT user_id, name, employee_service_id, department, role, email, phone FROM employees`);
+      for (const e of (emps || [])) {
+        if (e.user_id) empById.set(String(e.user_id).trim(), e);
+        if (e.employee_service_id) empByServiceId.set(String(e.employee_service_id).trim().toUpperCase(), e);
+      }
+    } catch (e) {}
+
+    const users = [];
+    for (const doc of snap.docs) {
+      // Skip system/metadata docs like _app_update
+      if (!doc.id || doc.id.startsWith('_')) continue;
+
+      const d = doc.data() || {};
+      const fpId = String(d.fingerprintId || d.fingerprint_id || d.rawUserId || (/^\d+$/.test(doc.id) ? doc.id : '')).trim();
+      const matchedEmp = (fpId && empById.get(fpId))
+        || (d.employeeServiceId && empByServiceId.get(String(d.employeeServiceId).trim().toUpperCase()))
+        || empById.get(doc.id)
+        || null;
+
+      const rawPin = d.pin !== undefined && d.pin !== null ? String(d.pin).trim() : '';
+      const hasPin = rawPin.length > 0;
+      const isEnabled = d.isMobileEnabled !== undefined
+        ? Boolean(d.isMobileEnabled)
+        : (String(d.status || 'active').toLowerCase() !== 'disabled');
+      const status = isEnabled ? 'active' : 'disabled';
+
+      users.push({
+        docId: doc.id,
+        uid: String(d.uid || doc.id),
+        fingerprintId: fpId || '',
+        rawUserId: String(d.rawUserId || fpId || ''),
+        fullName: d.fullName || (matchedEmp ? matchedEmp.name : '') || `User #${fpId || doc.id}`,
+        employeeServiceId: d.employeeServiceId || (matchedEmp ? matchedEmp.employee_service_id : '') || '',
+        department: d.department || (matchedEmp ? matchedEmp.department : '') || 'General',
+        designation: d.designation || (matchedEmp ? matchedEmp.role : '') || 'Staff',
+        email: d.email || (matchedEmp ? matchedEmp.email : '') || '',
+        phone: d.phone || (matchedEmp ? matchedEmp.phone : '') || '',
+        role: String(d.role || 'employee').toLowerCase(),
+        isMobileEnabled: isEnabled,
+        status,
+        hasPin,
+        pinLength: rawPin.length,
+        pinSetAt: d.pinSetAt || null,
+        attendanceLinked: d.attendanceLinked !== undefined ? Boolean(d.attendanceLinked) : Boolean(fpId),
+        registeredVia: d.registeredVia || (doc.id !== fpId && fpId ? 'mobile_auth' : 'pin_registry'),
+        isAuthRecord: Boolean(fpId && doc.id !== fpId),
+        orgId: String(d.orgId || targetOrg).trim().toUpperCase(),
+        updatedAt: d.updatedAt || null,
+        createdAt: d.createdAt || null
+      });
+    }
+
+    // Sort: active first, then by numeric fingerprintId or name
+    users.sort((a, b) => {
+      if (a.isMobileEnabled !== b.isMobileEnabled) return a.isMobileEnabled ? -1 : 1;
+      const aNum = parseInt(a.fingerprintId, 10);
+      const bNum = parseInt(b.fingerprintId, 10);
+      if (!isNaN(aNum) && !isNaN(bNum) && aNum !== bNum) return aNum - bNum;
+      return String(a.fullName || '').localeCompare(String(b.fullName || ''));
+    });
+
+    const stats = {
+      total: users.length,
+      active: users.filter(u => u.isMobileEnabled).length,
+      disabled: users.filter(u => !u.isMobileEnabled).length,
+      pinSet: users.filter(u => u.hasPin).length
+    };
+
+    return { success: true, orgId: targetOrg, users, stats };
+  }
+
+  /**
+   * Enroll a new mobile app user or update an existing record in organizations/{orgId}/mobile_app_users/{docId}
+   */
+  async saveMobileAppUser(orgId, userData = {}) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || userData.orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const targetOrgName = orgConfig.orgName || 'General Organization';
+
+    const fpId = String(userData.fingerprintId || userData.fingerprint_id || userData.rawUserId || '').trim();
+    const rawDocId = String(userData.docId || fpId || userData.uid || '').trim();
+    if (!rawDocId) {
+      return { success: false, error: 'Employee Biometric ID (Fingerprint ID) is required' };
+    }
+    if (rawDocId.startsWith('_') || rawDocId.includes('/')) {
+      return { success: false, error: 'Invalid Mobile App User document ID' };
+    }
+
+    const docRef = this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${rawDocId}`);
+    const existingSnap = await docRef.get();
+    const existing = existingSnap.exists ? (existingSnap.data() || {}) : null;
+
+    // Optional employee enrichment from SQLite
+    let empRow = null;
+    if (fpId) {
+      try {
+        empRow = await dbGet(`SELECT user_id, name, employee_service_id, department, role, email, phone FROM employees WHERE user_id = ?`, [fpId]);
+      } catch (e) {}
+    }
+
+    const allowedRoles = ['employee', 'manager', 'admin'];
+    const cleanRole = allowedRoles.includes(String(userData.role || '').toLowerCase())
+      ? String(userData.role).toLowerCase()
+      : (existing?.role || 'employee');
+
+    const isEnabled = userData.isMobileEnabled !== undefined
+      ? Boolean(userData.isMobileEnabled)
+      : (existing ? Boolean(existing.isMobileEnabled !== false && existing.status !== 'disabled') : true);
+
+    const nowIso = new Date().toISOString();
+    const effectiveFpId = fpId || String(existing?.fingerprintId || existing?.fingerprint_id || rawDocId).trim();
+
+    const payload = {
+      uid: String(existing?.uid || rawDocId),
+      rawUserId: effectiveFpId,
+      fingerprintId: effectiveFpId,
+      fingerprint_id: effectiveFpId,
+      attendanceQueryId: effectiveFpId,
+      attendanceLinked: Boolean(effectiveFpId),
+      fullName: String(userData.fullName ?? existing?.fullName ?? empRow?.name ?? '').trim() || `User #${effectiveFpId}`,
+      employeeServiceId: String(userData.employeeServiceId ?? existing?.employeeServiceId ?? empRow?.employee_service_id ?? '').trim(),
+      department: String(userData.department ?? existing?.department ?? empRow?.department ?? 'General').trim() || 'General',
+      designation: String(userData.designation ?? existing?.designation ?? empRow?.role ?? 'Staff').trim() || 'Staff',
+      email: String(userData.email ?? existing?.email ?? empRow?.email ?? '').trim(),
+      phone: String(userData.phone ?? existing?.phone ?? empRow?.phone ?? '').trim(),
+      role: cleanRole,
+      isMobileEnabled: isEnabled,
+      status: isEnabled ? 'active' : 'disabled',
+      orgId: targetOrg,
+      orgName: existing?.orgName || targetOrgName,
+      updatedAt: nowIso
+    };
+
+    if (!existing) {
+      payload.createdAt = nowIso;
+      payload.registeredVia = 'web_dashboard';
+    }
+
+    // Handle PIN update or clear
+    const cleanPin = userData.pin !== undefined && userData.pin !== null ? String(userData.pin).trim() : '';
+    if (userData.clearPin === true) {
+      payload.pin = '';
+      payload.pinSetAt = null;
+    } else if (cleanPin.length > 0) {
+      if (!/^\d{4,6}$/.test(cleanPin)) {
+        return { success: false, error: 'Mobile PIN must be 4 to 6 numeric digits' };
+      }
+      payload.pin = cleanPin;
+      payload.pinSetAt = nowIso;
+    }
+
+    await docRef.set(payload, { merge: true });
+
+    const finalPinPresent = userData.clearPin === true
+      ? false
+      : (cleanPin.length > 0 || Boolean(existing?.pin && String(existing.pin).trim().length > 0));
+
+    return {
+      success: true,
+      docId: rawDocId,
+      orgId: targetOrg,
+      isNew: !existing,
+      user: {
+        ...payload,
+        docId: rawDocId,
+        pin: undefined,
+        hasPin: finalPinPresent,
+        pinSetAt: payload.pinSetAt !== undefined ? payload.pinSetAt : (existing?.pinSetAt || null)
+      }
+    };
+  }
+
+  /**
+   * Toggle mobile app access (isMobileEnabled + status) for a single mobile user
+   */
+  async toggleMobileAppUserStatus(orgId, docId, enabled) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+    const cleanId = String(docId || '').trim();
+    if (!cleanId || cleanId.startsWith('_') || cleanId.includes('/')) {
+      return { success: false, error: 'Invalid Mobile App User document ID' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const isEnabled = Boolean(enabled);
+    const nowIso = new Date().toISOString();
+
+    await this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${cleanId}`).set({
+      isMobileEnabled: isEnabled,
+      status: isEnabled ? 'active' : 'disabled',
+      updatedAt: nowIso
+    }, { merge: true });
+
+    return {
+      success: true,
+      docId: cleanId,
+      orgId: targetOrg,
+      isMobileEnabled: isEnabled,
+      status: isEnabled ? 'active' : 'disabled'
+    };
+  }
+
+  /**
+   * Delete a mobile app user document from organizations/{orgId}/mobile_app_users/{docId}
+   */
+  async deleteMobileAppUser(orgId, docId) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+    const cleanId = String(docId || '').trim();
+    if (!cleanId || cleanId.startsWith('_') || cleanId.includes('/')) {
+      return { success: false, error: 'Cannot delete system or invalid document ID' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+
+    await this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${cleanId}`).delete();
+
+    return { success: true, docId: cleanId, orgId: targetOrg };
+  }
+
   /**
    * Synchronize system users from Cloud Firestore into local SQLite.
    * If orgId is provided, syncs that partition. If 'ALL' or empty, discovers all partitions in Firestore.

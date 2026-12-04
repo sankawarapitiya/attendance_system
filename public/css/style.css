@@ -5754,3 +5754,91 @@ body.system-locked .main-content {
   background: #0f766e;
   color: #ffffff;
 }
+
+/* ========================================================
+   Mobile App Users Native <dialog> Modal Styles
+   ======================================================== */
+dialog.mobile-user-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.28);
+  background: #ffffff;
+  color: #1e293b;
+  margin: auto;
+  overflow: hidden;
+}
+
+dialog.mobile-user-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.mobile-user-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.mobile-user-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.mobile-user-dialog-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.mobile-user-dialog-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+}
+
+.mobile-user-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.mobile-access-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.mobile-access-toggle-btn.active {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+
+.mobile-access-toggle-btn.active:hover {
+  background: #bbf7d0;
+}
+
+.mobile-access-toggle-btn.disabled {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+
+.mobile-access-toggle-btn.disabled:hover {
+  background: #fecaca;
+}

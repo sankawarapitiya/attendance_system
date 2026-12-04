@@ -14158,6 +14158,8 @@ async function initSettingsTab() {
   await loadFirebaseStatus();
   initFirebaseSync();
   await loadOrganizationUsers();
+  initMobileAppUsersPanel();
+  await loadMobileAppUsers();
   await loadIdleTimeoutSettings();
   initIdleTimeoutSettings();
   initOrgSettingsTabForm();
@@ -14513,6 +14515,421 @@ function initAddUserModal() {
     }
   });
 }
+
+// =========================================================================
+// Mobile App Users Management Panel (Firestore mobile_app_users)
+// =========================================================================
+let mobileAppUsersList = [];
+let mobileAppEmployeesCache = [];
+let isMobileAppUsersPanelInitialized = false;
+
+function getActiveMobileOrgId() {
+  return state.currentUser?.orgId || localStorage.getItem('speedface_cloud_org_id') || 'DSOFFICE_LUNUGAMWEHERA';
+}
+
+function initMobileAppUsersPanel() {
+  if (isMobileAppUsersPanelInitialized) return;
+  isMobileAppUsersPanelInitialized = true;
+
+  const dialog = document.getElementById('mobileAppUserDialog');
+  const form = document.getElementById('mobileAppUserForm');
+  const btnOpen = document.getElementById('btnOpenEnrollMobileUser');
+  const btnRefresh = document.getElementById('btnRefreshMobileUsersTop');
+  const btnClose = document.getElementById('btnCloseMobileUserDialog');
+  const btnCancel = document.getElementById('btnCancelMobileUserDialog');
+  const searchInput = document.getElementById('searchMobileUsersInput');
+  const roleFilter = document.getElementById('selectFilterMobileUserRole');
+  const statusFilter = document.getElementById('selectFilterMobileUserStatus');
+  const empSelect = document.getElementById('mobileUserEmployeeSelect');
+  const btnTogglePin = document.getElementById('btnToggleMobilePinVis');
+  const btnGenPin = document.getElementById('btnGenerateMobilePin');
+  const pinInput = document.getElementById('mobileUserPin');
+  const clearPinChk = document.getElementById('mobileUserClearPin');
+
+  btnOpen?.addEventListener('click', () => openMobileAppUserModal(null));
+  btnRefresh?.addEventListener('click', () => loadMobileAppUsers());
+  btnClose?.addEventListener('click', () => dialog?.close());
+  btnCancel?.addEventListener('click', () => dialog?.close());
+
+  searchInput?.addEventListener('input', renderMobileAppUsersTable);
+  roleFilter?.addEventListener('change', renderMobileAppUsersTable);
+  statusFilter?.addEventListener('change', renderMobileAppUsersTable);
+
+  // Progressive enhancement: light-dismiss fallback when <dialog closedby> is unsupported (Safari)
+  if (dialog && !('closedBy' in HTMLDialogElement.prototype)) {
+    const isOutside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e); });
+    dialog.addEventListener('pointerup', (e) => { if (pressedOutside && isOutside(e)) dialog.close(); });
+  }
+
+  dialog?.addEventListener('close', () => {
+    dialog.returnValue = '';
+  });
+
+  // Auto-fill fields when picking an employee from directory
+  empSelect?.addEventListener('change', () => {
+    const selectedId = empSelect.value;
+    if (!selectedId) return;
+    const emp = mobileAppEmployeesCache.find(e => String(e.user_id) === String(selectedId));
+    if (!emp) return;
+    document.getElementById('mobileUserFingerprintId').value = emp.user_id || '';
+    document.getElementById('mobileUserServiceId').value = emp.employee_service_id || '';
+    document.getElementById('mobileUserFullName').value = emp.name || '';
+    document.getElementById('mobileUserEmail').value = emp.email || '';
+    document.getElementById('mobileUserDepartment').value = emp.department || 'General';
+    document.getElementById('mobileUserDesignation').value = emp.role || 'Staff';
+  });
+
+  btnTogglePin?.addEventListener('click', () => {
+    if (!pinInput) return;
+    pinInput.type = pinInput.type === 'password' ? 'text' : 'password';
+  });
+
+  btnGenPin?.addEventListener('click', () => {
+    if (!pinInput) return;
+    const randomPin = String(Math.floor(1000 + Math.random() * 9000));
+    pinInput.value = randomPin;
+    pinInput.type = 'text';
+    if (clearPinChk) clearPinChk.checked = false;
+  });
+
+  clearPinChk?.addEventListener('change', () => {
+    if (clearPinChk.checked && pinInput) {
+      pinInput.value = '';
+    }
+  });
+
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const saveBtn = document.getElementById('btnSaveMobileUser');
+    const docId = document.getElementById('mobileUserDocId')?.value.trim() || '';
+    const fingerprintId = document.getElementById('mobileUserFingerprintId')?.value.trim() || '';
+    const employeeServiceId = document.getElementById('mobileUserServiceId')?.value.trim() || '';
+    const fullName = document.getElementById('mobileUserFullName')?.value.trim() || '';
+    const email = document.getElementById('mobileUserEmail')?.value.trim() || '';
+    const department = document.getElementById('mobileUserDepartment')?.value.trim() || 'General';
+    const designation = document.getElementById('mobileUserDesignation')?.value.trim() || 'Staff';
+    const role = document.getElementById('mobileUserRole')?.value || 'employee';
+    const isMobileEnabled = document.getElementById('mobileUserEnabled')?.value === 'true';
+    const pin = pinInput?.value.trim() || '';
+    const clearPin = Boolean(clearPinChk?.checked);
+
+    if (!fingerprintId) {
+      showToast('Biometric / User ID is required', 'error');
+      return;
+    }
+    if (pin && !/^\d{4,6}$/.test(pin)) {
+      showToast('Mobile PIN must be 4 to 6 numeric digits', 'error');
+      return;
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving...';
+    }
+
+    try {
+      const res = await fetch('/api/mobile-users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orgId: getActiveMobileOrgId(),
+          docId: docId || undefined,
+          fingerprintId,
+          employeeServiceId,
+          fullName,
+          email,
+          department,
+          designation,
+          role,
+          isMobileEnabled,
+          pin: pin || undefined,
+          clearPin
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        dialog?.close();
+        showToast(data.message || 'Mobile app user saved!', 'success');
+        await loadMobileAppUsers();
+      } else {
+        showToast(data.error || 'Failed to save mobile app user', 'error');
+      }
+    } catch (err) {
+      showToast('Network error: ' + err.message, 'error');
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Mobile User';
+      }
+    }
+  });
+}
+
+async function populateMobileEmployeeSelect() {
+  const select = document.getElementById('mobileUserEmployeeSelect');
+  if (!select) return;
+
+  if (mobileAppEmployeesCache.length === 0) {
+    try {
+      const res = await fetch('/api/employees?status=active');
+      const data = await res.json();
+      mobileAppEmployeesCache = Array.isArray(data.employees) ? data.employees : (Array.isArray(data) ? data : []);
+    } catch (e) {
+      mobileAppEmployeesCache = [];
+    }
+  }
+
+  const enrolledFpIds = new Set(mobileAppUsersList.map(u => String(u.fingerprintId || u.docId)));
+  const sorted = [...mobileAppEmployeesCache].sort((a, b) => (parseInt(a.user_id, 10) || 0) - (parseInt(b.user_id, 10) || 0));
+
+  select.innerHTML = `<option value="">-- Choose an enrolled employee or type manually below --</option>` +
+    sorted.map(emp => {
+      const isEnrolled = enrolledFpIds.has(String(emp.user_id));
+      const svc = emp.employee_service_id ? ` • ${emp.employee_service_id}` : '';
+      const tag = isEnrolled ? ' [Already Enrolled]' : '';
+      return `<option value="${escapeHtml(String(emp.user_id))}">#${escapeHtml(String(emp.user_id))} — ${escapeHtml(emp.name || 'Unnamed')}${escapeHtml(svc)}${tag}</option>`;
+    }).join('');
+}
+
+async function loadMobileAppUsers() {
+  const tbody = document.getElementById('tbodyMobileAppUsers');
+  const badgeTotal = document.getElementById('badgeMobileUsersTotal');
+  const badgeActive = document.getElementById('badgeMobileUsersActive');
+  const badgeDisabled = document.getElementById('badgeMobileUsersDisabled');
+
+  if (tbody) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:26px; color:#94a3b8;"><span class="spin" style="width:16px; height:16px; border:2px solid #0f766e; border-top-color:transparent; border-radius:50%; display:inline-block; vertical-align:middle; margin-right:8px;"></span>Loading mobile app users from Firestore...</td></tr>`;
+  }
+
+  try {
+    const res = await fetch(`/api/mobile-users?orgId=${encodeURIComponent(getActiveMobileOrgId())}`);
+    const data = await res.json();
+    if (data.success && Array.isArray(data.users)) {
+      mobileAppUsersList = data.users;
+      const stats = data.stats || {
+        total: data.users.length,
+        active: data.users.filter(u => u.isMobileEnabled).length,
+        disabled: data.users.filter(u => !u.isMobileEnabled).length
+      };
+      if (badgeTotal) badgeTotal.textContent = `${stats.total} User${stats.total === 1 ? '' : 's'}`;
+      if (badgeActive) badgeActive.textContent = `${stats.active} Active`;
+      if (badgeDisabled) badgeDisabled.textContent = `${stats.disabled} Disabled`;
+      renderMobileAppUsersTable();
+    } else {
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:#ef4444;">Failed to load mobile users: ${escapeHtml(data.error || 'Firestore unavailable')}</td></tr>`;
+      }
+    }
+  } catch (err) {
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:#ef4444;">Network error: ${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+}
+
+function renderMobileAppUsersTable() {
+  const tbody = document.getElementById('tbodyMobileAppUsers');
+  if (!tbody) return;
+
+  const q = (document.getElementById('searchMobileUsersInput')?.value || '').trim().toLowerCase();
+  const roleFilter = (document.getElementById('selectFilterMobileUserRole')?.value || 'all').toLowerCase();
+  const statusFilter = (document.getElementById('selectFilterMobileUserStatus')?.value || 'all').toLowerCase();
+
+  const filtered = mobileAppUsersList.filter(u => {
+    if (roleFilter !== 'all' && (u.role || 'employee').toLowerCase() !== roleFilter) return false;
+    if (statusFilter === 'active' && !u.isMobileEnabled) return false;
+    if (statusFilter === 'disabled' && u.isMobileEnabled) return false;
+    if (q) {
+      return (u.fullName || '').toLowerCase().includes(q)
+        || (u.fingerprintId || '').toLowerCase().includes(q)
+        || (u.employeeServiceId || '').toLowerCase().includes(q)
+        || (u.email || '').toLowerCase().includes(q)
+        || (u.docId || '').toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:30px; color:#94a3b8; font-size:0.88rem;">No mobile app users found matching filters.</td></tr>`;
+    return;
+  }
+
+  const roleStyles = {
+    admin: { bg: '#0284c7', label: 'ADMIN' },
+    manager: { bg: '#059669', label: 'MANAGER' },
+    employee: { bg: '#0f766e', label: 'EMPLOYEE' }
+  };
+
+  tbody.innerHTML = filtered.map(u => {
+    const rKey = (u.role || 'employee').toLowerCase();
+    const rStyle = roleStyles[rKey] || roleStyles.employee;
+    const initial = (u.fullName || u.fingerprintId || 'M').charAt(0).toUpperCase();
+    const safeDocId = escapeHtml(u.docId);
+    const safeName = escapeHtml(u.fullName || `User #${u.fingerprintId || u.docId}`);
+    const jsDocId = u.docId.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const jsName = (u.fullName || u.docId).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+    const pinBadge = u.hasPin
+      ? `<span class="badge" title="PIN set${u.pinSetAt ? ' on ' + escapeHtml(String(u.pinSetAt).slice(0, 10)) : ''}" style="background:#dcfce7; color:#15803d; font-size:0.72rem; font-weight:700; padding:3px 8px; border-radius:999px; font-family:monospace;">•••• Set</span>`
+      : `<span class="badge" style="background:#f1f5f9; color:#64748b; font-size:0.72rem; font-weight:600; padding:3px 8px; border-radius:999px;">No PIN</span>`;
+
+    const authTag = u.isAuthRecord
+      ? `<span style="display:inline-block; margin-top:2px; font-size:0.68rem; color:#6366f1; background:#eef2ff; padding:1px 5px; border-radius:4px; font-family:monospace;" title="Firebase Auth UID: ${safeDocId}">Auth UID</span>`
+      : '';
+
+    return `
+      <tr style="border-bottom: 1px solid #f1f5f9; transition: background 0.15s ease;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='transparent'">
+        <td style="padding: 11px 14px;">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <div style="width: 32px; height: 32px; border-radius: 50%; background: ${rStyle.bg}; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.82rem; flex-shrink: 0;">
+              ${initial}
+            </div>
+            <div>
+              <div style="font-weight: 700; color: #1e293b; font-size: 0.88rem;">${safeName}</div>
+              <div style="font-size: 0.74rem; color: #64748b;">${escapeHtml(u.email || u.department || 'General')}</div>
+            </div>
+          </div>
+        </td>
+        <td style="padding: 11px 14px;">
+          <div style="font-family: monospace; font-weight: 700; color: #0f172a; font-size: 0.84rem;">FP #${escapeHtml(u.fingerprintId || '-')}</div>
+          <div style="font-size: 0.74rem; color: #64748b;">${escapeHtml(u.employeeServiceId || 'No Service ID')} ${authTag}</div>
+        </td>
+        <td style="padding: 11px 14px; text-align: center;">
+          <span class="badge" style="background: ${rStyle.bg}; color: #fff; font-size: 0.7rem; font-weight: 700; padding: 3px 9px; border-radius: 999px;">${rStyle.label}</span>
+        </td>
+        <td style="padding: 11px 14px; text-align: center;">
+          ${pinBadge}
+        </td>
+        <td style="padding: 11px 14px; text-align: center;">
+          <button type="button" class="mobile-access-toggle-btn ${u.isMobileEnabled ? 'active' : 'disabled'}" onclick="toggleMobileAppUserAccess('${jsDocId}', ${u.isMobileEnabled ? 'false' : 'true'})" title="Click to ${u.isMobileEnabled ? 'disable' : 'enable'} mobile app access">
+            <span>${u.isMobileEnabled ? '● Active' : '○ Disabled'}</span>
+          </button>
+        </td>
+        <td style="padding: 11px 14px; text-align: right; white-space: nowrap;">
+          <button type="button" class="btn btn-sm btn-outline" onclick="openMobileAppUserModal('${jsDocId}')" style="padding: 4px 9px; font-size: 0.75rem; margin-right: 4px;" title="Edit user, role, or reset PIN">
+            ✏️ Edit / PIN
+          </button>
+          <button type="button" class="btn btn-sm btn-outline" onclick="deleteMobileAppUserRecord('${jsDocId}', '${jsName}')" style="padding: 4px 8px; font-size: 0.75rem; color: #dc2626; border-color: #fecaca;" title="Remove mobile app user">
+            🗑️
+          </button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function openMobileAppUserModal(docId = null) {
+  const dialog = document.getElementById('mobileAppUserDialog');
+  if (!dialog) return;
+
+  const titleEl = document.getElementById('mobileUserDialogTitle');
+  const subtitleEl = document.getElementById('mobileUserDialogSubtitle');
+  const pickerWrap = document.getElementById('mobileUserEmployeePickerWrap');
+  const fpInput = document.getElementById('mobileUserFingerprintId');
+  const pinInput = document.getElementById('mobileUserPin');
+  const pinHint = document.getElementById('mobileUserPinStatusHint');
+  const clearPinWrap = document.getElementById('mobileUserClearPinWrap');
+  const clearPinChk = document.getElementById('mobileUserClearPin');
+
+  if (pinInput) {
+    pinInput.value = '';
+    pinInput.type = 'password';
+  }
+  if (clearPinChk) clearPinChk.checked = false;
+
+  if (docId) {
+    const user = mobileAppUsersList.find(u => u.docId === docId);
+    if (!user) return;
+    if (titleEl) titleEl.textContent = `Edit Mobile User — ${user.fullName || user.docId}`;
+    if (subtitleEl) subtitleEl.textContent = `Firestore Doc ID: ${user.docId} • Organization: ${user.orgId}`;
+    if (pickerWrap) pickerWrap.style.display = 'none';
+    document.getElementById('mobileUserDocId').value = user.docId;
+    if (fpInput) {
+      fpInput.value = user.fingerprintId || '';
+      fpInput.readOnly = !user.isAuthRecord;
+    }
+    document.getElementById('mobileUserServiceId').value = user.employeeServiceId || '';
+    document.getElementById('mobileUserFullName').value = user.fullName || '';
+    document.getElementById('mobileUserEmail').value = user.email || '';
+    document.getElementById('mobileUserDepartment').value = user.department || 'General';
+    document.getElementById('mobileUserDesignation').value = user.designation || 'Staff';
+    document.getElementById('mobileUserRole').value = ['employee', 'manager', 'admin'].includes(user.role) ? user.role : 'employee';
+    document.getElementById('mobileUserEnabled').value = user.isMobileEnabled ? 'true' : 'false';
+    if (pinInput) pinInput.placeholder = user.hasPin ? 'Leave blank to keep current PIN' : 'Set a 4-digit login PIN';
+    if (pinHint) pinHint.textContent = user.hasPin ? 'Current status: PIN configured' : 'Current status: No PIN set';
+    if (clearPinWrap) clearPinWrap.style.display = user.hasPin ? 'flex' : 'none';
+  } else {
+    if (titleEl) titleEl.textContent = 'Enroll Mobile App User';
+    if (subtitleEl) subtitleEl.textContent = 'Link an employee to the mobile attendance app and configure their PIN & role.';
+    if (pickerWrap) pickerWrap.style.display = 'block';
+    document.getElementById('mobileUserDocId').value = '';
+    if (fpInput) {
+      fpInput.value = '';
+      fpInput.readOnly = false;
+    }
+    document.getElementById('mobileUserServiceId').value = '';
+    document.getElementById('mobileUserFullName').value = '';
+    document.getElementById('mobileUserEmail').value = '';
+    document.getElementById('mobileUserDepartment').value = 'General';
+    document.getElementById('mobileUserDesignation').value = 'Staff';
+    document.getElementById('mobileUserRole').value = 'employee';
+    document.getElementById('mobileUserEnabled').value = 'true';
+    if (pinInput) pinInput.placeholder = 'Enter 4-digit PIN (e.g. 1234)';
+    if (pinHint) pinHint.textContent = 'Recommended: 4-digit numeric PIN';
+    if (clearPinWrap) clearPinWrap.style.display = 'none';
+    await populateMobileEmployeeSelect();
+  }
+
+  dialog.showModal();
+}
+
+async function toggleMobileAppUserAccess(docId, enable) {
+  try {
+    const res = await fetch(`/api/mobile-users/${encodeURIComponent(docId)}/toggle`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orgId: getActiveMobileOrgId(), enabled: Boolean(enable) })
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(data.message || 'Mobile access updated', 'success');
+      await loadMobileAppUsers();
+    } else {
+      showToast(data.error || 'Failed to update mobile access', 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+async function deleteMobileAppUserRecord(docId, fullName) {
+  if (!confirm(`Remove mobile app user "${fullName}" (Doc: ${docId}) from Firestore?\n\nThis will revoke their mobile app login without deleting their employee or attendance records.`)) {
+    return;
+  }
+  try {
+    const res = await fetch(`/api/mobile-users/${encodeURIComponent(docId)}?orgId=${encodeURIComponent(getActiveMobileOrgId())}`, {
+      method: 'DELETE'
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(data.message || 'Mobile app user deleted', 'success');
+      await loadMobileAppUsers();
+    } else {
+      showToast(data.error || 'Failed to delete mobile user', 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+window.openMobileAppUserModal = openMobileAppUserModal;
+window.toggleMobileAppUserAccess = toggleMobileAppUserAccess;
+window.deleteMobileAppUserRecord = deleteMobileAppUserRecord;
 
 let isOrgSettingsTabFormInitialized = false;
 

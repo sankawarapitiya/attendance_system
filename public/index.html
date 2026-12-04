@@ -7028,6 +7028,183 @@ Loading application logs...
           </div>
         </div>
 
+        <!-- 2. Mobile App Users Management Card (Firestore mobile_app_users) -->
+        <div class="card" id="cardMobileAppUsers" style="box-shadow: var(--shadow-sm); border: 1px solid var(--border); margin-bottom: 24px;">
+          <div class="card-header" style="padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+            <div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 1.2rem;">📱</span>
+                <h3 style="margin: 0; font-size: 1.15rem; font-weight: 700; color: #1e293b;">Mobile App Users Management</h3>
+                <span class="badge" id="badgeMobileUsersTotal" style="background: #0f766e; color: #fff; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 10px;">0 Users</span>
+                <span class="badge" id="badgeMobileUsersActive" style="background: #dcfce7; color: #15803d; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 10px;">0 Active</span>
+                <span class="badge" id="badgeMobileUsersDisabled" style="background: #fee2e2; color: #b91c1c; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 10px;">0 Disabled</span>
+              </div>
+              <p style="margin: 4px 0 0 0; font-size: 0.82rem; color: #64748b;">
+                Manage staff mobile app access, 4-digit login PINs, biometric ID links, and roles synced directly with Cloud Firestore (<code>mobile_app_users</code>).
+              </p>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-sm btn-outline" id="btnRefreshMobileUsersTop" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.8rem; padding: 6px 12px;" title="Reload mobile users from Firestore">
+                <span>🔄 Refresh</span>
+              </button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenEnrollMobileUser" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.8rem; padding: 6px 14px; background: #0f766e; border-color: #0f766e;">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 14px; height: 14px;"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                <span>+ Enroll Mobile User</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card-body" style="padding: 18px 20px;">
+            <!-- Filter & Search Toolbar -->
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+              <div style="display: flex; align-items: center; gap: 8px; flex: 1; max-width: 420px;">
+                <input type="search" id="searchMobileUsersInput" class="form-control" placeholder="Search by name, biometric ID, service ID, or email..." style="font-size: 0.85rem; height: 36px;">
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <label for="selectFilterMobileUserRole" style="font-size: 0.82rem; font-weight: 600; color: #64748b; margin: 0;">Role:</label>
+                <select id="selectFilterMobileUserRole" class="form-control" style="font-size: 0.85rem; height: 36px; width: 130px;">
+                  <option value="all">All Roles</option>
+                  <option value="employee">Employee</option>
+                  <option value="manager">Manager</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <label for="selectFilterMobileUserStatus" style="font-size: 0.82rem; font-weight: 600; color: #64748b; margin: 0;">Access:</label>
+                <select id="selectFilterMobileUserStatus" class="form-control" style="font-size: 0.85rem; height: 36px; width: 130px;">
+                  <option value="all">All Status</option>
+                  <option value="active">Active</option>
+                  <option value="disabled">Disabled</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Mobile App Users Table -->
+            <div class="table-responsive" tabindex="0" role="region" aria-label="Mobile App Users Table" style="border: 1px solid #e2e8f0; border-radius: 8px; overflow-x: auto;">
+              <table class="table" id="tableMobileAppUsers" style="width: 100%; border-collapse: collapse; margin-bottom: 0;">
+                <thead style="background: #f8fafc; border-bottom: 2px solid #e2e8f0;">
+                  <tr>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700;">Employee / User</th>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700;">Biometric / Service ID</th>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700; text-align: center;">Role</th>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700; text-align: center;">Mobile PIN</th>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700; text-align: center;">Mobile Access</th>
+                    <th style="padding: 10px 14px; font-size: 0.78rem; text-transform: uppercase; color: #475569; font-weight: 700; text-align: right;">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="tbodyMobileAppUsers">
+                  <tr>
+                    <td colspan="6" style="text-align: center; padding: 30px; color: #94a3b8;">
+                      <span class="spin" style="width: 18px; height: 18px; border: 2px solid #0f766e; border-top-color: transparent; border-radius: 50%; display: inline-block; vertical-align: middle; margin-right: 8px;"></span>
+                      Loading mobile app users from Firestore...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Native Modal Dialog for Enrolling / Editing Mobile App Users -->
+        <dialog id="mobileAppUserDialog" class="mobile-user-dialog" closedby="any" aria-labelledby="mobileUserDialogTitle">
+          <div class="mobile-user-dialog-header">
+            <div>
+              <h1 id="mobileUserDialogTitle" style="margin: 0; font-size: 1.1rem; font-weight: 700; color: #0f172a;">Enroll Mobile App User</h1>
+              <p id="mobileUserDialogSubtitle" style="margin: 3px 0 0 0; font-size: 0.8rem; color: #64748b;">Link an employee to the mobile attendance app and configure their PIN &amp; role.</p>
+            </div>
+            <button type="button" class="btn-icon" id="btnCloseMobileUserDialog" aria-label="Close dialog" style="background: transparent; border: none; font-size: 1.25rem; cursor: pointer; color: #64748b; padding: 4px 8px;">&times;</button>
+          </div>
+          <form id="mobileAppUserForm" class="mobile-user-dialog-body">
+            <input type="hidden" id="mobileUserDocId" value="">
+
+            <!-- Quick Pick Employee (Enroll Mode) -->
+            <div id="mobileUserEmployeePickerWrap" class="form-group" style="margin-bottom: 14px; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 12px;">
+              <label for="mobileUserEmployeeSelect" style="font-size: 0.8rem; font-weight: 700; color: #115e59; display: block; margin-bottom: 6px;">
+                ⚡ Select Employee from Directory (Auto-Fills Details)
+              </label>
+              <select id="mobileUserEmployeeSelect" class="form-control" style="font-size: 0.85rem; height: 36px; background: #fff;" autofocus>
+                <option value="">-- Choose an enrolled employee or type manually below --</option>
+              </select>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group">
+                <label for="mobileUserFingerprintId" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Biometric / User ID <span style="color:#dc2626;">*</span></label>
+                <input type="text" id="mobileUserFingerprintId" class="form-control" placeholder="e.g. 43" required style="font-size: 0.86rem; height: 36px;">
+              </div>
+              <div class="form-group">
+                <label for="mobileUserServiceId" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Employee Service ID</label>
+                <input type="text" id="mobileUserServiceId" class="form-control" placeholder="e.g. EMP017" style="font-size: 0.86rem; height: 36px;">
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group">
+                <label for="mobileUserFullName" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Full Name <span style="color:#dc2626;">*</span></label>
+                <input type="text" id="mobileUserFullName" class="form-control" placeholder="Employee full name" required style="font-size: 0.86rem; height: 36px;">
+              </div>
+              <div class="form-group">
+                <label for="mobileUserEmail" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Email Address</label>
+                <input type="email" id="mobileUserEmail" class="form-control" placeholder="staff@office.gov.lk" style="font-size: 0.86rem; height: 36px;">
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group">
+                <label for="mobileUserDepartment" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Department</label>
+                <input type="text" id="mobileUserDepartment" class="form-control" placeholder="General" style="font-size: 0.86rem; height: 36px;">
+              </div>
+              <div class="form-group">
+                <label for="mobileUserDesignation" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Designation</label>
+                <input type="text" id="mobileUserDesignation" class="form-control" placeholder="Staff" style="font-size: 0.86rem; height: 36px;">
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px;">
+              <div class="form-group">
+                <label for="mobileUserRole" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">App Role</label>
+                <select id="mobileUserRole" class="form-control" style="font-size: 0.86rem; height: 36px;">
+                  <option value="employee">Employee (Self Attendance &amp; Leaves)</option>
+                  <option value="manager">Manager (Team Approvals &amp; Reports)</option>
+                  <option value="admin">Admin (Full Mobile Control)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="mobileUserEnabled" style="font-size: 0.8rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Mobile Access Status</label>
+                <select id="mobileUserEnabled" class="form-control" style="font-size: 0.86rem; height: 36px;">
+                  <option value="true">Active (Allowed to Login)</option>
+                  <option value="false">Disabled (Blocked)</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- PIN Section -->
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; margin-bottom: 16px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                <label for="mobileUserPin" style="font-size: 0.8rem; font-weight: 700; color: #334155; margin: 0;">
+                  🔑 Mobile Login PIN (4–6 Digits)
+                </label>
+                <span id="mobileUserPinStatusHint" style="font-size: 0.74rem; color: #64748b;"></span>
+              </div>
+              <div style="display: flex; gap: 8px; align-items: center;">
+                <input type="password" id="mobileUserPin" class="form-control" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" autocomplete="new-password" placeholder="Enter 4-digit PIN (leave blank to keep existing)" style="font-size: 0.88rem; height: 36px; font-family: monospace; letter-spacing: 0.15em; flex: 1;">
+                <button type="button" class="btn btn-sm btn-outline" id="btnToggleMobilePinVis" style="height: 36px; padding: 0 10px; font-size: 0.8rem;" title="Show / Hide PIN">👁️</button>
+                <button type="button" class="btn btn-sm btn-outline" id="btnGenerateMobilePin" style="height: 36px; padding: 0 10px; font-size: 0.78rem; white-space: nowrap;" title="Generate random 4-digit PIN">🎲 Auto PIN</button>
+              </div>
+              <label id="mobileUserClearPinWrap" style="display: none; align-items: center; gap: 6px; margin-top: 8px; font-size: 0.78rem; color: #b91c1c; cursor: pointer;">
+                <input type="checkbox" id="mobileUserClearPin">
+                <span>Clear existing PIN (require user to set a new PIN)</span>
+              </label>
+            </div>
+
+            <div class="mobile-user-dialog-footer">
+              <button type="button" class="btn btn-outline btn-sm" id="btnCancelMobileUserDialog" style="padding: 7px 14px;">Cancel</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="btnSaveMobileUser" style="padding: 7px 18px; background: #0f766e; border-color: #0f766e; font-weight: 700;">
+                Save Mobile User
+              </button>
+            </div>
+          </form>
+        </dialog>
+
         <!-- Security & Session Idle Timeout Card -->
         <div class="card" id="cardSecuritySettings" style="box-shadow: var(--shadow-sm); border: 1px solid var(--border); margin-bottom: 24px; overflow: hidden;">
           <div class="card-header" style="padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: #fff;">
