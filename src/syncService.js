@@ -835,8 +835,8 @@ function startAutoSync(intervalSeconds = 60, getSettingsFn) {
   if (cloudAttendanceSyncTimer) clearInterval(cloudAttendanceSyncTimer);
   cloudAttendanceSyncTimer = setInterval(async () => {
     try {
-      if (firebaseService.isSyncing) return;
       const status = await firebaseService.getStatus();
+      if (status.isSyncing) return;
       if (!status.configured || !status.enabled || !status.autoSync) return;
       if (status.quotaExceeded && status.quotaExceededUntil && Date.now() < status.quotaExceededUntil) {
         return;
@@ -849,7 +849,9 @@ function startAutoSync(intervalSeconds = 60, getSettingsFn) {
           notifyWs('FIREBASE_SYNC_PROGRESS', cloudRes);
         }
       }
-    } catch (err) {}
+    } catch (err) {
+      console.warn('[SYNC] Fast cloud attendance sync cycle error:', err.message);
+    }
   }, 10000);
 
   // 5. Periodic background cloud-first master sync to Firebase Firestore (every 30 mins)

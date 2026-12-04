@@ -1117,53 +1117,67 @@ async function insertAttendanceFromCloud(records) {
 
   return new Promise((resolve, reject) => {
     db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
-      const stmt = db.prepare(`
-        INSERT OR IGNORE INTO attendance_records (
-          user_sn, user_id, punch_time, verify_mode, verify_name,
-          punch_state, punch_state_name, work_code, temperature,
-          mask_status, device_ip, device_sn, source, org_id, synced_to_cloud, cloud_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-      `);
+      db.run('BEGIN TRANSACTION', (beginErr) => {
+        if (beginErr) return reject(beginErr);
 
-      let insertedCount = 0;
-      for (const rec of records) {
-        const verifyName = rec.verify_name || getVerifyModeName(rec.verify_mode || rec.verifyMode);
-        const punchStateName = rec.punch_state_name || getPunchStateName(rec.punch_state || rec.punchState);
-        const userId = String(rec.user_id || rec.userId || '').trim();
-        const punchTime = rec.punch_time || rec.punchTime;
-        if (!userId || !punchTime) continue;
-
-        stmt.run(
-          rec.user_sn || 0,
-          userId,
-          punchTime,
-          rec.verify_mode !== undefined ? rec.verify_mode : (rec.verifyMode !== undefined ? rec.verifyMode : 15),
-          verifyName,
-          rec.punch_state !== undefined ? rec.punch_state : (rec.punchState !== undefined ? rec.punchState : 0),
-          punchStateName,
-          rec.work_code || rec.workCode || 0,
-          rec.temperature !== undefined ? rec.temperature : null,
-          rec.mask_status !== undefined ? rec.mask_status : (rec.maskStatus !== undefined ? rec.maskStatus : null),
-          rec.device_ip || rec.deviceIp || 'Cloud Firestore',
-          rec.device_sn || rec.deviceSn || '',
-          rec.source || 'CLOUD_SYNC',
-          function (err) {
-            if (!err && this.changes > 0) {
-              insertedCount++;
-            }
+        const stmt = db.prepare(`
+          INSERT OR IGNORE INTO attendance_records (
+            user_sn, user_id, punch_time, verify_mode, verify_name,
+            punch_state, punch_state_name, work_code, temperature,
+            mask_status, device_ip, device_sn, source, org_id, synced_to_cloud, cloud_synced_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+        `, (prepErr) => {
+          if (prepErr) {
+            db.run('ROLLBACK', () => reject(prepErr));
+            return;
           }
-        );
-      }
 
-      stmt.finalize((err) => {
-        if (err) {
-          db.run('ROLLBACK');
-          return reject(err);
-        }
-        db.run('COMMIT', (commitErr) => {
-          if (commitErr) return reject(commitErr);
-          resolve({ inserted: insertedCount, total: records.length });
+          let insertedCount = 0;
+          for (const rec of records) {
+            const verifyName = rec.verify_name || getVerifyModeName(rec.verify_mode || rec.verifyMode);
+            const punchStateName = rec.punch_state_name || getPunchStateName(rec.punch_state || rec.punchState);
+            const userId = String(rec.user_id || rec.userId || '').trim();
+            const punchTime = rec.punch_time || rec.punchTime;
+            if (!userId || !punchTime) continue;
+
+            const orgId = String(rec.org_id || rec.organizationId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+
+            stmt.run(
+              rec.user_sn || 0,
+              userId,
+              punchTime,
+              rec.verify_mode !== undefined ? rec.verify_mode : (rec.verifyMode !== undefined ? rec.verifyMode : 15),
+              verifyName,
+              rec.punch_state !== undefined ? rec.punch_state : (rec.punchState !== undefined ? rec.punchState : 0),
+              punchStateName,
+              rec.work_code || rec.workCode || 0,
+              rec.temperature !== undefined ? rec.temperature : null,
+              rec.mask_status !== undefined ? rec.mask_status : (rec.maskStatus !== undefined ? rec.maskStatus : null),
+              rec.device_ip || rec.deviceIp || 'Cloud Firestore',
+              rec.device_sn || rec.deviceSn || '',
+              rec.source || 'CLOUD_SYNC',
+              orgId,
+              function (err) {
+                if (!err && this.changes > 0) {
+                  insertedCount++;
+                }
+              }
+            );
+          }
+
+          stmt.finalize((err) => {
+            if (err) {
+              db.run('ROLLBACK', () => reject(err));
+              return;
+            }
+            db.run('COMMIT', (commitErr) => {
+              if (commitErr) {
+                db.run('ROLLBACK', () => reject(commitErr));
+                return;
+              }
+              resolve({ inserted: insertedCount, total: records.length });
+            });
+          });
         });
       });
     });

@@ -3652,9 +3652,30 @@ select.form-control {
   color: #a16207;
 }
 
+.matrix-badge-lc {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+
 .matrix-badge-sl {
   background: #e0f2fe;
   color: #0369a1;
+}
+
+.matrix-badge-lv {
+  background: #f3e8ff;
+  color: #7e22ce;
+}
+
+.matrix-badge-dl {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.matrix-badge-cl {
+  background: #16a34a;
+  color: #ffffff;
 }
 
 .matrix-badge-off {
@@ -3665,6 +3686,52 @@ select.form-control {
 .matrix-badge-hol {
   background: #f3e8ff;
   color: #7e22ce;
+}
+
+/* Per-Row Status Legend Strip in All-Days Matrix */
+.matrix-table tbody tr.matrix-row-legend,
+.matrix-table tbody tr.matrix-row-legend:hover td {
+  background: #f8fafc !important;
+}
+
+.matrix-cell-legend {
+  padding: 4px 10px !important;
+  text-align: left !important;
+  background: #f8fafc !important;
+  border-top: 2px solid #cbd5e1 !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+  vertical-align: middle !important;
+}
+
+.matrix-legend-inner {
+  position: sticky;
+  inset-inline-start: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  max-width: calc(100vw - 90px);
+  font-size: 0.68rem;
+  line-height: 1.2;
+  color: #475569;
+}
+
+.matrix-legend-title {
+  font-weight: 800;
+  color: #334155;
+  text-transform: uppercase;
+  font-size: 0.64rem;
+  letter-spacing: 0.03em;
+  margin-right: 2px;
+}
+
+.matrix-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  font-weight: 600;
+  color: #334155;
 }
 
 /* Totals Columns in Matrix */
@@ -4182,6 +4249,53 @@ select.form-control {
   #tab-reports.monthly-matrix-active .matrix-tot-worked   { width: 32px !important; min-width: 32px !important; font-size: 4.2pt !important; }
   #tab-reports.monthly-matrix-active .matrix-tot-ot       { width: 16px !important; min-width: 16px !important; }
   #tab-reports.monthly-matrix-active .matrix-tot-att      { width: 18px !important; min-width: 18px !important; }
+
+  /* Per-Row Status Legend Print Styles */
+  #tab-reports.monthly-matrix-active tr.matrix-row-legend {
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  #tab-reports.monthly-matrix-active td.matrix-cell-legend {
+    padding: 1.5px 4px !important;
+    background: #f8fafc !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    border: 0.5pt solid #cbd5e1 !important;
+    border-top: 1pt solid #64748b !important;
+  }
+
+  #tab-reports.monthly-matrix-active .matrix-legend-inner {
+    position: static !important;
+    inset-inline-start: auto !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    gap: 1.5px 6px !important;
+    max-width: none !important;
+    width: 100% !important;
+    font-size: 4.3pt !important;
+    line-height: 1.1 !important;
+  }
+
+  #tab-reports.monthly-matrix-active .matrix-legend-title {
+    font-size: 4.3pt !important;
+    font-weight: 800 !important;
+  }
+
+  #tab-reports.monthly-matrix-active .matrix-legend-item {
+    gap: 1.5px !important;
+    font-size: 4.3pt !important;
+  }
+
+  #tab-reports.monthly-matrix-active .matrix-legend-item .matrix-badge {
+    font-size: 4pt !important;
+    padding: 0.2px 1.5px !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
 
   /* Proposed Layout Print Styles */
   #tab-reports.monthly-matrix-active tr.matrix-row-emp-banner {

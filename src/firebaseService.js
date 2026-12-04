@@ -570,15 +570,20 @@ class FirebaseService {
     };
   }
 
-  /**
-   * Returns complete real-time status of Firebase Firestore connection & sync stats.
-   */
-  async getStatus() {
+  _resetStaleSyncLockIfNeeded() {
     if (this.isSyncing && this.syncStartTime && (Date.now() - this.syncStartTime > 120000)) {
+      console.warn('[FIREBASE] Detected stale sync lock (>120s); resetting isSyncing to IDLE.');
       this.isSyncing = false;
       this.syncProgress.isSyncing = false;
       this.syncProgress.state = 'IDLE';
     }
+  }
+
+  /**
+   * Returns complete real-time status of Firebase Firestore connection & sync stats.
+   */
+  async getStatus() {
+    this._resetStaleSyncLockIfNeeded();
     const orgConfig = await this.getOrganizationConfig();
     const stats = await getCloudSyncStats();
     const isConfigured = fs.existsSync(DEFAULT_KEY_PATH) && !!this.keyData;
@@ -626,6 +631,7 @@ class FirebaseService {
    * OFFLINE-FIRST: If connection fails or quota is full, records remain untouched in SQLite with synced_to_cloud = 0.
    */
   async syncPendingAttendance(options = {}) {
+    this._resetStaleSyncLockIfNeeded();
     if (this.isSyncing) {
       this._pendingUploadRequested = true;
       return { success: false, inProgress: true, message: 'Sync already in progress (queued for next tick)', syncProgress: this.syncProgress };
@@ -997,6 +1003,7 @@ class FirebaseService {
    * - Supports directions: 'two_way' (default), 'upload', 'download'.
    */
   async twoWaySync(options = {}) {
+    this._resetStaleSyncLockIfNeeded();
     if (this.isSyncing) {
       return { success: false, message: 'Sync already in progress', syncProgress: this.syncProgress };
     }
@@ -3326,7 +3333,8 @@ class FirebaseService {
         mask_status: d.maskStatus !== undefined ? d.maskStatus : null,
         device_ip: d.deviceIp || 'Cloud Firestore',
         device_sn: d.deviceSn || '',
-        source: d.source || 'CLOUD_SYNC'
+        source: d.source || 'CLOUD_SYNC',
+        org_id: (d.organizationId || orgId).trim().toUpperCase()
       });
     });
 
@@ -3444,6 +3452,7 @@ class FirebaseService {
    * Highly optimized for multi-server deployments and Google Cloud Firestore free-tier quotas.
    */
   async syncAllCloudFirst(options = {}) {
+    this._resetStaleSyncLockIfNeeded();
     if (this.isSyncing) {
       return { success: false, inProgress: true, message: 'Sync already in progress', syncProgress: this.syncProgress };
     }

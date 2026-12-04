@@ -3256,10 +3256,94 @@ const MATRIX_CHUNK_SIZE = 25;
 let matrixInfiniteObserver = null;
 let matrixScrollHandler = null;
 
+function resolveMatrixPunchBadge(d) {
+  const status = String(d?.daily_status || '');
+  if (status.includes('Half Day') || status.includes('Half-Day')) {
+    return { badgeClass: 'matrix-badge-hd', badgeText: 'HD' };
+  }
+  if (status.includes('Duty') || status.includes('Official Duty')) {
+    return { badgeClass: 'matrix-badge-dl', badgeText: 'DL' };
+  }
+  if (status.includes('Compensatory')) {
+    return { badgeClass: 'matrix-badge-cl', badgeText: 'CL' };
+  }
+  if (status.includes('Short Leave')) {
+    return { badgeClass: 'matrix-badge-sl', badgeText: 'SL' };
+  }
+  if (status.includes('Grace')) {
+    return { badgeClass: 'matrix-badge-grace', badgeText: 'LT' };
+  }
+  if (status.includes('Late')) {
+    return { badgeClass: 'matrix-badge-lc', badgeText: 'LC' };
+  }
+  if (status.includes('Approved Leave') || status.includes('Leave (Approved)')) {
+    return { badgeClass: 'matrix-badge-lv', badgeText: 'LV' };
+  }
+  if (status.includes('Pending Leave') || (status.includes('Leave Requested') && status.includes('Pending'))) {
+    return { badgeClass: 'matrix-badge-grace', badgeText: 'PL' };
+  }
+  if (d?.day_type === 'WEEKEND') {
+    return { badgeClass: 'matrix-badge-p', badgeText: 'W-WRK' };
+  }
+  if (d?.day_type === 'HOLIDAY') {
+    return { badgeClass: 'matrix-badge-hol', badgeText: 'H-WRK' };
+  }
+  return { badgeClass: 'matrix-badge-p', badgeText: 'P' };
+}
+
+function getVisibleMatrixStandardColSpan(dateList) {
+  const colStates = state.report.columns?.monthly_matrix || {};
+  let leftCols = 0;
+  if (colStates['col-idx'] !== false) leftCols++;
+  if (colStates['col-uid'] !== false) leftCols++;
+  if (colStates['col-emp'] !== false) leftCols++;
+  if (colStates['col-dept'] !== false) leftCols++;
+  if (colStates['col-shift'] !== false) leftCols++;
+  const totalsCols = colStates['col-totals'] !== false ? 9 : 0;
+  return leftCols + (dateList ? dateList.length : 0) + totalsCols;
+}
+
+const MATRIX_LEGEND_ITEMS = [
+  { code: 'P', label: 'Present', cls: 'matrix-badge-p' },
+  { code: 'LC', label: 'Late Covered', cls: 'matrix-badge-lc' },
+  { code: 'LT', label: 'Grace', cls: 'matrix-badge-grace' },
+  { code: 'SL', label: 'Short Leave', cls: 'matrix-badge-sl' },
+  { code: 'HD', label: 'Half Day', cls: 'matrix-badge-hd' },
+  { code: 'A', label: 'Absent', cls: 'matrix-badge-a' },
+  { code: 'LV', label: 'Leave', cls: 'matrix-badge-lv' },
+  { code: 'DL', label: 'Duty Leave', cls: 'matrix-badge-dl' },
+  { code: 'CL', label: 'Comp. Leave', cls: 'matrix-badge-cl' },
+  { code: 'PL', label: 'Pending Leave', cls: 'matrix-badge-grace' },
+  { code: 'OFF', label: 'Weekend', cls: 'matrix-badge-off' },
+  { code: 'HOL', label: 'Holiday', cls: 'matrix-badge-hol' },
+  { code: 'W-WRK', label: 'Weekend Work', cls: 'matrix-badge-p' },
+  { code: 'H-WRK', label: 'Holiday Work', cls: 'matrix-badge-hol' }
+];
+
+const MATRIX_LEGEND_INNER_HTML = MATRIX_LEGEND_ITEMS.map(item =>
+  `<span class="matrix-legend-item"><span class="matrix-badge ${item.cls}">${item.code}</span><span>${item.label}</span></span>`
+).join('');
+
+function renderMatrixRowLegendHtml(colSpan) {
+  return `
+    <tr class="matrix-row-legend">
+      <td colspan="${colSpan}" class="matrix-cell-legend">
+        <div class="matrix-legend-inner">
+          <span class="matrix-legend-title">Legend:</span>
+          ${MATRIX_LEGEND_INNER_HTML}
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
 function renderMatrixProposedEmployeeRows(rec, i, dateList) {
   const emp = rec.employee || {};
   const tot = rec.totals || {};
   const days = rec.days || {};
+
+  // Row 0: Status Legend Strip on top of each employee block
+  const legendHtml = renderMatrixRowLegendHtml(dateList.length);
 
   // Row 1: Employee Header Banner
   const bannerHtml = `
@@ -3278,8 +3362,8 @@ function renderMatrixProposedEmployeeRows(rec, i, dateList) {
             <span class="matrix-banner-pill" style="background:#dcfce7; color:#15803d;" title="Days Present">Pres: <strong>${tot.daysPresent || 0}d</strong></span>
             <span class="matrix-banner-pill" style="background:#fee2e2; color:#b91c1c;" title="Days Absent">Abs: <strong>${tot.daysAbsent || 0}d</strong></span>
             <span class="matrix-banner-pill" style="background:#ffedd5; color:#c2410c;" title="Half Days">HD: <strong>${tot.halfDays || 0}</strong></span>
-            <span class="matrix-banner-pill" style="background:#fef9c3; color:#854d0e;" title="Morning Grace Used">Grace: <strong>${tot.graceUsed || 0}</strong></span>
-            <span class="matrix-banner-pill" style="background:#f0f9ff; color:#0284c7;" title="Short Leaves Used">SL: <strong>${tot.shortLeaveUsed || 0}</strong></span>
+            <span class="matrix-banner-pill" style="background:#fef9c3; color:#854d0e;" title="LT - Morning Grace Used">Grace: <strong>${tot.graceUsed || 0}</strong></span>
+            <span class="matrix-banner-pill" style="background:#f0f9ff; color:#0284c7;" title="SL - Short Leaves Used">SL: <strong>${tot.shortLeaveUsed || 0}</strong></span>
             <span class="matrix-banner-pill" style="background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe;" title="Total Worked Hours">Worked: <strong>${tot.totalWorkedFormatted || '0h'}</strong></span>
             <span class="matrix-banner-pill" style="background:#f3e8ff; color:#7e22ce;" title="Total Overtime Hours">OT: <strong>${tot.totalOtHours > 0 ? `+${tot.totalOtHours}H` : '0H'}</strong></span>
             <span class="matrix-banner-pill" style="background:#ccfbf1; color:#0f766e;" title="Attendance Rate">Att: <strong>${tot.attendance_pct || '0%'}</strong></span>
@@ -3309,37 +3393,7 @@ function renderMatrixProposedEmployeeRows(rec, i, dateList) {
     }
 
     if (d.punch_count > 0) {
-      let badgeClass = 'matrix-badge-p';
-      let badgeText = 'P';
-
-      if (d.daily_status && d.daily_status.includes('Half Day')) {
-        badgeClass = 'matrix-badge-hd';
-        badgeText = 'HD';
-      } else if (d.daily_status && (d.daily_status.includes('Duty') || d.daily_status.includes('Official Duty'))) {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'DL';
-      } else if (d.daily_status && d.daily_status.includes('Compensatory')) {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'CL';
-      } else if (d.daily_status && d.daily_status.includes('Leave')) {
-        badgeClass = 'matrix-badge-sl';
-        badgeText = 'LV';
-      } else if (d.daily_status && d.daily_status.includes('Grace')) {
-        badgeClass = 'matrix-badge-grace';
-        badgeText = 'G';
-      } else if (d.daily_status && d.daily_status.includes('Short Leave')) {
-        badgeClass = 'matrix-badge-sl';
-        badgeText = 'SL';
-      } else if (d.daily_status && d.daily_status.includes('Late')) {
-        badgeClass = 'matrix-badge-grace';
-        badgeText = 'L';
-      } else if (d.day_type === 'WEEKEND') {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'W-WRK';
-      } else if (d.day_type === 'HOLIDAY') {
-        badgeClass = 'matrix-badge-hol';
-        badgeText = 'H-WRK';
-      }
+      const { badgeClass, badgeText } = resolveMatrixPunchBadge(d);
 
       const inTime = d.check_in_time !== '-' ? d.check_in_time.slice(0, 5) : '--:--';
       const outTime = d.check_out_time !== '-' ? d.check_out_time.slice(0, 5) : '--:--';
@@ -3369,7 +3423,7 @@ function renderMatrixProposedEmployeeRows(rec, i, dateList) {
         <td class="matrix-cell-max" style="background: #eff6ff;" title="${dStr} (${dName}): ${escapeHtml(d.daily_status)}">
           <span class="matrix-max-day-tag ${dayTagClass}">${dayNum} ${dName}</span>
           <div class="matrix-time-off-max">
-            <span class="matrix-badge matrix-badge-p" style="font-size:0.75rem; padding: 2px 6px; background:#0284c7; color:#fff;">DUTY LV</span>
+            <span class="matrix-badge matrix-badge-dl" style="font-size:0.75rem; padding: 2px 6px;">DUTY LV</span>
           </div>
           <div class="matrix-max-badge-row"><span class="text-muted" style="font-size:0.72rem;">Approved</span></div>
         </td>
@@ -3379,22 +3433,32 @@ function renderMatrixProposedEmployeeRows(rec, i, dateList) {
         <td class="matrix-cell-max" style="background: #f0fdf4;" title="${dStr} (${dName}): ${escapeHtml(d.daily_status)}">
           <span class="matrix-max-day-tag ${dayTagClass}">${dayNum} ${dName}</span>
           <div class="matrix-time-off-max">
-            <span class="matrix-badge matrix-badge-p" style="font-size:0.75rem; padding: 2px 6px; background:#16a34a; color:#fff;">COMP LV</span>
+            <span class="matrix-badge matrix-badge-cl" style="font-size:0.75rem; padding: 2px 6px;">COMP LV</span>
           </div>
           <div class="matrix-max-badge-row"><span class="text-muted" style="font-size:0.72rem;">Approved</span></div>
         </td>
       `;
-    } else if (d.daily_status && d.daily_status.includes('Leave (Approved)')) {
+    } else if (d.daily_status && d.daily_status.includes('Short Leave')) {
+      return `
+        <td class="matrix-cell-max" style="background: #f0f9ff;" title="${dStr} (${dName}): ${escapeHtml(d.daily_status)}">
+          <span class="matrix-max-day-tag ${dayTagClass}">${dayNum} ${dName}</span>
+          <div class="matrix-time-off-max">
+            <span class="matrix-badge matrix-badge-sl" style="font-size:0.75rem; padding: 2px 6px;">SL</span>
+          </div>
+          <div class="matrix-max-badge-row"><span class="text-muted" style="font-size:0.72rem;">Short Lv</span></div>
+        </td>
+      `;
+    } else if (d.daily_status && (d.daily_status.includes('Approved Leave') || d.daily_status.includes('Leave (Approved)'))) {
       return `
         <td class="matrix-cell-max" style="background: #faf5ff;" title="${dStr} (${dName}): ${escapeHtml(d.daily_status)}">
           <span class="matrix-max-day-tag ${dayTagClass}">${dayNum} ${dName}</span>
           <div class="matrix-time-off-max">
-            <span class="matrix-badge matrix-badge-sl" style="font-size:0.75rem; padding: 2px 6px;">LEAVE</span>
+            <span class="matrix-badge matrix-badge-lv" style="font-size:0.75rem; padding: 2px 6px;">LEAVE</span>
           </div>
           <div class="matrix-max-badge-row"><span class="text-muted" style="font-size:0.72rem;">Approved</span></div>
         </td>
       `;
-    } else if (d.daily_status && d.daily_status.includes('Pending Leave')) {
+    } else if (d.daily_status && (d.daily_status.includes('Pending Leave') || (d.daily_status.includes('Leave Requested') && d.daily_status.includes('Pending')))) {
       return `
         <td class="matrix-cell-max" style="background: #fffbeb;" title="${dStr} (${dName}): ${escapeHtml(d.daily_status)}">
           <span class="matrix-max-day-tag ${dayTagClass}">${dayNum} ${dName}</span>
@@ -3437,13 +3501,15 @@ function renderMatrixProposedEmployeeRows(rec, i, dateList) {
     }
   }).join('');
 
-  return bannerHtml + `<tr class="matrix-row-max-times">${daysCellsHtml}</tr>`;
+  return legendHtml + bannerHtml + `<tr class="matrix-row-max-times">${daysCellsHtml}</tr>`;
 }
 
 function renderMatrixStandardEmployeeRow(rec, i, dateList) {
   const emp = rec.employee || {};
   const tot = rec.totals || {};
   const days = rec.days || {};
+
+  const legendHtml = renderMatrixRowLegendHtml(getVisibleMatrixStandardColSpan(dateList));
 
   const dayCellsHtml = dateList.map(dStr => {
     const d = days[dStr];
@@ -3455,37 +3521,7 @@ function renderMatrixStandardEmployeeRow(rec, i, dateList) {
     }
 
     if (d.punch_count > 0) {
-      let badgeClass = 'matrix-badge-p';
-      let badgeText = 'P';
-
-      if (d.daily_status && d.daily_status.includes('Half Day')) {
-        badgeClass = 'matrix-badge-hd';
-        badgeText = 'HD';
-      } else if (d.daily_status && (d.daily_status.includes('Duty') || d.daily_status.includes('Official Duty'))) {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'DL';
-      } else if (d.daily_status && d.daily_status.includes('Compensatory')) {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'CL';
-      } else if (d.daily_status && d.daily_status.includes('Leave')) {
-        badgeClass = 'matrix-badge-sl';
-        badgeText = 'LV';
-      } else if (d.daily_status && d.daily_status.includes('Grace')) {
-        badgeClass = 'matrix-badge-grace';
-        badgeText = 'G';
-      } else if (d.daily_status && d.daily_status.includes('Short Leave')) {
-        badgeClass = 'matrix-badge-sl';
-        badgeText = 'SL';
-      } else if (d.daily_status && d.daily_status.includes('Late')) {
-        badgeClass = 'matrix-badge-grace';
-        badgeText = 'L';
-      } else if (d.day_type === 'WEEKEND') {
-        badgeClass = 'matrix-badge-p';
-        badgeText = 'W-WRK';
-      } else if (d.day_type === 'HOLIDAY') {
-        badgeClass = 'matrix-badge-hol';
-        badgeText = 'H-WRK';
-      }
+      const { badgeClass, badgeText } = resolveMatrixPunchBadge(d);
 
       const inTime = d.check_in_time !== '-' ? d.check_in_time.slice(0, 5) : '--:--';
       const outTime = d.check_out_time !== '-' ? d.check_out_time.slice(0, 5) : '--:--';
@@ -3506,25 +3542,32 @@ function renderMatrixStandardEmployeeRow(rec, i, dateList) {
     } else if (d.daily_status && (d.daily_status.includes('Duty') || d.daily_status.includes('Official Duty'))) {
       return `
         <td class="matrix-cell" style="background: #eff6ff;" title="${dStr}: ${escapeHtml(d.daily_status)}">
-          <span class="matrix-badge" style="background:#0284c7; color:#fff; font-size:0.7rem; padding:1px 4px; border-radius:3px;">DL</span>
+          <span class="matrix-badge matrix-badge-dl" style="font-size:0.7rem; padding:1px 4px; border-radius:3px;">DL</span>
           <div class="matrix-cell-empty-line" style="font-size:0.68rem; color:#0284c7;">Duty</div>
         </td>
       `;
     } else if (d.daily_status && d.daily_status.includes('Compensatory')) {
       return `
         <td class="matrix-cell" style="background: #f0fdf4;" title="${dStr}: ${escapeHtml(d.daily_status)}">
-          <span class="matrix-badge" style="background:#16a34a; color:#fff; font-size:0.7rem; padding:1px 4px; border-radius:3px;">CL</span>
+          <span class="matrix-badge matrix-badge-cl" style="font-size:0.7rem; padding:1px 4px; border-radius:3px;">CL</span>
           <div class="matrix-cell-empty-line" style="font-size:0.68rem; color:#16a34a;">Comp</div>
         </td>
       `;
-    } else if (d.daily_status && d.daily_status.includes('Leave (Approved)')) {
+    } else if (d.daily_status && d.daily_status.includes('Short Leave')) {
+      return `
+        <td class="matrix-cell" style="background: #f0f9ff;" title="${dStr}: ${escapeHtml(d.daily_status)}">
+          <span class="matrix-badge matrix-badge-sl" style="font-size:0.7rem; padding:1px 4px;">SL</span>
+          <div class="matrix-cell-empty-line" style="font-size:0.68rem; color:#0369a1;">Short Lv</div>
+        </td>
+      `;
+    } else if (d.daily_status && (d.daily_status.includes('Approved Leave') || d.daily_status.includes('Leave (Approved)'))) {
       return `
         <td class="matrix-cell" style="background: #faf5ff;" title="${dStr}: ${escapeHtml(d.daily_status)}">
-          <span class="matrix-badge matrix-badge-sl" style="font-size:0.7rem; padding:1px 4px;">LV</span>
+          <span class="matrix-badge matrix-badge-lv" style="font-size:0.7rem; padding:1px 4px;">LV</span>
           <div class="matrix-cell-empty-line" style="font-size:0.68rem; color:#7e22ce;">Leave</div>
         </td>
       `;
-    } else if (d.daily_status && d.daily_status.includes('Pending Leave')) {
+    } else if (d.daily_status && (d.daily_status.includes('Pending Leave') || (d.daily_status.includes('Leave Requested') && d.daily_status.includes('Pending')))) {
       return `
         <td class="matrix-cell" style="background: #fffbeb;" title="${dStr}: ${escapeHtml(d.daily_status)}">
           <span class="matrix-badge matrix-badge-grace" style="font-size:0.7rem; padding:1px 4px;">PL</span>
@@ -3555,8 +3598,8 @@ function renderMatrixStandardEmployeeRow(rec, i, dateList) {
     }
   }).join('');
 
-  return `
-    <tr>
+  return legendHtml + `
+    <tr class="matrix-row-emp-std">
       <td class="matrix-col-idx text-muted font-mono" data-col="col-idx">${i + 1}</td>
       <td class="matrix-col-uid font-mono" data-col="col-uid">${emp.user_id}</td>
       <td class="matrix-col-name" data-col="col-emp" title="${escapeHtml(emp.employee_name || 'Unassigned')}">
@@ -3756,8 +3799,8 @@ function renderMonthlyMatrixTable(data) {
         <th class="matrix-tot-th matrix-tot-pres" data-col="col-totals" style="color: #15803d;" title="Days Present">Pres</th>
         <th class="matrix-tot-th matrix-tot-abs" data-col="col-totals" style="color: #b91c1c;" title="Days Absent">Abs</th>
         <th class="matrix-tot-th matrix-tot-hd" data-col="col-totals" style="color: #c2410c;" title="Half Days">HD</th>
-        <th class="matrix-tot-th matrix-tot-grace" data-col="col-totals" style="color: #a16207;" title="Morning Grace Days Used">Grace</th>
-        <th class="matrix-tot-th matrix-tot-sl" data-col="col-totals" style="color: #0369a1;" title="Short Leaves Used">SL</th>
+        <th class="matrix-tot-th matrix-tot-grace" data-col="col-totals" style="color: #a16207;" title="LT - Morning Grace Days Used">Grace</th>
+        <th class="matrix-tot-th matrix-tot-sl" data-col="col-totals" style="color: #0369a1;" title="SL - Short Leaves Used">SL</th>
         <th class="matrix-tot-th matrix-tot-worked" data-col="col-totals" style="color: #1d4ed8; min-width: 72px;" title="Total Worked Hours">Worked</th>
         <th class="matrix-tot-th matrix-tot-ot" data-col="col-totals" style="color: #7e22ce; min-width: 48px;" title="Total Overtime Hours">OT</th>
         <th class="matrix-tot-th matrix-tot-att" data-col="col-totals" style="color: #0284c7; min-width: 48px;" title="Attendance Percentage">Att %</th>
@@ -3882,6 +3925,14 @@ function applyReportColumnStyles() {
           }
         `;
       }
+    }
+
+    // Keep per-row legend colspan aligned with visible columns in Standard 1-Row layout
+    if (window.matrixRenderState && window.matrixRenderState.layout !== 'proposed') {
+      const visibleSpan = getVisibleMatrixStandardColSpan(window.matrixRenderState.dateList);
+      document.querySelectorAll('#reportMatrixBody .matrix-cell-legend').forEach(td => {
+        td.setAttribute('colspan', String(visibleSpan));
+      });
     }
   }
 
