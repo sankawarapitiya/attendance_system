@@ -18520,13 +18520,124 @@ window.toggleCompCustomDateUI = toggleCompCustomDateUI;
 window.onCompensatoryDateSelectChanged = onCompensatoryDateSelectChanged;
 window.loadCompensatoryEligibleDates = loadCompensatoryEligibleDates;
 
+// ============================================================================
+// SYSTEM SOFTWARE UPDATES (GIT PULL) UI LOGIC
+// ============================================================================
+async function checkSystemUpdates(showToastResult = false) {
+  const badge = document.getElementById('badgeSystemUpdateStatus');
+  const branchEl = document.getElementById('sysUpdateBranch');
+  const currEl = document.getElementById('sysUpdateCurrentCommit');
+  const latestEl = document.getElementById('sysUpdateLatestCommit');
+  const changelogBox = document.getElementById('sysUpdateChangelogBox');
+  const btnApply = document.getElementById('btnApplySystemUpdate');
+  const btnCheck = document.getElementById('btnCheckSystemUpdates');
+
+  if (btnCheck) btnCheck.disabled = true;
+  if (badge) {
+    badge.textContent = 'CHECKING...';
+    badge.style.background = '#f1f5f9';
+    badge.style.color = '#475569';
+  }
+
+  try {
+    const res = await fetch('/api/system/update-status');
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Could not check updates');
+
+    if (branchEl) branchEl.textContent = data.branch || '—';
+    if (currEl) currEl.textContent = data.currentCommit || '—';
+    if (latestEl) latestEl.textContent = data.latestCommit || '—';
+
+    if (data.updateAvailable) {
+      if (badge) {
+        badge.textContent = `${data.commitsBehind} UPDATE(S) AVAILABLE`;
+        badge.style.background = '#fef3c7';
+        badge.style.color = '#b45309';
+      }
+      if (btnApply) btnApply.style.display = 'inline-flex';
+      if (changelogBox) {
+        const items = (data.changelog || []).map(c => `<li><code>${escapeHtml(c.hash)}</code> ${escapeHtml(c.message)} <span style="color:#b45309;">(${escapeHtml(c.date)})</span></li>`).join('');
+        changelogBox.innerHTML = `<strong>Incoming Updates (${data.commitsBehind} commit${data.commitsBehind === 1 ? '' : 's'}):</strong><ul style="margin:6px 0 0 18px; padding:0;">${items}</ul>`;
+        changelogBox.style.display = 'block';
+      }
+      if (showToastResult) {
+        showToast(`${data.commitsBehind} new update(s) available on Git (${data.branch})!`, 'info', 5000);
+      }
+    } else {
+      if (badge) {
+        badge.textContent = data.offline ? 'OFFLINE' : 'UP TO DATE';
+        badge.style.background = data.offline ? '#fee2e2' : '#dcfce7';
+        badge.style.color = data.offline ? '#991b1b' : '#15803d';
+      }
+      if (btnApply) btnApply.style.display = 'none';
+      if (changelogBox) changelogBox.style.display = 'none';
+      if (showToastResult) {
+        showToast(data.offline ? 'Offline: could not reach Git remote.' : 'System is already up to date.', 'success', 3500);
+      }
+    }
+  } catch (err) {
+    if (badge) {
+      badge.textContent = 'CHECK FAILED';
+      badge.style.background = '#fee2e2';
+      badge.style.color = '#991b1b';
+    }
+    if (showToastResult) showToast(`Update check failed: ${err.message}`, 'error');
+  } finally {
+    if (btnCheck) btnCheck.disabled = false;
+  }
+}
+
+async function triggerSystemUpdate() {
+  const btnApply = document.getElementById('btnApplySystemUpdate');
+  if (!confirm('Pull latest updates from Git and restart the Attendance System server now?')) return;
+
+  if (btnApply) {
+    btnApply.disabled = true;
+    btnApply.textContent = 'Updating...';
+  }
+  showToast('Pulling latest updates from Git...', 'info', 5000);
+
+  try {
+    const res = await fetch('/api/system/update-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoRestart: true })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Update failed');
+
+    showToast(data.message || 'Update applied! Reloading...', 'success', 6000);
+    if (data.updated) {
+      setTimeout(() => window.location.reload(), 4000);
+    }
+  } catch (err) {
+    showToast(`Update failed: ${err.message}`, 'error', 6000);
+  } finally {
+    if (btnApply) {
+      btnApply.disabled = false;
+      btnApply.textContent = 'Update Now (Git Pull)';
+    }
+  }
+}
+
+function initSystemUpdatesUI() {
+  document.getElementById('btnCheckSystemUpdates')?.addEventListener('click', () => checkSystemUpdates(true));
+  document.getElementById('btnApplySystemUpdate')?.addEventListener('click', triggerSystemUpdate);
+  checkSystemUpdates(false);
+}
+
+window.checkSystemUpdates = checkSystemUpdates;
+window.triggerSystemUpdate = triggerSystemUpdate;
+
 // Hook into app initialization
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => {
     initLeaveManagementEvents();
     loadLeaveCategories();
+    initSystemUpdatesUI();
   });
 } else {
   initLeaveManagementEvents();
   loadLeaveCategories();
+  initSystemUpdatesUI();
 }

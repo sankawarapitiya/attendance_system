@@ -5420,4 +5420,120 @@ router.post('/partition/create', async (req, res) => {
   }
 });
 
+// ============================================================================
+// SYSTEM SOFTWARE UPDATE (GIT PULL) ENDPOINTS
+// ============================================================================
+
+const { execFile } = require('child_process');
+const runGitCmd = (args, cwd) => new Promise((resolve, reject) => {
+  execFile('git', args, { cwd, timeout: 30000, windowsHide: true }, (err, stdout, stderr) => {
+    if (err) return reject(new Error((stderr || err.message || '').trim()));
+    resolve((stdout || '').trim());
+  });
+});
+
+// GET /api/system/update-status - Check if newer commits are available on remote Git branch
+router.get('/system/update-status', async (req, res) => {
+  const repoDir = path.join(__dirname, '..');
+  try {
+    const branch = await runGitCmd(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir);
+    const currentCommit = await runGitCmd(['rev-parse', '--short', 'HEAD'], repoDir);
+    const currentMessage = await runGitCmd(['log', '-1', '--pretty=%s'], repoDir);
+
+    // Fetch latest remote refs (best-effort if offline)
+    let fetchError = null;
+    try {
+      await runGitCmd(['fetch', 'origin', branch], repoDir);
+    } catch (fErr) {
+      fetchError = fErr.message;
+    }
+
+    let commitsBehind = 0;
+    let latestCommit = currentCommit;
+    let changelog = [];
+
+    if (!fetchError) {
+      const behindStr = await runGitCmd(['rev-list', '--count', `HEAD..origin/${branch}`], repoDir);
+      commitsBehind = parseInt(behindStr, 10) || 0;
+      latestCommit = await runGitCmd(['rev-parse', '--short', `origin/${branch}`], repoDir);
+      if (commitsBehind > 0) {
+        const logOut = await runGitCmd(['log', `HEAD..origin/${branch}`, '--pretty=%h|%s|%ar', '-n', '10'], repoDir);
+        changelog = logOut ? logOut.split(/\r?\n/).filter(Boolean).map(line => {
+          const [hash, message, date] = line.split('|');
+          return { hash, message, date };
+        }) : [];
+      }
+    }
+
+    res.json({
+      success: true,
+      branch,
+      currentCommit,
+      currentMessage,
+      latestCommit,
+      commitsBehind,
+      updateAvailable: commitsBehind > 0,
+      changelog,
+      offline: Boolean(fetchError),
+      fetchError
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/system/update-now - Pull latest updates from Git and install any new dependencies
+router.post('/system/update-now', async (req, res) => {
+  const repoDir = path.join(__dirname, '..');
+  try {
+    const branch = await runGitCmd(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir);
+    const beforeCommit = await runGitCmd(['rev-parse', '--short', 'HEAD'], repoDir);
+
+    await runGitCmd(['fetch', 'origin', branch], repoDir);
+    const pullOutput = await runGitCmd(['pull', '--ff-only', 'origin', branch], repoDir);
+    const afterCommit = await runGitCmd(['rev-parse', '--short', 'HEAD'], repoDir);
+
+    let npmInstalled = false;
+    if (beforeCommit !== afterCommit) {
+      try {
+        const diffFiles = await runGitCmd(['diff', '--name-only', `${beforeCommit}..${afterCommit}`], repoDir);
+        if (diffFiles.includes('package.json')) {
+          await new Promise((resolve, reject) => {
+            execFile(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['install', '--omit=dev'], { cwd: repoDir, timeout: 120000, windowsHide: true }, (err) => {
+              if (err) return reject(err);
+              resolve();
+            });
+          });
+          npmInstalled = true;
+        }
+      } catch (npmErr) {
+        console.warn('[UPDATE] npm install notice:', npmErr.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      updated: beforeCommit !== afterCommit,
+      branch,
+      beforeCommit,
+      afterCommit,
+      npmInstalled,
+      output: pullOutput,
+      message: beforeCommit !== afterCommit
+        ? `Updated from ${beforeCommit} to ${afterCommit}. Restarting server...`
+        : 'System is already up to date.'
+    });
+
+    // Trigger clean exit after response flushes so Tray/Service restarts with new code
+    if (beforeCommit !== afterCommit && req.body?.autoRestart !== false) {
+      setTimeout(() => {
+        console.log('[UPDATE] Restarting server to apply updated code...');
+        process.exit(0);
+      }, 1500);
+    }
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 module.exports = router;
