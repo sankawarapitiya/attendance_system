@@ -318,19 +318,28 @@ async function initHeaderOrgPartitionSwitcher() {
     const partitionList = data.partitions || data.organizations || [];
 
     if (data.success && partitionList.length > 0) {
-      const activeOrg = getActiveOrgFilter();
+      const rawActiveOrg = getActiveOrgFilter();
+      const activeOrg = (rawActiveOrg && rawActiveOrg !== 'undefined' && rawActiveOrg !== 'null')
+        ? rawActiveOrg
+        : (data.activeOrgId || partitionList[0].orgId);
 
       // Populate topbar select
       if (select) {
         let html = '';
+        let matched = false;
         partitionList.forEach(p => {
-          const isSel = p.orgId === activeOrg ? 'selected' : '';
+          const isSel = p.orgId === activeOrg;
+          if (isSel) matched = true;
           const staffCount = p.employeeCount !== undefined ? ` (${p.employeeCount} staff)` : '';
-          html += `<option value="${escapeHtml(p.orgId)}" ${isSel}>${escapeHtml(p.orgName || p.orgId)}${staffCount}</option>`;
+          html += `<option value="${escapeHtml(p.orgId)}" ${isSel ? 'selected' : ''}>${escapeHtml(p.orgName || p.orgId)}${staffCount}</option>`;
         });
         if (partitionList.length > 1) {
-          const isAll = activeOrg === 'ALL' ? 'selected' : '';
-          html += `<option value="ALL" ${isAll}>🌐 All Organizations</option>`;
+          const isAll = activeOrg === 'ALL';
+          if (isAll) matched = true;
+          html += `<option value="ALL" ${isAll ? 'selected' : ''}>🌐 All Organizations</option>`;
+        }
+        if (!matched && activeOrg) {
+          html = `<option value="${escapeHtml(activeOrg)}" selected>${escapeHtml(activeOrg)}</option>` + html;
         }
         select.innerHTML = html;
         select.value = activeOrg;
@@ -400,10 +409,23 @@ async function switchOrganizationPartitionUI(targetOrgId, orgName) {
     } catch (e) {}
   }
 
-  // Update topbar select if not already matching
+  // Ensure topbar switcher is visible and contains an option for targetOrgId
+  const switcherContainer = document.getElementById('headerOrgSwitcherContainer');
+  if (switcherContainer) {
+    switcherContainer.style.display = 'inline-flex';
+  }
   const select = document.getElementById('headerOrgPartitionSelect');
-  if (select && select.value !== targetOrgId) {
-    select.value = targetOrgId;
+  if (select) {
+    const hasOption = Array.from(select.options).some(opt => opt.value === targetOrgId);
+    if (!hasOption) {
+      const opt = document.createElement('option');
+      opt.value = targetOrgId;
+      opt.textContent = orgName || targetOrgId;
+      select.insertBefore(opt, select.firstChild);
+    }
+    if (select.value !== targetOrgId) {
+      select.value = targetOrgId;
+    }
   }
 
   // Update all badges and label elements across all tabs
@@ -744,6 +766,41 @@ async function loadDashboardStats() {
     document.getElementById('statTodayUsers').textContent = stats.todayUniqueUsers ?? stats.presentToday ?? 0;
     document.getElementById('statTodayPunches').textContent = stats.todayRecords ?? stats.todayPunches ?? 0;
     document.getElementById('statTotalRecords').textContent = Number(stats.totalRecords || 0).toLocaleString();
+
+    // Data Coverage & Synced Timeframe Strip
+    const empTotalEl = document.getElementById('statTotalEmployees');
+    if (empTotalEl) {
+      empTotalEl.textContent = Number(stats.totalEmployees || 0).toLocaleString();
+    }
+
+    const syncedEl = document.getElementById('statSyncedRecords');
+    if (syncedEl) {
+      const syncedCount = Number(stats.syncedRecords ?? stats.totalRecords ?? 0);
+      const pendingCount = Number(stats.pendingRecords || 0);
+      syncedEl.textContent = pendingCount > 0
+        ? `${syncedCount.toLocaleString()} synced (${pendingCount.toLocaleString()} pending)`
+        : `${syncedCount.toLocaleString()} synced`;
+    }
+
+    const lastDateEl = document.getElementById('statLastDataDate');
+    if (lastDateEl) {
+      if (stats.dataLastDate) {
+        const timePart = stats.dataLastTime ? String(stats.dataLastTime).slice(11, 16) : '';
+        lastDateEl.textContent = timePart ? `${stats.dataLastDate} (${timePart})` : stats.dataLastDate;
+      } else {
+        lastDateEl.textContent = 'No data yet';
+      }
+    }
+
+    const timeframeEl = document.getElementById('statDataTimeframe');
+    if (timeframeEl) {
+      if (stats.dataFirstDate && stats.dataLastDate) {
+        const days = Number(stats.dataTotalDays || 0);
+        timeframeEl.textContent = `${stats.dataFirstDate} → ${stats.dataLastDate} (${days.toLocaleString()} ${days === 1 ? 'day' : 'days'})`;
+      } else {
+        timeframeEl.textContent = 'No synced data';
+      }
+    }
 
     // Device online indicator
     const isOnline = Boolean(stats.deviceOnline || stats.syncStatus?.deviceOnline || stats.admsConnected || window.IS_CLOUD_MODE);
@@ -12376,12 +12433,19 @@ function updateCloudSyncProgressUI(prog) {
       updateSidebarCloudIndicator(sidebarLabel, '#0d9488', true, 'upload');
     }
 
-    // 2. Header Pill update
+    // 2. Header Pill update (Icon-only; full status shown on hover tooltip)
+    const headerTooltip = isUpload
+      ? (uploaded > 0 ? `Uploading to Cloud (${uploaded.toLocaleString()} records)` : (prog.message || 'Uploading to Cloud...'))
+      : (isDownload
+        ? (downloaded > 0 ? `Downloading from Cloud (${downloaded.toLocaleString()} items)` : (prog.message || 'Downloading from Cloud...'))
+        : (prog.message || 'Cloud: Syncing...'));
+
     if (headerPill) {
       headerPill.classList.remove('status-uploading', 'status-downloading', 'status-synced');
       if (isUpload) headerPill.classList.add('status-uploading');
       else if (isDownload) headerPill.classList.add('status-downloading');
       else headerPill.classList.add('status-uploading');
+      headerPill.title = headerTooltip;
     }
     if (headerDot) {
       headerDot.style.background = isDownload ? '#7c3aed' : (isTwoWay ? '#0d9488' : '#2563eb');
@@ -12393,18 +12457,10 @@ function updateCloudSyncProgressUI(prog) {
       headerArrow.textContent = isDownload ? '↓' : (isTwoWay ? '⇅' : '↑');
     }
     if (headerBadge) {
-      headerBadge.style.display = 'inline-flex';
-      headerBadge.className = isDownload ? 'cloud-dir-badge badge-down' : (isTwoWay ? 'cloud-dir-badge badge-twoway' : 'cloud-dir-badge badge-up');
-      headerBadge.textContent = isDownload ? '↓ DOWN' : (isTwoWay ? '⇅ SYNC' : '↑ UP');
+      headerBadge.style.display = 'none';
     }
     if (headerText) {
-      if (isUpload) {
-        headerText.textContent = uploaded > 0 ? `Uploading (${uploaded.toLocaleString()} records)` : (prog.message || 'Uploading to Cloud...');
-      } else if (isDownload) {
-        headerText.textContent = downloaded > 0 ? `Downloading (${downloaded.toLocaleString()} items)` : (prog.message || 'Downloading from Cloud...');
-      } else {
-        headerText.textContent = prog.message || 'Cloud: Syncing...';
-      }
+      headerText.textContent = headerTooltip;
     }
 
     // 3. Badge in settings

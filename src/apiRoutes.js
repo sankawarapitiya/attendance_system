@@ -192,11 +192,24 @@ router.get(['/health', '/status'], async (req, res) => {
 router.get('/stats', async (req, res) => {
   try {
     const orgId = req.query.orgId || req.headers['x-organization-id'];
-    let totalRecordsRow, todayRecordsRow, totalEmployeesRow, latestPunch;
+    let totalRecordsRow, todayRecordsRow, totalEmployeesRow, latestPunch, dataCoverageRow;
 
     if (orgId && orgId !== 'ALL' && orgId !== 'all') {
       totalRecordsRow = await dbGet(`
         SELECT COUNT(*) as count 
+        FROM attendance_records a
+        LEFT JOIN employees e ON a.user_id = e.user_id
+        WHERE COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
+      `, [orgId]);
+
+      dataCoverageRow = await dbGet(`
+        SELECT
+          COUNT(*) as total_count,
+          SUM(CASE WHEN a.cloud_synced_at IS NOT NULL THEN 1 ELSE 0 END) as synced_count,
+          MIN(strftime('%Y-%m-%d', a.punch_time)) as first_date,
+          MAX(strftime('%Y-%m-%d', a.punch_time)) as last_date,
+          MAX(a.punch_time) as last_punch_time,
+          COUNT(DISTINCT strftime('%Y-%m-%d', a.punch_time)) as total_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
         WHERE COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
@@ -221,6 +234,16 @@ router.get('/stats', async (req, res) => {
       `, [orgId]);
     } else {
       totalRecordsRow = await dbGet(`SELECT COUNT(*) as count FROM attendance_records`);
+      dataCoverageRow = await dbGet(`
+        SELECT
+          COUNT(*) as total_count,
+          SUM(CASE WHEN cloud_synced_at IS NOT NULL THEN 1 ELSE 0 END) as synced_count,
+          MIN(strftime('%Y-%m-%d', punch_time)) as first_date,
+          MAX(strftime('%Y-%m-%d', punch_time)) as last_date,
+          MAX(punch_time) as last_punch_time,
+          COUNT(DISTINCT strftime('%Y-%m-%d', punch_time)) as total_days
+        FROM attendance_records
+      `);
       todayRecordsRow = await dbGet(`
         SELECT COUNT(*) as count, COUNT(DISTINCT user_id) as unique_users
         FROM attendance_records
@@ -235,6 +258,10 @@ router.get('/stats', async (req, res) => {
       `);
     }
 
+    const totalRecs = totalRecordsRow ? totalRecordsRow.count : 0;
+    const syncedRecs = (dataCoverageRow && dataCoverageRow.synced_count) ? Number(dataCoverageRow.synced_count) : 0;
+    const pendingRecs = Math.max(0, totalRecs - syncedRecs);
+
     const syncStatus = getSyncStatus();
     const admsDevices = getConnectedAdmsDevices();
     const isOnline = Boolean(syncStatus.deviceOnline || admsDevices.length > 0);
@@ -242,7 +269,13 @@ router.get('/stats', async (req, res) => {
     res.json({
       success: true,
       stats: {
-        totalRecords: totalRecordsRow ? totalRecordsRow.count : 0,
+        totalRecords: totalRecs,
+        syncedRecords: syncedRecs,
+        pendingRecords: pendingRecs,
+        dataFirstDate: dataCoverageRow?.first_date || null,
+        dataLastDate: dataCoverageRow?.last_date || null,
+        dataLastTime: dataCoverageRow?.last_punch_time || null,
+        dataTotalDays: dataCoverageRow?.total_days || 0,
         todayRecords: todayRecordsRow ? todayRecordsRow.count : 0,
         todayUniqueUsers: todayRecordsRow ? todayRecordsRow.unique_users : 0,
         totalEmployees: totalEmployeesRow ? totalEmployeesRow.count : 0,
@@ -1163,11 +1196,18 @@ router.put('/terminals/:id', async (req, res) => {
   }
 });
 
-// DELETE /api/terminals/:id - Remove a terminal
+// DELETE /api/terminals/:id - Remove a terminal (local SQLite + Cloud Firestore)
 router.delete('/terminals/:id', async (req, res) => {
   try {
+    const terminal = await getTerminalById(req.params.id);
     await deleteTerminal(req.params.id);
-    res.json({ success: true, message: 'Terminal removed successfully' });
+    if (terminal && terminal.ip) {
+      const orgId = req.headers['x-organization-id'] || null;
+      firebaseService.deleteTerminalFromCloud(terminal.ip, orgId).catch(e => {
+        console.warn('[FIREBASE] Background delete terminal notice:', e.message);
+      });
+    }
+    res.json({ success: true, message: 'Terminal removed from local database and cloud' });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -2504,6 +2544,12 @@ router.delete(['/employees/:id', '/v1/users/:id', '/users/:id'], async (req, res
     // 3. Delete from employees registry
     await dbRun(`DELETE FROM employees WHERE user_id = ?`, [userId]);
 
+    // 3b. Delete from Cloud Firestore (employee profile + optional cloud attendance records)
+    const orgId = req.headers['x-organization-id'] || req.body?.orgId || null;
+    firebaseService.deleteEmployeeFromCloud(userId, orgId, deleteAttendance).catch(e => {
+      console.warn(`[FIREBASE] Background delete employee ${userId} notice:`, e.message);
+    });
+
     // 4. Optionally delete user from SpeedFace biometric terminal (Direct TCP + ADMS Queue)
     let deviceDeleted = false;
     let deviceError = null;
@@ -2604,12 +2650,18 @@ router.post('/employee-groups', async (req, res) => {
   }
 });
 
-// Delete employee group
+// Delete employee group (local SQLite + Cloud Firestore)
 router.delete('/employee-groups/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const success = await deleteEmployeeGroup(id);
-    res.json({ success, message: 'Group deleted successfully' });
+    if (success) {
+      const orgId = req.headers['x-organization-id'] || null;
+      firebaseService.deleteEmployeeGroupFromCloud(id, orgId).catch(e => {
+        console.warn('[FIREBASE] Background delete employee group notice:', e.message);
+      });
+    }
+    res.json({ success, message: 'Group deleted from local database and cloud' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3389,7 +3441,15 @@ router.post('/settings', async (req, res) => {
       checkDeviceHealth(settings.device_ip, settings.device_port, settings.network_interface_ip).catch(() => {});
     }, 100);
 
-    res.json({ success: true, message: 'Settings saved successfully', settings });
+    // Push updated system settings to Cloud Firestore to replace cloud setting data
+    let cloudSync = null;
+    try {
+      cloudSync = await firebaseService.syncSettings({ direction: 'upload' });
+    } catch (cloudErr) {
+      logger.warn('SETTINGS_CLOUD_SYNC', `Failed to push settings to cloud: ${cloudErr.message}`);
+    }
+
+    res.json({ success: true, message: 'Settings saved successfully', settings, cloudSync });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3824,6 +3884,9 @@ router.post(['/firebase/upload-key', '/firebase/save-credentials'], async (req, 
 router.post('/firebase/config', async (req, res) => {
   try {
     const result = await firebaseService.pairOrganization(req.body);
+    if (result && result.success) {
+      firebaseService.syncSettings({ direction: 'upload' }).catch(() => {});
+    }
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -4693,12 +4756,16 @@ router.put('/leave/types/:id', async (req, res) => {
   }
 });
 
-// 9. Delete Leave Type
+// 9. Delete Leave Type (local SQLite + re-sync parent category in Cloud Firestore)
 router.delete('/leave/types/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const result = await deleteLeaveType(id);
-    res.json({ success: true, message: 'Leave type deleted successfully', ...result });
+    const orgId = req.headers['x-organization-id'] || null;
+    firebaseService.syncLeaveCategories({ orgId, direction: 'upload' }).catch(e => {
+      console.warn('[FIREBASE] Background sync leave categories after type delete notice:', e.message);
+    });
+    res.json({ success: true, message: 'Leave type deleted from local database and cloud', ...result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

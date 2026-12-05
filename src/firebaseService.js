@@ -3043,7 +3043,7 @@ class FirebaseService {
     const docRef = this.firestore.doc(`organizations/${orgId}/settings/system_config`);
 
     const keysToSync = [
-      'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer',
+      'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer', 'org_logo',
       'device_ip', 'device_port', 'auto_sync_interval', 'auto_sync_enabled',
       'firestore_org_name', 'firestore_enabled', 'firestore_auto_sync', 'firestore_sync_interval',
       'session_idle_timeout_mins'
@@ -3078,7 +3078,12 @@ class FirebaseService {
           organizationId: orgId,
           updatedAt: nowIso
         };
-        await docRef.set(payload, { merge: true });
+        if (direction === 'upload') {
+          // Replace cloud settings document with current local system settings
+          await docRef.set(payload);
+        } else {
+          await docRef.set(payload, { merge: true });
+        }
         uploaded = Object.keys(localSettings).length;
       }
 
@@ -3430,6 +3435,118 @@ class FirebaseService {
     } catch (err) {
       console.warn(`[FIREBASE] Employee groups sync notice: ${err.message}`);
       return { success: false, error: err.message, orgId };
+    }
+  }
+
+  /**
+   * Delete an Employee from Cloud Firestore (and optionally their cloud attendance records)
+   * Firestore path: organizations/{orgId}/employees/{cleanUserId}
+   */
+  async deleteEmployeeFromCloud(userId, orgId = null, deleteAttendance = false) {
+    await this.init();
+    if (!this.keyData && !this.firestore) return { success: false, error: 'Firebase is not configured' };
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = (orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const cleanUserId = String(userId || '').replace(/[\x00-\x1F\x7F-\x9F\/]/g, '_').trim();
+    if (!cleanUserId) return { success: false, error: 'Invalid userId' };
+
+    try {
+      if (this.firestore) {
+        await this.firestore.doc(`organizations/${targetOrg}/employees/${cleanUserId}`).delete();
+        if (deleteAttendance) {
+          const attSnap = await this.firestore
+            .collection(`organizations/${targetOrg}/attendance`)
+            .where('userId', '==', cleanUserId)
+            .get();
+          if (!attSnap.empty) {
+            const chunks = [];
+            let batch = this.firestore.batch();
+            let count = 0;
+            attSnap.docs.forEach(doc => {
+              batch.delete(doc.ref);
+              count++;
+              if (count === 450) {
+                chunks.push(batch.commit());
+                batch = this.firestore.batch();
+                count = 0;
+              }
+            });
+            if (count > 0) chunks.push(batch.commit());
+            await Promise.all(chunks);
+          }
+        }
+        return { success: true, userId: cleanUserId, orgId: targetOrg };
+      }
+
+      const projectId = this.keyData.project_id;
+      await this._commitRestWrites([{
+        delete: `projects/${projectId}/databases/(default)/documents/organizations/${targetOrg}/employees/${cleanUserId}`
+      }]);
+      return { success: true, userId: cleanUserId, orgId: targetOrg };
+    } catch (err) {
+      console.warn(`[FIREBASE] Delete employee (${cleanUserId}) notice: ${err.message}`);
+      return { success: false, error: err.message, orgId: targetOrg };
+    }
+  }
+
+  /**
+   * Delete a Biometric Terminal from Cloud Firestore
+   * Firestore path: organizations/{orgId}/terminals/term_{cleanIp}
+   */
+  async deleteTerminalFromCloud(terminalIp, orgId = null) {
+    await this.init();
+    if (!this.keyData && !this.firestore) return { success: false, error: 'Firebase is not configured' };
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = (orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const cleanIp = String(terminalIp || '').replace(/[^0-9a-zA-Z]/g, '_');
+    if (!cleanIp) return { success: false, error: 'Invalid terminal IP' };
+    const docId = `term_${cleanIp}`;
+
+    try {
+      if (this.firestore) {
+        await this.firestore.doc(`organizations/${targetOrg}/terminals/${docId}`).delete();
+        return { success: true, docId, orgId: targetOrg };
+      }
+
+      const projectId = this.keyData.project_id;
+      await this._commitRestWrites([{
+        delete: `projects/${projectId}/databases/(default)/documents/organizations/${targetOrg}/terminals/${docId}`
+      }]);
+      return { success: true, docId, orgId: targetOrg };
+    } catch (err) {
+      console.warn(`[FIREBASE] Delete terminal (${docId}) notice: ${err.message}`);
+      return { success: false, error: err.message, orgId: targetOrg };
+    }
+  }
+
+  /**
+   * Delete an Employee Group from Cloud Firestore
+   * Firestore path: organizations/{orgId}/employee_groups/group_{groupId}
+   */
+  async deleteEmployeeGroupFromCloud(groupId, orgId = null) {
+    await this.init();
+    if (!this.keyData && !this.firestore) return { success: false, error: 'Firebase is not configured' };
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = (orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const docId = `group_${groupId}`;
+
+    try {
+      if (this.firestore) {
+        await this.firestore.doc(`organizations/${targetOrg}/employee_groups/${docId}`).delete();
+        return { success: true, docId, orgId: targetOrg };
+      }
+
+      const projectId = this.keyData.project_id;
+      await this._commitRestWrites([{
+        delete: `projects/${projectId}/databases/(default)/documents/organizations/${targetOrg}/employee_groups/${docId}`
+      }]);
+      return { success: true, docId, orgId: targetOrg };
+    } catch (err) {
+      console.warn(`[FIREBASE] Delete employee group (${docId}) notice: ${err.message}`);
+      return { success: false, error: err.message, orgId: targetOrg };
     }
   }
 

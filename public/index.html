@@ -346,16 +346,9 @@
 
           <!-- Automated Live Sync Active (Sync Machine & Stop Sync buttons removed for zero-touch automation) -->
 
-          <!-- Cloud Sync & Directional Transfer Indicator (UP / DOWN / IN SYNC) -->
-          <div class="header-cloud-pill" id="headerCloudSyncPill" title="Firebase Firestore Cloud Sync - Click to manage">
-            <span class="status-dot-sm" id="headerCloudSyncDot" style="background:#94a3b8;"></span>
-            <span class="cloud-dir-arrow" id="headerCloudDirArrow" style="display: none;"></span>
-            <span class="cloud-dir-badge" id="headerCloudDirBadge" style="display: none;"></span>
-            <span id="headerCloudSyncText">Cloud: Standby</span>
-          </div>
-
           <!-- Legacy Header Indicators (Kept hidden so existing JS element lookups stay 100% safe) -->
           <div style="display:none;" aria-hidden="true">
+            <div id="headerCloudSyncPill"><span id="headerCloudSyncDot"></span><span id="headerCloudDirArrow"></span><span id="headerCloudDirBadge"></span><span id="headerCloudSyncText">Cloud: Standby</span></div>
             <button class="btn btn-primary" id="btnSyncHeader"><span class="sync-btn-text">Sync Machine</span></button>
             <button class="btn btn-danger-outline" id="btnStopSyncHeader"><span id="btnStopSyncHeaderText">Stop Sync</span></button>
             <div id="headerLicensePill"><span id="headerLicenseDaysText">License: Active</span></div>
@@ -416,6 +409,41 @@
               <span class="stat-label">SpeedFace Machine</span>
               <h2 class="stat-value text-success" id="statDeviceStatus">Online</h2>
               <span class="stat-sub" id="statDeviceSub">192.168.10.15:4370</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Synced Data Coverage & Timeframe Strip -->
+        <div class="data-coverage-strip" id="dashboardDataCoverageStrip">
+          <div class="coverage-item">
+            <span class="coverage-icon" aria-hidden="true">👥</span>
+            <div class="coverage-info">
+              <span class="coverage-label">Total Employees</span>
+              <strong class="coverage-value" id="statTotalEmployees">0</strong>
+            </div>
+          </div>
+          <div class="coverage-divider"></div>
+          <div class="coverage-item">
+            <span class="coverage-icon" aria-hidden="true">☁️</span>
+            <div class="coverage-info">
+              <span class="coverage-label">Records Synced</span>
+              <strong class="coverage-value" id="statSyncedRecords">0</strong>
+            </div>
+          </div>
+          <div class="coverage-divider"></div>
+          <div class="coverage-item">
+            <span class="coverage-icon" aria-hidden="true">📅</span>
+            <div class="coverage-info">
+              <span class="coverage-label">Last Data Date</span>
+              <strong class="coverage-value" id="statLastDataDate">—</strong>
+            </div>
+          </div>
+          <div class="coverage-divider"></div>
+          <div class="coverage-item coverage-item-wide">
+            <span class="coverage-icon" aria-hidden="true">🗓️</span>
+            <div class="coverage-info">
+              <span class="coverage-label">Available Synced Timeframe</span>
+              <strong class="coverage-value" id="statDataTimeframe">—</strong>
             </div>
           </div>
         </div>
