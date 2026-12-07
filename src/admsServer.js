@@ -1,6 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const { insertAttendanceBatch, upsertEmployees, dbRun, getVerifyModeName, getPunchStateName } = require('./db');
+const { insertAttendanceBatch, upsertEmployees, dbRun, dbGet, getVerifyModeName, getPunchStateName } = require('./db');
 const { firebaseService } = require('./firebaseService');
 
 // In-memory device command queue: { [deviceSn]: Array<{ id, cmd }> }
@@ -194,27 +194,44 @@ function setupAdmsRoutes(app) {
     const rawData = req.rawBody || req.body || '';
     const bodyStr = typeof rawData === 'string' ? rawData : JSON.stringify(rawData);
 
+    // Resolve target orgId for this ADMS terminal (match serial_number or IP, fallback to active firestore_org_id)
+    let targetOrgId = null;
+    try {
+      const termMatch = await dbGet(
+        `SELECT org_id FROM terminals WHERE (serial_number = ? AND ? != '' AND ? != 'UNKNOWN_SN') OR ip = ? ORDER BY id ASC LIMIT 1`,
+        [sn, sn, sn, clientIp]
+      );
+      if (termMatch && termMatch.org_id) {
+        targetOrgId = String(termMatch.org_id).trim().toUpperCase();
+      } else {
+        const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+        targetOrgId = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
+      }
+    } catch (e) {
+      targetOrgId = 'DSOFFICE_LUNUGAMWEHERA';
+    }
+
     if (table.includes('ATTLOG') || table.includes('OPERLOG')) {
       const records = parseAttlogBody(bodyStr, sn, clientIp);
       if (records.length > 0) {
         try {
-          const result = await insertAttendanceBatch(records);
-          console.log(`[ADMS] Received ${records.length} punches from SN=${sn}. Stored: ${result.inserted} new.`);
+          const result = await insertAttendanceBatch(records, targetOrgId);
+          console.log(`[ADMS] Received ${records.length} punches from SN=${sn} (${targetOrgId}). Stored: ${result.inserted} new.`);
 
-          // Broadcast the latest punch live to the UI
-          records.forEach((rec) => broadcastLivePunch(rec));
+          // Broadcast the latest punch live to the UI tagged with its partition
+          records.forEach((rec) => broadcastLivePunch({ ...rec, org_id: targetOrgId }));
 
-          // Non-blocking real-time auto-upload to Firebase Firestore
-          firebaseService.syncPendingAttendance({ limit: 50 }).then(cloudRes => {
-            if (cloudRes && cloudRes.uploadedCount > 0 && typeof broadcastWs === 'function') {
-              broadcastWs({ type: 'ATTENDANCE_CLOUD_SYNCED', data: { uploadedCount: cloudRes.uploadedCount } });
+          // Non-blocking real-time auto-upload to Firebase Firestore for this partition only
+          firebaseService.syncPendingAttendance({ orgId: targetOrgId, limit: 50 }).then(cloudRes => {
+            if (cloudRes && cloudRes.uploadedCount > 0 && typeof wsBroadcastFn === 'function') {
+              wsBroadcastFn({ type: 'ATTENDANCE_CLOUD_SYNCED', data: { uploadedCount: cloudRes.uploadedCount, orgId: targetOrgId } });
             }
           }).catch(() => {});
 
           // Log sync event
           await dbRun(
             `INSERT INTO sync_logs (sync_type, status, records_synced, total_records, message) VALUES (?, ?, ?, ?, ?)`,
-            ['ADMS_PUSH', 'SUCCESS', result.inserted, records.length, `Received from SN=${sn}`]
+            ['ADMS_PUSH', 'SUCCESS', result.inserted, records.length, `Received from SN=${sn} (${targetOrgId})`]
           );
         } catch (dbErr) {
           console.error('[ADMS] DB insertion error:', dbErr.message);
@@ -227,8 +244,8 @@ function setupAdmsRoutes(app) {
     if (table.includes('USER')) {
       const users = parseUserBody(bodyStr);
       if (users.length > 0) {
-        await upsertEmployees(users);
-        console.log(`[ADMS] Synced ${users.length} users from SN=${sn}`);
+        await upsertEmployees(users, targetOrgId);
+        console.log(`[ADMS] Synced ${users.length} users from SN=${sn} (${targetOrgId})`);
       }
       res.set('Content-Type', 'text/plain');
       return res.send('OK');

@@ -55,10 +55,15 @@
 
     getPartitionId: function () {
       const u = this.getUser();
-      if (u?.role === 'super_admin') {
-        return localStorage.getItem(STORAGE_KEY_ORG) || u.orgId || 'DSOFFICE_LUNUGAMWEHERA';
+      const storedOrg = localStorage.getItem(STORAGE_KEY_ORG);
+      const validStored = (storedOrg && storedOrg !== 'undefined' && storedOrg !== 'null') ? storedOrg.trim().toUpperCase() : null;
+      if (u && (u.role || '').toLowerCase() === 'super_admin') {
+        return validStored || (u.orgId ? String(u.orgId).trim().toUpperCase() : null) || 'DSOFFICE_LUNUGAMWEHERA';
       }
-      return u?.orgId || localStorage.getItem(STORAGE_KEY_ORG) || 'DSOFFICE_LUNUGAMWEHERA';
+      if (u && u.orgId) {
+        return String(u.orgId).trim().toUpperCase();
+      }
+      return validStored || 'DSOFFICE_LUNUGAMWEHERA';
     },
 
     setSession: function (token, user) {
@@ -68,8 +73,8 @@
         if (token) localStorage.setItem(STORAGE_KEY_TOKEN, token);
         if (user) {
           localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
-          if (user.orgId && user.role !== 'super_admin') {
-            localStorage.setItem(STORAGE_KEY_ORG, user.orgId);
+          if (user.orgId) {
+            localStorage.setItem(STORAGE_KEY_ORG, String(user.orgId).trim().toUpperCase());
           }
         }
       } catch (e) {}

@@ -5,6 +5,15 @@ const config = require('./config');
 
 const DB_PATH = config.dbPath;
 
+const PARTITION_SETTING_KEYS = [
+  'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer', 'org_logo',
+  'device_ip', 'device_port', 'auto_sync_interval', 'auto_sync_enabled',
+  'firestore_org_name', 'firestore_enabled', 'firestore_auto_sync', 'firestore_sync_interval',
+  'firestore_sync_range_mode', 'firestore_sync_days_back', 'firestore_sync_start_date', 'firestore_sync_end_date',
+  'firestore_sync_latest_on_time',
+  'session_idle_timeout_mins'
+];
+
 // Ensure data directory exists
 const dataDir = path.dirname(DB_PATH);
 if (!fs.existsSync(dataDir)) {
@@ -226,6 +235,7 @@ async function initDatabase() {
       enable_short_leave INTEGER DEFAULT 1,
       enable_half_day_calc INTEGER DEFAULT 1,
       enable_overtime INTEGER DEFAULT 1,
+      rule_priority TEXT DEFAULT 'morning_grace,short_leave,half_day,overtime',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -291,6 +301,10 @@ async function initDatabase() {
   } catch (e) {}
 
   try {
+    await dbRun(`ALTER TABLE working_shifts ADD COLUMN rule_priority TEXT DEFAULT 'morning_grace,short_leave,half_day,overtime'`);
+  } catch (e) {}
+
+  try {
     await dbRun(`ALTER TABLE working_shifts ADD COLUMN org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA'`);
   } catch (e) {}
   try {
@@ -316,8 +330,12 @@ async function initDatabase() {
       public_holiday INTEGER DEFAULT 1,
       mercantile_holiday INTEGER DEFAULT 0,
       is_recurring INTEGER DEFAULT 0,
+      org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+      sync_status TEXT DEFAULT 'PENDING',
+      cloud_synced_at DATETIME DEFAULT NULL,
+      updated_at DATETIME DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(holiday_date, name) ON CONFLICT IGNORE
+      UNIQUE(holiday_date, name, org_id) ON CONFLICT IGNORE
     )
   `);
 
@@ -343,8 +361,53 @@ async function initDatabase() {
   try {
     await dbRun(`ALTER TABLE holidays ADD COLUMN updated_at DATETIME DEFAULT NULL`);
   } catch (e) {}
-  await dbRun(`CREATE INDEX IF NOT EXISTS idx_holidays_org ON holidays(org_id)`);
   await dbRun(`UPDATE holidays SET org_id = 'DSOFFICE_LUNUGAMWEHERA' WHERE org_id IS NULL OR org_id = ''`);
+
+  // Safe migration: upgrade legacy UNIQUE(holiday_date, name) -> UNIQUE(holiday_date, name, org_id)
+  try {
+    const holSchema = await dbGet(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'holidays'`);
+    if (holSchema && holSchema.sql && /UNIQUE\s*\(\s*holiday_date\s*,\s*name\s*\)/i.test(holSchema.sql)) {
+      await dbRun(`BEGIN TRANSACTION`);
+      await dbRun(`
+        CREATE TABLE holidays_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          holiday_date DATE NOT NULL,
+          holiday_type TEXT DEFAULT 'Public Holiday',
+          bank_holiday INTEGER DEFAULT 0,
+          public_holiday INTEGER DEFAULT 1,
+          mercantile_holiday INTEGER DEFAULT 0,
+          is_recurring INTEGER DEFAULT 0,
+          org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+          sync_status TEXT DEFAULT 'PENDING',
+          cloud_synced_at DATETIME DEFAULT NULL,
+          updated_at DATETIME DEFAULT NULL,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(holiday_date, name, org_id) ON CONFLICT IGNORE
+        )
+      `);
+      await dbRun(`
+        INSERT OR IGNORE INTO holidays_new (
+          id, name, holiday_date, holiday_type, bank_holiday, public_holiday, mercantile_holiday,
+          is_recurring, org_id, sync_status, cloud_synced_at, updated_at, created_at
+        )
+        SELECT
+          id, name, holiday_date, holiday_type,
+          COALESCE(bank_holiday, 0), COALESCE(public_holiday, 1), COALESCE(mercantile_holiday, 0),
+          COALESCE(is_recurring, 0), COALESCE(NULLIF(org_id, ''), 'DSOFFICE_LUNUGAMWEHERA'),
+          COALESCE(sync_status, 'PENDING'), cloud_synced_at, updated_at, created_at
+        FROM holidays
+      `);
+      await dbRun(`DROP TABLE holidays`);
+      await dbRun(`ALTER TABLE holidays_new RENAME TO holidays`);
+      await dbRun(`COMMIT`);
+      console.log('[DB] Migrated holidays table to partition-scoped UNIQUE(holiday_date, name, org_id).');
+    }
+  } catch (holMigErr) {
+    try { await dbRun(`ROLLBACK`); } catch (_) {}
+    console.warn('[DB] Holidays uniqueness migration notice:', holMigErr.message);
+  }
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_holidays_org ON holidays(org_id)`);
 
   // Leave Categories Table
   await dbRun(`
@@ -503,6 +566,18 @@ async function initDatabase() {
     )
   `);
 
+  // Partition-Scoped Settings Table (isolates org profile, letterhead, device & sync config per org_id)
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS partition_settings (
+      org_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (org_id, key)
+    )
+  `);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_partition_settings_org ON partition_settings(org_id)`);
+
   await dbRun(`
     CREATE TABLE IF NOT EXISTS sync_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -554,12 +629,12 @@ async function initDatabase() {
     await dbRun(`ALTER TABLE system_users ADD COLUMN cloud_synced_at DATETIME DEFAULT NULL`);
   } catch (e) {}
 
-  // Multi-Terminal Management Table (SpeedFace / ZKTeco Terminals)
+  // Multi-Terminal Management Table (SpeedFace / ZKTeco Terminals, partition-scoped)
   await dbRun(`
     CREATE TABLE IF NOT EXISTS terminals (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
-      ip TEXT NOT NULL UNIQUE,
+      ip TEXT NOT NULL,
       port INTEGER NOT NULL DEFAULT 4370,
       comm_key TEXT DEFAULT '0',
       model TEXT DEFAULT 'SpeedFace-V5L',
@@ -573,20 +648,87 @@ async function initDatabase() {
       last_sync DATETIME,
       user_count INTEGER DEFAULT 0,
       log_count INTEGER DEFAULT 0,
+      org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+      synced_to_cloud INTEGER DEFAULT 0,
+      cloud_synced_at DATETIME DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(ip, org_id)
     )
   `);
-  await dbRun(`CREATE INDEX IF NOT EXISTS idx_terminals_ip ON terminals(ip)`);
-  await dbRun(`CREATE INDEX IF NOT EXISTS idx_terminals_status ON terminals(status)`);
 
-  // Cloud Sync safe columns migration for terminals and employee_groups
+  // Cloud Sync & org_id safe columns migration for terminals and employee_groups
   try {
     await dbRun(`ALTER TABLE terminals ADD COLUMN synced_to_cloud INTEGER DEFAULT 0`);
   } catch (e) {}
   try {
     await dbRun(`ALTER TABLE terminals ADD COLUMN cloud_synced_at DATETIME DEFAULT NULL`);
   } catch (e) {}
+  try {
+    await dbRun(`ALTER TABLE terminals ADD COLUMN org_id TEXT`);
+  } catch (e) {}
+
+  // Backfill terminals org_id with configured org_id if blank
+  try {
+    const activeOrgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const fallbackTermOrg = (activeOrgRow && activeOrgRow.value ? activeOrgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
+    await dbRun(`UPDATE terminals SET org_id = ? WHERE org_id IS NULL OR TRIM(org_id) = ''`, [fallbackTermOrg]);
+
+    // Upgrade legacy global UNIQUE(ip) -> partition-scoped UNIQUE(ip, org_id)
+    const termSchema = await dbGet(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'terminals'`);
+    if (termSchema && termSchema.sql && /ip\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(termSchema.sql)) {
+      await dbRun(`BEGIN TRANSACTION`);
+      await dbRun(`
+        CREATE TABLE terminals_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          ip TEXT NOT NULL,
+          port INTEGER NOT NULL DEFAULT 4370,
+          comm_key TEXT DEFAULT '0',
+          model TEXT DEFAULT 'SpeedFace-V5L',
+          serial_number TEXT,
+          firmware TEXT,
+          location TEXT,
+          is_enabled INTEGER DEFAULT 1,
+          auto_sync INTEGER DEFAULT 1,
+          status TEXT DEFAULT 'OFFLINE',
+          last_seen DATETIME,
+          last_sync DATETIME,
+          user_count INTEGER DEFAULT 0,
+          log_count INTEGER DEFAULT 0,
+          org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+          synced_to_cloud INTEGER DEFAULT 0,
+          cloud_synced_at DATETIME DEFAULT NULL,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(ip, org_id)
+        )
+      `);
+      await dbRun(`
+        INSERT OR IGNORE INTO terminals_new (
+          id, name, ip, port, comm_key, model, serial_number, firmware, location,
+          is_enabled, auto_sync, status, last_seen, last_sync, user_count, log_count,
+          org_id, synced_to_cloud, cloud_synced_at, created_at, updated_at
+        )
+        SELECT
+          id, name, ip, port, comm_key, model, serial_number, firmware, location,
+          is_enabled, auto_sync, status, last_seen, last_sync, user_count, log_count,
+          COALESCE(NULLIF(TRIM(org_id), ''), ?), COALESCE(synced_to_cloud, 0), cloud_synced_at, created_at, updated_at
+        FROM terminals
+      `, [fallbackTermOrg]);
+      await dbRun(`DROP TABLE terminals`);
+      await dbRun(`ALTER TABLE terminals_new RENAME TO terminals`);
+      await dbRun(`COMMIT`);
+      console.log('[DB] Migrated terminals table to partition-scoped UNIQUE(ip, org_id).');
+    }
+  } catch (termMigErr) {
+    try { await dbRun(`ROLLBACK`); } catch (_) {}
+    console.warn('[DB] Terminals migration notice:', termMigErr.message);
+  }
+
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_terminals_ip ON terminals(ip)`);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_terminals_status ON terminals(status)`);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_terminals_org ON terminals(org_id)`);
 
   try {
     await dbRun(`ALTER TABLE employee_groups ADD COLUMN synced_to_cloud INTEGER DEFAULT 0`);
@@ -776,13 +918,15 @@ async function initDatabase() {
   if (!termCount || termCount.count === 0) {
     const ipRow = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
     const portRow = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
+    const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
     const defaultIp = ipRow ? ipRow.value : '192.168.10.15';
     const defaultPort = portRow ? parseInt(portRow.value, 10) : 4370;
+    const defaultTermOrg = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
 
     await dbRun(`
-      INSERT INTO terminals (name, ip, port, model, location, is_enabled, auto_sync, status)
-      VALUES (?, ?, ?, 'SpeedFace-V5L', 'Main Office Entrance', 1, 1, 'OFFLINE')
-    `, ['Main Entrance SpeedFace', defaultIp, defaultPort]);
+      INSERT INTO terminals (name, ip, port, model, location, is_enabled, auto_sync, status, org_id)
+      VALUES (?, ?, ?, 'SpeedFace-V5L', 'Main Office Entrance', 1, 1, 'OFFLINE', ?)
+    `, ['Main Entrance SpeedFace', defaultIp, defaultPort, defaultTermOrg]);
     console.log('[DB] Seeded initial SpeedFace terminal into terminals table.');
   }
   await dbRun(`INSERT OR IGNORE INTO settings (key, value) VALUES ('device_port', '4370')`);
@@ -816,6 +960,28 @@ async function initDatabase() {
   await dbRun(`INSERT OR IGNORE INTO settings (key, value) VALUES ('org_website', 'www.nifne.ac.lk')`);
   await dbRun(`INSERT OR IGNORE INTO settings (key, value) VALUES ('org_footer', 'SpeedFace-V5L Automated Biometric Attendance & Payroll System')`);
   await dbRun(`INSERT OR IGNORE INTO settings (key, value) VALUES ('session_idle_timeout_mins', '5')`);
+
+  // One-time migration: copy existing org-scoped settings into partition_settings for the active org_id only
+  try {
+    const existingPartSettingsCount = await dbGet(`SELECT COUNT(*) as count FROM partition_settings`);
+    if (!existingPartSettingsCount || existingPartSettingsCount.count === 0) {
+      const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+      const initialOrgId = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
+      const placeholders = PARTITION_SETTING_KEYS.map(() => '?').join(',');
+      const legacyRows = await dbAll(`SELECT key, value FROM settings WHERE key IN (${placeholders})`, PARTITION_SETTING_KEYS);
+      for (const r of legacyRows) {
+        if (r.value !== undefined && r.value !== null) {
+          await dbRun(
+            `INSERT OR IGNORE INTO partition_settings (org_id, key, value, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+            [initialOrgId, r.key, String(r.value)]
+          );
+        }
+      }
+      console.log(`[DB] Migrated ${legacyRows.length} settings into partition_settings for ${initialOrgId}.`);
+    }
+  } catch (psMigErr) {
+    console.warn('[DB] partition_settings migration notice:', psMigErr.message);
+  }
 
   console.log('Database tables & indexes initialized successfully.');
 }
@@ -906,18 +1072,44 @@ async function insertAttendanceBatch(records, defaultOrgId = 'DSOFFICE_LUNUGAMWE
 }
 
 // Upsert users / employees into database
-async function upsertEmployees(users) {
+async function upsertEmployees(users, defaultOrgId = null) {
   if (!users || users.length === 0) return 0;
+
+  let resolvedOrgId = defaultOrgId ? String(defaultOrgId).trim().toUpperCase() : null;
+  if (!resolvedOrgId) {
+    try {
+      const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+      resolvedOrgId = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
+    } catch (e) {
+      resolvedOrgId = 'DSOFFICE_LUNUGAMWEHERA';
+    }
+  }
 
   return new Promise((resolve, reject) => {
     db.serialize(() => {
       db.run('BEGIN TRANSACTION');
       const stmt = db.prepare(`
-        INSERT INTO employees (user_id, name, card_no)
-        VALUES (?, ?, ?)
+        INSERT INTO employees (user_id, name, card_no, org_id)
+        VALUES (?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
-          name = CASE WHEN (excluded.name IS NOT NULL AND excluded.name != '') THEN excluded.name ELSE employees.name END,
-          card_no = CASE WHEN (excluded.card_no IS NOT NULL AND excluded.card_no != '') THEN excluded.card_no ELSE employees.card_no END,
+          name = CASE
+            WHEN (employees.name IS NULL OR TRIM(employees.name) = '' OR TRIM(employees.name) = TRIM(employees.user_id))
+                 AND (excluded.name IS NOT NULL AND TRIM(excluded.name) != '')
+            THEN excluded.name
+            ELSE employees.name
+          END,
+          card_no = CASE
+            WHEN (excluded.card_no IS NOT NULL AND TRIM(excluded.card_no) != '' AND TRIM(excluded.card_no) != '0')
+                 AND (employees.card_no IS NULL OR TRIM(employees.card_no) = '' OR TRIM(employees.card_no) = '0')
+            THEN excluded.card_no
+            ELSE employees.card_no
+          END,
+          org_id = CASE
+            WHEN (employees.org_id IS NULL OR TRIM(employees.org_id) = '')
+                 AND (excluded.org_id IS NOT NULL AND TRIM(excluded.org_id) != '')
+            THEN excluded.org_id
+            ELSE employees.org_id
+          END,
           updated_at = CURRENT_TIMESTAMP
       `);
 
@@ -926,8 +1118,9 @@ async function upsertEmployees(users) {
         const uid = String(u.userId || u.user_id || u.uid).trim();
         const name = (u.name || '').trim();
         const cardNo = String(u.cardno || u.card_no || '').trim();
+        const empOrg = (u.org_id || u.orgId || resolvedOrgId).trim().toUpperCase();
         if (uid) {
-          stmt.run(uid, name, cardNo);
+          stmt.run(uid, name, cardNo, empOrg);
           count++;
         }
       }
@@ -1032,7 +1225,7 @@ function closeDatabase() {
 }
 
 // Fetch attendance records pending cloud sync (ordered newest first so live activity pushes immediately)
-async function getUnsyncedAttendance(limit = 500, orgId = null) {
+async function getUnsyncedAttendance(limit = 500, orgId = null, dateRange = null) {
   let sql = `
     SELECT a.*, 
            e.name as employee_name, 
@@ -1046,8 +1239,26 @@ async function getUnsyncedAttendance(limit = 500, orgId = null) {
   `;
   const params = [];
   if (orgId && orgId !== 'ALL') {
-    sql += ` AND (a.org_id = ? OR a.org_id IS NULL OR a.org_id = '')`;
-    params.push(orgId);
+    sql += ` AND UPPER(TRIM(a.org_id)) = ?`;
+    params.push(String(orgId).trim().toUpperCase());
+  }
+  if (dateRange) {
+    const startD = dateRange.startDate ? String(dateRange.startDate).slice(0, 10) : null;
+    const endD = dateRange.endDate ? String(dateRange.endDate).slice(0, 10) : null;
+    const liveToday = dateRange.includeToday ? String(dateRange.includeToday).slice(0, 10) : null;
+    if (startD && endD && liveToday && endD < liveToday) {
+      sql += ` AND ((substr(a.punch_time, 1, 10) >= ? AND substr(a.punch_time, 1, 10) <= ?) OR substr(a.punch_time, 1, 10) >= ?)`;
+      params.push(startD, endD, liveToday);
+    } else {
+      if (startD) {
+        sql += ` AND substr(a.punch_time, 1, 10) >= ?`;
+        params.push(startD);
+      }
+      if (endD) {
+        sql += ` AND substr(a.punch_time, 1, 10) <= ?`;
+        params.push(endD);
+      }
+    }
   }
   sql += ` ORDER BY a.punch_time DESC LIMIT ?`;
   params.push(limit);
@@ -1067,13 +1278,19 @@ async function markAttendanceCloudSynced(recordIds = []) {
 }
 
 // Fetch employees pending cloud sync
-async function getUnsyncedEmployees(limit = 500) {
-  return dbAll(`
+async function getUnsyncedEmployees(limit = 500, orgId = null) {
+  let sql = `
     SELECT * FROM employees
-    WHERE synced_to_cloud = 0 OR synced_to_cloud IS NULL
-    ORDER BY user_id ASC
-    LIMIT ?
-  `, [limit]);
+    WHERE (synced_to_cloud = 0 OR synced_to_cloud IS NULL)
+  `;
+  const params = [];
+  if (orgId && orgId !== 'ALL') {
+    sql += ` AND UPPER(TRIM(org_id)) = ?`;
+    params.push(String(orgId).trim().toUpperCase());
+  }
+  sql += ` ORDER BY user_id ASC LIMIT ?`;
+  params.push(limit);
+  return dbAll(sql, params);
 }
 
 // Mark employees as synced to cloud
@@ -1088,8 +1305,8 @@ async function markEmployeesCloudSynced(userIds = []) {
   return res.changes || 0;
 }
 
-// Get attendance records for a specific date range
-async function getAttendanceByDateRange(startDate, endDate, onlyUnsynced = false) {
+// Get attendance records for a specific date range (strictly scoped by orgId when provided)
+async function getAttendanceByDateRange(startDate, endDate, onlyUnsynced = false, orgId = null) {
   const startStr = `${startDate} 00:00:00`;
   const endStr = `${endDate} 23:59:59`;
   let sql = `
@@ -1107,13 +1324,18 @@ async function getAttendanceByDateRange(startDate, endDate, onlyUnsynced = false
   if (onlyUnsynced) {
     sql += ` AND (a.synced_to_cloud = 0 OR a.synced_to_cloud IS NULL)`;
   }
+  if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+    sql += ` AND UPPER(TRIM(a.org_id)) = ?`;
+    params.push(String(orgId).trim().toUpperCase());
+  }
   sql += ` ORDER BY a.punch_time ASC`;
   return dbAll(sql, params);
 }
 
 // Insert / merge attendance records downloaded from Cloud Firestore into local SQLite
-async function insertAttendanceFromCloud(records) {
+async function insertAttendanceFromCloud(records, defaultOrgId = null) {
   if (!records || records.length === 0) return { inserted: 0, total: 0 };
+  const fallbackOrg = (defaultOrgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
 
   return new Promise((resolve, reject) => {
     db.serialize(() => {
@@ -1140,7 +1362,7 @@ async function insertAttendanceFromCloud(records) {
             const punchTime = rec.punch_time || rec.punchTime;
             if (!userId || !punchTime) continue;
 
-            const orgId = String(rec.org_id || rec.organizationId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+            const orgId = String(rec.org_id || rec.organizationId || fallbackOrg).trim().toUpperCase();
 
             stmt.run(
               rec.user_sn || 0,
@@ -1184,24 +1406,76 @@ async function insertAttendanceFromCloud(records) {
   });
 }
 
-// Get cloud synchronization metrics
-async function getCloudSyncStats() {
-  const row = await dbGet(`
+// Get cloud synchronization metrics (scoped to orgId and optional dateRange when provided)
+async function getCloudSyncStats(orgId = null, dateRange = null) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+  const startDate = (dateRange && dateRange.startDate) ? String(dateRange.startDate).slice(0, 10) : null;
+  const endDate = (dateRange && dateRange.endDate) ? String(dateRange.endDate).slice(0, 10) : null;
+  const liveToday = (dateRange && dateRange.includeToday) ? String(dateRange.includeToday).slice(0, 10) : null;
+
+  const orgWhereAtt = cleanOrg ? `UPPER(TRIM(org_id)) = ?` : `1=1`;
+  const orgParams = cleanOrg ? [cleanOrg] : [];
+
+  const rangeParams = [];
+  let rangeWhere = '';
+  if (startDate && endDate && liveToday && endDate < liveToday) {
+    rangeWhere = ` AND ((substr(punch_time, 1, 10) >= ? AND substr(punch_time, 1, 10) <= ?) OR substr(punch_time, 1, 10) >= ?)`;
+    rangeParams.push(startDate, endDate, liveToday);
+  } else {
+    const rangeConds = [];
+    if (startDate) {
+      rangeConds.push(`substr(punch_time, 1, 10) >= ?`);
+      rangeParams.push(startDate);
+    }
+    if (endDate) {
+      rangeConds.push(`substr(punch_time, 1, 10) <= ?`);
+      rangeParams.push(endDate);
+    }
+    rangeWhere = rangeConds.length > 0 ? ` AND ${rangeConds.join(' AND ')}` : '';
+  }
+
+  const sql = `
     SELECT
-      (SELECT COUNT(*) FROM attendance_records) as total_attendance,
-      (SELECT COUNT(*) FROM attendance_records WHERE synced_to_cloud = 1) as synced_attendance,
-      (SELECT COUNT(*) FROM attendance_records WHERE synced_to_cloud = 0 OR synced_to_cloud IS NULL) as pending_attendance,
-      (SELECT MAX(cloud_synced_at) FROM attendance_records) as last_cloud_synced_at,
-      (SELECT COUNT(*) FROM employees) as total_employees,
-      (SELECT COUNT(*) FROM employees WHERE synced_to_cloud = 1) as synced_employees
-  `);
-  return row || {
-    total_attendance: 0,
-    synced_attendance: 0,
-    pending_attendance: 0,
-    last_cloud_synced_at: null,
-    total_employees: 0,
-    synced_employees: 0
+      (SELECT COUNT(*) FROM attendance_records WHERE ${orgWhereAtt}) as total_attendance,
+      (SELECT COUNT(*) FROM attendance_records WHERE ${orgWhereAtt} AND synced_to_cloud = 1) as synced_attendance,
+      (SELECT COUNT(*) FROM attendance_records WHERE ${orgWhereAtt} AND (synced_to_cloud = 0 OR synced_to_cloud IS NULL)${rangeWhere}) as pending_attendance,
+      (SELECT COUNT(*) FROM attendance_records WHERE ${orgWhereAtt} AND (synced_to_cloud = 0 OR synced_to_cloud IS NULL)) as total_pending_all,
+      (SELECT COUNT(*) FROM attendance_records WHERE ${orgWhereAtt}${rangeWhere}) as in_range_total,
+      (SELECT MAX(cloud_synced_at) FROM attendance_records WHERE ${orgWhereAtt}) as last_cloud_synced_at,
+      (SELECT COUNT(*) FROM employees WHERE ${orgWhereAtt}) as total_employees,
+      (SELECT COUNT(*) FROM employees WHERE ${orgWhereAtt} AND synced_to_cloud = 1) as synced_employees
+  `;
+  const params = [
+    ...orgParams,
+    ...orgParams,
+    ...orgParams, ...rangeParams,
+    ...orgParams,
+    ...orgParams, ...rangeParams,
+    ...orgParams,
+    ...orgParams,
+    ...orgParams
+  ];
+
+  const row = await dbGet(sql, params);
+  if (!row) {
+    return {
+      total_attendance: 0,
+      synced_attendance: 0,
+      pending_attendance: 0,
+      in_range_total: 0,
+      out_of_range_pending: 0,
+      last_cloud_synced_at: null,
+      total_employees: 0,
+      synced_employees: 0
+    };
+  }
+  const pendingInRange = Number(row.pending_attendance || 0);
+  const totalPendingAll = Number(row.total_pending_all || 0);
+  return {
+    ...row,
+    pending_attendance: pendingInRange,
+    in_range_total: Number(row.in_range_total || 0),
+    out_of_range_pending: Math.max(0, totalPendingAll - pendingInRange)
   };
 }
 
@@ -1264,6 +1538,11 @@ async function getValidOrganizationIds() {
         }
       }
     }
+  } catch (e) {}
+
+  try {
+    const partOrgs = await dbAll(`SELECT DISTINCT org_id FROM organization_partitions WHERE org_id IS NOT NULL AND org_id != '' AND COALESCE(is_active, 1) = 1`);
+    partOrgs.forEach(r => { if (r.org_id) orgs.add(r.org_id.trim().toUpperCase()); });
   } catch (e) {}
 
   try {
@@ -1352,53 +1631,39 @@ async function deleteSystemUser(uid) {
 // Multi-Organization Working Shifts & Holidays Helpers
 // -------------------------------------------------------------
 
-// Get shifts for an organization (with fallback to default if none configured)
+// Get shifts strictly for an organization (no cross-partition fallback)
 async function getShiftsByOrg(orgId) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
   let sql = `
     SELECT 
       s.*,
       COUNT(e.user_id) as employee_count
     FROM working_shifts s
-    LEFT JOIN employees e ON s.id = e.shift_id
+    LEFT JOIN employees e ON s.id = e.shift_id ${cleanOrg ? 'AND UPPER(TRIM(e.org_id)) = UPPER(TRIM(s.org_id))' : ''}
   `;
   const params = [];
-  if (orgId) {
-    sql += ` WHERE (UPPER(s.org_id) = ? OR s.org_id = 'DEFAULT' OR s.org_id IS NULL)`;
-    params.push(String(orgId).trim().toUpperCase());
+  if (cleanOrg) {
+    sql += ` WHERE UPPER(TRIM(s.org_id)) = ?`;
+    params.push(cleanOrg);
   }
   sql += ` GROUP BY s.id ORDER BY s.id ASC`;
-  const shifts = await dbAll(sql, params);
-  if ((!shifts || shifts.length === 0) && orgId) {
-    return dbAll(`
-      SELECT 
-        s.*,
-        COUNT(e.user_id) as employee_count
-      FROM working_shifts s
-      LEFT JOIN employees e ON s.id = e.shift_id
-      GROUP BY s.id
-      ORDER BY s.id ASC
-    `);
-  }
-  return shifts;
+  return dbAll(sql, params);
 }
 
-// Get holidays for an organization (with fallback to default if none configured)
+// Get holidays strictly for an organization (no cross-partition fallback)
 async function getHolidaysByOrg(orgId) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
   let sql = `SELECT * FROM holidays`;
   const params = [];
-  if (orgId) {
-    sql += ` WHERE (UPPER(org_id) = ? OR org_id = 'DEFAULT' OR org_id IS NULL)`;
-    params.push(String(orgId).trim().toUpperCase());
+  if (cleanOrg) {
+    sql += ` WHERE UPPER(TRIM(org_id)) = ?`;
+    params.push(cleanOrg);
   }
   sql += ` ORDER BY holiday_date ASC`;
-  const holidays = await dbAll(sql, params);
-  if ((!holidays || holidays.length === 0) && orgId) {
-    return dbAll(`SELECT * FROM holidays ORDER BY holiday_date ASC`);
-  }
-  return holidays;
+  return dbAll(sql, params);
 }
 
-// Upsert working shift downloaded from Firestore into local SQLite
+// Upsert working shift downloaded from Firestore into local SQLite (partition-isolated)
 async function upsertWorkingShiftFromCloud(shiftData, orgId) {
   const targetOrg = (orgId || shiftData.org_id || shiftData.organizationId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
   const name = (shiftData.name || '').trim();
@@ -1407,10 +1672,17 @@ async function upsertWorkingShiftFromCloud(shiftData, orgId) {
   let existing = null;
   const rawId = parseInt(shiftData.id, 10);
   if (!isNaN(rawId) && rawId > 0) {
-    existing = await dbGet(`SELECT id FROM working_shifts WHERE id = ?`, [rawId]);
+    existing = await dbGet(`SELECT id FROM working_shifts WHERE id = ? AND UPPER(TRIM(org_id)) = ?`, [rawId, targetOrg]);
   }
   if (!existing) {
-    existing = await dbGet(`SELECT id FROM working_shifts WHERE name = ? AND (UPPER(org_id) = ? OR org_id = 'DEFAULT')`, [name, targetOrg]);
+    existing = await dbGet(`SELECT id FROM working_shifts WHERE name = ? AND UPPER(TRIM(org_id)) = ?`, [name, targetOrg]);
+  }
+
+  // Only reuse rawId on INSERT if no other partition already occupies that primary key id
+  let canUseRawId = false;
+  if (!existing && !isNaN(rawId) && rawId > 0) {
+    const idOccupied = await dbGet(`SELECT id FROM working_shifts WHERE id = ?`, [rawId]);
+    canUseRawId = !idOccupied;
   }
 
   const startTime = shiftData.start_time || shiftData.startTime || '09:00';
@@ -1436,6 +1708,7 @@ async function upsertWorkingShiftFromCloud(shiftData, orgId) {
   const enableShort = shiftData.enable_short_leave ?? shiftData.enableShortLeave ? 1 : 0;
   const enableHalf = shiftData.enable_half_day_calc ?? shiftData.enableHalfDayCalc ? 1 : 0;
   const enableOt = shiftData.enable_overtime ?? shiftData.enableOvertime ? 1 : 0;
+  const rulePriority = String(shiftData.rule_priority || shiftData.rulePriority || 'morning_grace,short_leave,half_day,overtime').trim() || 'morning_grace,short_leave,half_day,overtime';
 
   if (existing) {
     await dbRun(`
@@ -1446,17 +1719,18 @@ async function upsertWorkingShiftFromCloud(shiftData, orgId) {
         morning_short_leave_start = ?, morning_short_leave_end = ?, evening_short_leave_start = ?, evening_short_leave_end = ?,
         disallow_grace_and_short_leave_same_day = ?, ot_min_mins = ?, ot_step_mins = ?,
         enable_morning_grace = ?, enable_short_leave = ?, enable_half_day_calc = ?, enable_overtime = ?,
+        rule_priority = ?,
         org_id = ?, sync_status = 'SYNCED', cloud_synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `, [
       name, startTime, endTime, graceMins, monthlyGraceDays, lateCoverEnd, halfDayHours, lateHalfDayHours, fullDayHours,
       workDays, color, isDefault, monthlyShortLeaves, morningShortStart, morningShortEnd, eveningShortStart, eveningShortEnd,
-      disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, targetOrg, existing.id
+      disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, rulePriority, targetOrg, existing.id
     ]);
     return existing.id;
   } else {
     let res;
-    if (!isNaN(rawId) && rawId > 0) {
+    if (canUseRawId) {
       res = await dbRun(`
         INSERT INTO working_shifts (
           id, name, start_time, end_time, grace_period_mins,
@@ -1464,13 +1738,13 @@ async function upsertWorkingShiftFromCloud(shiftData, orgId) {
           work_days, color, is_default, monthly_short_leaves,
           morning_short_leave_start, morning_short_leave_end, evening_short_leave_start, evening_short_leave_end,
           disallow_grace_and_short_leave_same_day, ot_min_mins, ot_step_mins,
-          enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime,
+          enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime, rule_priority,
           org_id, sync_status, cloud_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP)
       `, [
         rawId, name, startTime, endTime, graceMins, monthlyGraceDays, lateCoverEnd, halfDayHours, lateHalfDayHours, fullDayHours,
         workDays, color, isDefault, monthlyShortLeaves, morningShortStart, morningShortEnd, eveningShortStart, eveningShortEnd,
-        disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, targetOrg
+        disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, rulePriority, targetOrg
       ]);
     } else {
       res = await dbRun(`
@@ -1480,13 +1754,13 @@ async function upsertWorkingShiftFromCloud(shiftData, orgId) {
           work_days, color, is_default, monthly_short_leaves,
           morning_short_leave_start, morning_short_leave_end, evening_short_leave_start, evening_short_leave_end,
           disallow_grace_and_short_leave_same_day, ot_min_mins, ot_step_mins,
-          enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime,
+          enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime, rule_priority,
           org_id, sync_status, cloud_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP)
       `, [
         name, startTime, endTime, graceMins, monthlyGraceDays, lateCoverEnd, halfDayHours, lateHalfDayHours, fullDayHours,
         workDays, color, isDefault, monthlyShortLeaves, morningShortStart, morningShortEnd, eveningShortStart, eveningShortEnd,
-        disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, targetOrg
+        disallowSameDay, otMin, otStep, enableGrace, enableShort, enableHalf, enableOt, rulePriority, targetOrg
       ]);
     }
     return res.lastID;
@@ -1506,7 +1780,7 @@ async function upsertHolidayFromCloud(holidayData, orgId) {
   const mercantileHoliday = holidayData.mercantile_holiday ?? holidayData.mercantileHoliday ? 1 : 0;
   const isRecurring = holidayData.is_recurring ?? holidayData.isRecurring ? 1 : 0;
 
-  const existing = await dbGet(`SELECT id FROM holidays WHERE holiday_date = ? AND name = ?`, [holidayDate, name]);
+  const existing = await dbGet(`SELECT id FROM holidays WHERE holiday_date = ? AND name = ? AND UPPER(TRIM(org_id)) = ?`, [holidayDate, name, targetOrg]);
 
   if (existing) {
     await dbRun(`
@@ -1562,8 +1836,9 @@ async function markHolidaysCloudSynced(holidayIds = []) {
 // Multi-Organization Leave Management Helpers
 // -------------------------------------------------------------
 
-// Get all leave categories with count of types and count of assigned employees
+// Get all leave categories strictly for an organization (no cross-partition fallback)
 async function getLeaveCategories(orgId) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
   let sql = `
     SELECT 
       c.*,
@@ -1571,28 +1846,15 @@ async function getLeaveCategories(orgId) {
       COUNT(DISTINCT e.user_id) as employee_count
     FROM leave_categories c
     LEFT JOIN leave_types t ON c.id = t.category_id
-    LEFT JOIN employees e ON c.id = COALESCE(e.leave_category_id, 1)
+    LEFT JOIN employees e ON c.id = COALESCE(e.leave_category_id, 1) ${cleanOrg ? 'AND UPPER(TRIM(e.org_id)) = UPPER(TRIM(c.org_id))' : ''}
   `;
   const params = [];
-  if (orgId && orgId !== 'ALL') {
-    sql += ` WHERE (UPPER(c.org_id) = ? OR c.org_id = 'DEFAULT' OR c.org_id IS NULL)`;
-    params.push(String(orgId).trim().toUpperCase());
+  if (cleanOrg) {
+    sql += ` WHERE UPPER(TRIM(c.org_id)) = ?`;
+    params.push(cleanOrg);
   }
   sql += ` GROUP BY c.id ORDER BY c.is_default DESC, c.id ASC`;
-  let categories = await dbAll(sql, params);
-  if ((!categories || categories.length === 0) && orgId && orgId !== 'ALL') {
-    categories = await dbAll(`
-      SELECT 
-        c.*,
-        COUNT(DISTINCT t.id) as types_count,
-        COUNT(DISTINCT e.user_id) as employee_count
-      FROM leave_categories c
-      LEFT JOIN leave_types t ON c.id = t.category_id
-      LEFT JOIN employees e ON c.id = COALESCE(e.leave_category_id, 1)
-      GROUP BY c.id
-      ORDER BY c.is_default DESC, c.id ASC
-    `);
-  }
+  const categories = await dbAll(sql, params);
 
   // Attach leave types to each category (ordered by auto-deduction priority)
   for (const cat of categories) {
@@ -2038,7 +2300,7 @@ async function getYearlyLeaveOverview({ year, orgId, department = '', categoryId
   let params = [];
 
   if (targetOrg) {
-    whereClauses.push("(UPPER(e.org_id) = ? OR e.org_id IS NULL OR e.org_id = '')");
+    whereClauses.push(`UPPER(TRIM(e.org_id)) = ?`);
     params.push(targetOrg);
   }
 
@@ -2150,7 +2412,7 @@ async function getOrganizationLeaveBalances(orgId, year) {
            c.name as leave_category_name, c.color as leave_category_color
     FROM employees e
     LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id
-    WHERE (UPPER(e.org_id) = ? OR e.org_id IS NULL OR e.org_id = '')
+    WHERE UPPER(TRIM(e.org_id)) = ?
   `, [targetOrg]);
 
   const results = [];
@@ -2163,7 +2425,7 @@ async function getOrganizationLeaveBalances(orgId, year) {
   return results;
 }
 
-// Upsert Leave Category downloaded from Cloud
+// Upsert Leave Category downloaded from Cloud (partition-isolated)
 async function upsertLeaveCategoryFromCloud(data, orgId) {
   const targetOrg = (orgId || data.org_id || data.organizationId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
   const name = (data.name || '').trim();
@@ -2172,10 +2434,16 @@ async function upsertLeaveCategoryFromCloud(data, orgId) {
   let existing = null;
   const rawId = parseInt(data.id, 10);
   if (!isNaN(rawId) && rawId > 0) {
-    existing = await dbGet(`SELECT id FROM leave_categories WHERE id = ?`, [rawId]);
+    existing = await dbGet(`SELECT id FROM leave_categories WHERE id = ? AND UPPER(TRIM(org_id)) = ?`, [rawId, targetOrg]);
   }
   if (!existing) {
-    existing = await dbGet(`SELECT id FROM leave_categories WHERE name = ? AND UPPER(org_id) = ?`, [name, targetOrg]);
+    existing = await dbGet(`SELECT id FROM leave_categories WHERE name = ? AND UPPER(TRIM(org_id)) = ?`, [name, targetOrg]);
+  }
+
+  let canUseRawId = false;
+  if (!existing && !isNaN(rawId) && rawId > 0) {
+    const idOccupied = await dbGet(`SELECT id FROM leave_categories WHERE id = ?`, [rawId]);
+    canUseRawId = !idOccupied;
   }
 
   const description = data.description || '';
@@ -2191,7 +2459,7 @@ async function upsertLeaveCategoryFromCloud(data, orgId) {
       WHERE id = ?
     `, [name, description, color, isDefault, targetOrg, existing.id]);
     categoryId = existing.id;
-  } else if (!isNaN(rawId) && rawId > 0) {
+  } else if (canUseRawId) {
     await dbRun(`
       INSERT INTO leave_categories (id, name, description, color, is_default, org_id, sync_status, cloud_synced_at)
       VALUES (?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP)
@@ -2387,7 +2655,7 @@ async function getLeaveRequests({ orgId, status, userId, department, year, searc
   const params = [];
 
   if (orgId && orgId !== 'ALL') {
-    sql += ` AND (UPPER(r.org_id) = ? OR r.org_id IS NULL)`;
+    sql += ` AND UPPER(TRIM(r.org_id)) = ?`;
     params.push(String(orgId).trim().toUpperCase());
   }
 
@@ -2437,7 +2705,7 @@ async function getLeaveRequestStats(orgId, year) {
   let baseSql = `FROM leave_requests WHERE (strftime('%Y', start_date) = ? OR strftime('%Y', end_date) = ?)`;
   const params = [yr, yr];
   if (targetOrg) {
-    baseSql += ` AND (UPPER(org_id) = ? OR org_id IS NULL)`;
+    baseSql += ` AND UPPER(TRIM(org_id)) = ?`;
     params.push(targetOrg);
   }
 
@@ -2451,7 +2719,7 @@ async function getLeaveRequestStats(orgId, year) {
   let todaySql = `SELECT COUNT(DISTINCT user_id) as count FROM leave_requests WHERE status = 'APPROVED' AND start_date <= ? AND end_date >= ?`;
   const todayParams = [todayStr, todayStr];
   if (targetOrg) {
-    todaySql += ` AND (UPPER(org_id) = ? OR org_id IS NULL)`;
+    todaySql += ` AND UPPER(TRIM(org_id)) = ?`;
     todayParams.push(targetOrg);
   }
   const todayOnLeave = await dbGet(todaySql, todayParams);
@@ -3290,31 +3558,35 @@ async function upsertEmployeesFromCloud(employeesList = [], targetOrgId = 'DSOFF
       db.run('BEGIN TRANSACTION');
       const stmt = db.prepare(`
         INSERT INTO employees (
-          user_id, name, department, role, employee_service_id, card_no,
+          user_id, name, department, role, title, first_name, last_name, order_by_id, employee_service_id, card_no,
           email, phone, nic, gender, birthday, appointment_date,
           employment_status, is_active, leave_category_id, photo, org_id,
           shift_id, user_group,
           synced_to_cloud, cloud_synced_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id) DO UPDATE SET
-          name = CASE WHEN excluded.name IS NOT NULL AND excluded.name != '' THEN excluded.name ELSE employees.name END,
-          department = COALESCE(excluded.department, employees.department),
-          role = COALESCE(excluded.role, employees.role),
-          employee_service_id = COALESCE(excluded.employee_service_id, employees.employee_service_id),
-          card_no = COALESCE(excluded.card_no, employees.card_no),
-          email = COALESCE(excluded.email, employees.email),
-          phone = COALESCE(excluded.phone, employees.phone),
-          nic = COALESCE(excluded.nic, employees.nic),
-          gender = COALESCE(excluded.gender, employees.gender),
-          birthday = COALESCE(excluded.birthday, employees.birthday),
-          appointment_date = COALESCE(excluded.appointment_date, employees.appointment_date),
-          employment_status = COALESCE(excluded.employment_status, employees.employment_status),
+          name = CASE WHEN excluded.name IS NOT NULL AND TRIM(excluded.name) != '' THEN excluded.name ELSE employees.name END,
+          department = CASE WHEN excluded.department IS NOT NULL AND TRIM(excluded.department) != '' AND (employees.department IS NULL OR TRIM(employees.department) IN ('', 'General') OR excluded.department != 'General') THEN excluded.department ELSE employees.department END,
+          role = CASE WHEN excluded.role IS NOT NULL AND TRIM(excluded.role) != '' AND (employees.role IS NULL OR TRIM(employees.role) IN ('', 'Staff') OR excluded.role != 'Staff') THEN excluded.role ELSE employees.role END,
+          title = CASE WHEN excluded.title IS NOT NULL AND TRIM(excluded.title) NOT IN ('', '-') THEN excluded.title ELSE employees.title END,
+          first_name = CASE WHEN excluded.first_name IS NOT NULL AND TRIM(excluded.first_name) != '' THEN excluded.first_name ELSE employees.first_name END,
+          last_name = CASE WHEN excluded.last_name IS NOT NULL AND TRIM(excluded.last_name) != '' THEN excluded.last_name ELSE employees.last_name END,
+          order_by_id = CASE WHEN excluded.order_by_id IS NOT NULL AND TRIM(excluded.order_by_id) NOT IN ('', '-') THEN excluded.order_by_id ELSE employees.order_by_id END,
+          employee_service_id = CASE WHEN excluded.employee_service_id IS NOT NULL AND TRIM(excluded.employee_service_id) != '' THEN excluded.employee_service_id ELSE employees.employee_service_id END,
+          card_no = CASE WHEN excluded.card_no IS NOT NULL AND TRIM(excluded.card_no) NOT IN ('', '0') THEN excluded.card_no ELSE employees.card_no END,
+          email = CASE WHEN excluded.email IS NOT NULL AND TRIM(excluded.email) != '' THEN excluded.email ELSE employees.email END,
+          phone = CASE WHEN excluded.phone IS NOT NULL AND TRIM(excluded.phone) != '' THEN excluded.phone ELSE employees.phone END,
+          nic = CASE WHEN excluded.nic IS NOT NULL AND TRIM(excluded.nic) != '' THEN excluded.nic ELSE employees.nic END,
+          gender = CASE WHEN excluded.gender IS NOT NULL AND TRIM(excluded.gender) != '' THEN excluded.gender ELSE employees.gender END,
+          birthday = CASE WHEN excluded.birthday IS NOT NULL AND TRIM(excluded.birthday) != '' THEN excluded.birthday ELSE employees.birthday END,
+          appointment_date = CASE WHEN excluded.appointment_date IS NOT NULL AND TRIM(excluded.appointment_date) != '' THEN excluded.appointment_date ELSE employees.appointment_date END,
+          employment_status = CASE WHEN excluded.employment_status IS NOT NULL AND TRIM(excluded.employment_status) != '' THEN excluded.employment_status ELSE employees.employment_status END,
           is_active = excluded.is_active,
           leave_category_id = COALESCE(excluded.leave_category_id, employees.leave_category_id),
-          photo = COALESCE(excluded.photo, employees.photo),
+          photo = CASE WHEN excluded.photo IS NOT NULL AND TRIM(excluded.photo) != '' THEN excluded.photo ELSE employees.photo END,
           org_id = excluded.org_id,
           shift_id = COALESCE(excluded.shift_id, employees.shift_id),
-          user_group = COALESCE(excluded.user_group, employees.user_group),
+          user_group = CASE WHEN excluded.user_group IS NOT NULL AND TRIM(excluded.user_group) != '' THEN excluded.user_group ELSE employees.user_group END,
           synced_to_cloud = 1,
           cloud_synced_at = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
@@ -3328,6 +3600,12 @@ async function upsertEmployeesFromCloud(employeesList = [], targetOrgId = 'DSOFF
         const name = (e.name || e.employeeName || '').trim();
         const dept = e.department || 'General';
         const role = e.role || 'Staff';
+        const rawTitle = (e.title || '').trim();
+        const title = (rawTitle && rawTitle !== '-') ? rawTitle : null;
+        const firstName = (e.firstName || e.first_name || '').trim() || null;
+        const lastName = (e.lastName || e.last_name || '').trim() || null;
+        const rawOrder = (e.orderById || e.order_by_id || '').toString().trim();
+        const orderById = (rawOrder && rawOrder !== '-') ? rawOrder : null;
         const serviceId = e.employeeServiceId || e.employee_service_id || '';
         const cardNo = e.cardNo || e.card_no || '';
         const email = e.email || '';
@@ -3345,7 +3623,7 @@ async function upsertEmployeesFromCloud(employeesList = [], targetOrgId = 'DSOFF
         const shiftId = parseInt(e.shiftId || e.shift_id, 10) || 1;
         const userGroup = e.userGroup || e.user_group || '';
         stmt.run(
-          uid, name, dept, role, serviceId, cardNo,
+          uid, name, dept, role, title, firstName, lastName, orderById, serviceId, cardNo,
           email, phone, nic, gender, bday, appDate,
           empStatus, isActive, leaveCatId, photo, empOrg,
           shiftId, userGroup,
@@ -3610,9 +3888,57 @@ async function upsertSettings(settingsMap = {}) {
 }
 
 /**
- * Terminal Management Helpers
+ * Get map of partition-scoped settings from SQLite for a specific orgId
  */
-async function getAllTerminals() {
+async function getPartitionSettingsMap(orgId, keys = []) {
+  const cleanOrg = orgId ? String(orgId).trim().toUpperCase() : '';
+  if (!cleanOrg || cleanOrg === 'ALL') return {};
+  let rows;
+  if (keys && keys.length > 0) {
+    const placeholders = keys.map(() => '?').join(',');
+    rows = await dbAll(
+      `SELECT key, value FROM partition_settings WHERE UPPER(TRIM(org_id)) = ? AND key IN (${placeholders})`,
+      [cleanOrg, ...keys]
+    );
+  } else {
+    rows = await dbAll(
+      `SELECT key, value FROM partition_settings WHERE UPPER(TRIM(org_id)) = ?`,
+      [cleanOrg]
+    );
+  }
+  const map = {};
+  (rows || []).forEach(r => { map[r.key] = r.value; });
+  return map;
+}
+
+/**
+ * Upsert key-value pairs into SQLite partition_settings table for a specific orgId
+ */
+async function upsertPartitionSettings(orgId, settingsMap = {}) {
+  const cleanOrg = orgId ? String(orgId).trim().toUpperCase() : '';
+  if (!cleanOrg || cleanOrg === 'ALL' || !settingsMap || typeof settingsMap !== 'object') return 0;
+  const entries = Object.entries(settingsMap);
+  let count = 0;
+  for (const [k, v] of entries) {
+    if (k && v !== undefined && v !== null) {
+      await dbRun(
+        `INSERT OR REPLACE INTO partition_settings (org_id, key, value, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+        [cleanOrg, String(k), String(v)]
+      );
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Terminal Management Helpers (partition-scoped when orgId is provided)
+ */
+async function getAllTerminals(orgId = null) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+  if (cleanOrg) {
+    return dbAll(`SELECT * FROM terminals WHERE UPPER(TRIM(org_id)) = ? ORDER BY id ASC`, [cleanOrg]);
+  }
   return dbAll(`SELECT * FROM terminals ORDER BY id ASC`);
 }
 
@@ -3620,31 +3946,41 @@ async function getTerminalById(id) {
   return dbGet(`SELECT * FROM terminals WHERE id = ?`, [id]);
 }
 
-async function getTerminalByIp(ip) {
+async function getTerminalByIp(ip, orgId = null) {
+  const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+  if (cleanOrg) {
+    return dbGet(`SELECT * FROM terminals WHERE ip = ? AND UPPER(TRIM(org_id)) = ?`, [ip, cleanOrg]);
+  }
   return dbGet(`SELECT * FROM terminals WHERE ip = ?`, [ip]);
 }
 
-async function createTerminal(data = {}) {
+async function createTerminal(data = {}, orgId = null) {
   const name = (data.name || 'SpeedFace Terminal').trim();
   const ip = (data.ip || '').trim();
   const port = parseInt(data.port, 10) || 4370;
   const commKey = String(data.comm_key || data.commKey || '0').trim();
-  const model = (data.model || 'SpeedFace-V5L').trim();
+  const model = (data.model || 'Auto-Detect').trim();
   const location = (data.location || '').trim();
   const isEnabled = data.is_enabled !== undefined ? (data.is_enabled ? 1 : 0) : 1;
   const autoSync = data.auto_sync !== undefined ? (data.auto_sync ? 1 : 0) : 1;
 
+  let targetOrg = (orgId || data.org_id || data.orgId || '').trim().toUpperCase();
+  if (!targetOrg || targetOrg === 'ALL') {
+    const activeOrgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    targetOrg = (activeOrgRow && activeOrgRow.value ? activeOrgRow.value.trim().toUpperCase() : 'DSOFFICE_LUNUGAMWEHERA');
+  }
+
   if (!ip) throw new Error('Terminal IP address is required');
 
-  const existing = await getTerminalByIp(ip);
+  const existing = await getTerminalByIp(ip, targetOrg);
   if (existing) {
-    throw new Error(`A terminal with IP ${ip} already exists (${existing.name})`);
+    throw new Error(`A terminal with IP ${ip} already exists in partition ${targetOrg} (${existing.name})`);
   }
 
   const res = await dbRun(`
-    INSERT INTO terminals (name, ip, port, comm_key, model, location, is_enabled, auto_sync, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OFFLINE')
-  `, [name, ip, port, commKey, model, location, isEnabled, autoSync]);
+    INSERT INTO terminals (name, ip, port, comm_key, model, location, is_enabled, auto_sync, status, org_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OFFLINE', ?)
+  `, [name, ip, port, commKey, model, location, isEnabled, autoSync, targetOrg]);
 
   return getTerminalById(res.lastID);
 }
@@ -3663,7 +3999,7 @@ async function updateTerminal(id, data = {}) {
   const autoSync = data.auto_sync !== undefined ? (data.auto_sync ? 1 : 0) : terminal.auto_sync;
 
   if (ip !== terminal.ip) {
-    const existing = await getTerminalByIp(ip);
+    const existing = await getTerminalByIp(ip, terminal.org_id || null);
     if (existing && existing.id !== terminal.id) {
       throw new Error(`Another terminal with IP ${ip} already exists (${existing.name})`);
     }
@@ -3703,6 +4039,10 @@ async function updateTerminalMetrics(id, metrics = {}) {
     updates.push('log_count = ?');
     params.push(parseInt(metrics.log_count, 10) || 0);
   }
+  if (metrics.model !== undefined && String(metrics.model || '').trim() !== '') {
+    updates.push('model = ?');
+    params.push(String(metrics.model).trim());
+  }
   if (metrics.serial_number !== undefined) {
     updates.push('serial_number = ?');
     params.push(metrics.serial_number);
@@ -3739,27 +4079,16 @@ async function getEmployeeGroups(orgId) {
     FROM employee_groups eg
     LEFT JOIN employees e ON (
       LOWER(TRIM(COALESCE(e.user_group, ''))) = LOWER(TRIM(eg.name))
-      ${cleanOrg ? 'AND (e.org_id = eg.org_id OR e.org_id IS NULL)' : ''}
+      ${cleanOrg ? 'AND UPPER(TRIM(e.org_id)) = UPPER(TRIM(eg.org_id))' : ''}
     )
   `;
   const params = [];
   if (cleanOrg) {
-    sql += ` WHERE (UPPER(eg.org_id) = ? OR eg.org_id = 'DEFAULT' OR eg.org_id IS NULL) `;
+    sql += ` WHERE UPPER(TRIM(eg.org_id)) = ? `;
     params.push(cleanOrg);
   }
   sql += ` GROUP BY eg.id ORDER BY eg.name ASC `;
-  let groups = await dbAll(sql, params);
-  if ((!groups || groups.length === 0) && cleanOrg) {
-    groups = await dbAll(`
-      SELECT 
-        eg.*,
-        COUNT(e.user_id) as member_count
-      FROM employee_groups eg
-      LEFT JOIN employees e ON LOWER(TRIM(COALESCE(e.user_group, ''))) = LOWER(TRIM(eg.name))
-      GROUP BY eg.id
-      ORDER BY eg.name ASC
-    `);
-  }
+  const groups = await dbAll(sql, params);
   return groups || [];
 }
 
@@ -3867,15 +4196,16 @@ async function assignGroupToEmployees({ groupName, userIds = [], department = ''
 
 
 /**
- * Upsert terminal downloaded from Cloud Firestore into local SQLite
+ * Upsert terminal downloaded from Cloud Firestore into local SQLite (partition-isolated)
  */
-async function upsertTerminalFromCloud(data = {}) {
+async function upsertTerminalFromCloud(data = {}, orgId = null) {
   const ip = (data.ip || '').trim();
   if (!ip) return null;
+  const targetOrg = (orgId || data.organizationId || data.org_id || data.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
   const name = (data.name || 'SpeedFace Terminal').trim();
   const port = parseInt(data.port, 10) || 4370;
   const commKey = String(data.comm_key || data.commKey || '0').trim();
-  const model = (data.model || 'SpeedFace-V5L').trim();
+  const model = (data.model || 'Auto-Detect').trim();
   const location = (data.location || '').trim();
   const isEnabled = data.is_enabled !== undefined ? (data.is_enabled ? 1 : 0) : (data.isEnabled !== undefined ? (data.isEnabled ? 1 : 0) : 1);
   const autoSync = data.auto_sync !== undefined ? (data.auto_sync ? 1 : 0) : (data.autoSync !== undefined ? (data.autoSync ? 1 : 0) : 1);
@@ -3883,28 +4213,34 @@ async function upsertTerminalFromCloud(data = {}) {
   const firmware = data.firmware || '';
   const status = data.status || 'OFFLINE';
 
-  const existing = await getTerminalByIp(ip);
+  const existing = await getTerminalByIp(ip, targetOrg);
   if (existing) {
+    // Preserve live hardware-detected identity if local terminal already has a hardware serial_number
+    // and the cloud doc only carries an unidentified default model without a serial number
+    const hasLocalHardwareIdentity = Boolean(existing.serial_number && existing.model && existing.model !== 'Auto-Detect');
+    const cloudIsUnidentifiedDefault = !serialNumber && (!model || model === 'Auto-Detect' || model === 'SpeedFace-V5L');
+    const resolvedModel = (hasLocalHardwareIdentity && cloudIsUnidentifiedDefault) ? existing.model : model;
+
     await dbRun(`
       UPDATE terminals SET
         name = ?, port = ?, comm_key = ?, model = ?, location = ?,
         is_enabled = ?, auto_sync = ?, serial_number = COALESCE(NULLIF(?, ''), serial_number),
         firmware = COALESCE(NULLIF(?, ''), firmware),
-        synced_to_cloud = 1, cloud_synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-      WHERE ip = ?
-    `, [name, port, commKey, model, location, isEnabled, autoSync, serialNumber, firmware, ip]);
+        org_id = ?, synced_to_cloud = 1, cloud_synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [name, port, commKey, resolvedModel, location, isEnabled, autoSync, serialNumber, firmware, targetOrg, existing.id]);
     return existing.id;
   } else {
     const res = await dbRun(`
-      INSERT INTO terminals (name, ip, port, comm_key, model, location, is_enabled, auto_sync, status, serial_number, firmware, synced_to_cloud, cloud_synced_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-    `, [name, ip, port, commKey, model, location, isEnabled, autoSync, status, serialNumber, firmware]);
+      INSERT INTO terminals (name, ip, port, comm_key, model, location, is_enabled, auto_sync, status, serial_number, firmware, org_id, synced_to_cloud, cloud_synced_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+    `, [name, ip, port, commKey, model, location, isEnabled, autoSync, status, serialNumber, firmware, targetOrg]);
     return res.lastID;
   }
 }
 
 /**
- * Upsert user-defined employee group downloaded from Cloud Firestore into local SQLite
+ * Upsert user-defined employee group downloaded from Cloud Firestore into local SQLite (partition-isolated)
  */
 async function upsertEmployeeGroupFromCloud(data = {}, orgId = 'DSOFFICE_LUNUGAMWEHERA') {
   const targetOrg = (orgId || data.org_id || data.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
@@ -3916,10 +4252,16 @@ async function upsertEmployeeGroupFromCloud(data = {}, orgId = 'DSOFFICE_LUNUGAM
 
   let existing = null;
   if (!isNaN(rawId) && rawId > 0) {
-    existing = await dbGet(`SELECT id FROM employee_groups WHERE id = ?`, [rawId]);
+    existing = await dbGet(`SELECT id FROM employee_groups WHERE id = ? AND UPPER(TRIM(org_id)) = ?`, [rawId, targetOrg]);
   }
   if (!existing) {
-    existing = await dbGet(`SELECT id FROM employee_groups WHERE name = ? AND org_id = ?`, [name, targetOrg]);
+    existing = await dbGet(`SELECT id FROM employee_groups WHERE name = ? AND UPPER(TRIM(org_id)) = ?`, [name, targetOrg]);
+  }
+
+  let canUseRawId = false;
+  if (!existing && !isNaN(rawId) && rawId > 0) {
+    const idOccupied = await dbGet(`SELECT id FROM employee_groups WHERE id = ?`, [rawId]);
+    canUseRawId = !idOccupied;
   }
 
   if (existing) {
@@ -3932,7 +4274,7 @@ async function upsertEmployeeGroupFromCloud(data = {}, orgId = 'DSOFFICE_LUNUGAM
     return existing.id;
   } else {
     let res;
-    if (!isNaN(rawId) && rawId > 0) {
+    if (canUseRawId) {
       res = await dbRun(`
         INSERT INTO employee_groups (id, name, description, color, org_id, synced_to_cloud, cloud_synced_at)
         VALUES (?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
@@ -4203,6 +4545,9 @@ module.exports = {
   getMaintenanceDbStats,
   getSettingsMap,
   upsertSettings,
+  PARTITION_SETTING_KEYS,
+  getPartitionSettingsMap,
+  upsertPartitionSettings,
   upsertTerminalFromCloud,
   upsertEmployeeGroupFromCloud,
   markSystemUsersCloudSynced,

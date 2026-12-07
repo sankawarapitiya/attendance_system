@@ -1,6 +1,6 @@
 const os = require('os');
 const config = require('./config');
-const { SpeedFaceClient } = require('./zktProtocol');
+const { SpeedFaceClient, isDeviceBusy } = require('./zktProtocol');
 const { 
   insertAttendanceBatch, 
   upsertEmployees, 
@@ -63,6 +63,8 @@ async function getOrDetectLocalAddress(preferredIp, targetDeviceIp = '192.168.10
 
 let isSyncing = false;
 let isHealthChecking = false;
+let isFleetHealthChecking = false;
+let activeSyncIp = null;
 let activeClient = null;
 let stopSyncRequested = false;
 let syncTimer = null;
@@ -70,6 +72,50 @@ let healthCheckTimer = null;
 let cloudSyncTimer = null;
 let cloudAttendanceSyncTimer = null;
 let lastKnownLogCount = 0;
+const terminalFailCounts = new Map();
+
+/**
+ * Resolves the primary biometric terminal target for an organization partition.
+ * Prefers the active partition's registered enabled terminal (ONLINE first),
+ * falling back to legacy settings.device_ip only when no terminals exist.
+ */
+async function resolvePrimaryDeviceTarget(orgId = null) {
+  let targetOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+  if (!targetOrg) {
+    const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`).catch(() => null);
+    targetOrg = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : null);
+  }
+
+  let localAddress = null;
+  try {
+    const ifaceRow = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    if (ifaceRow && ifaceRow.value) localAddress = ifaceRow.value;
+  } catch (e) {}
+
+  try {
+    const terms = await getAllTerminals(targetOrg);
+    const enabled = (terms || []).filter(t => t.is_enabled !== 0 && t.ip);
+    const chosen = enabled.find(t => t.status === 'ONLINE') || enabled[0] || null;
+    if (chosen) {
+      localAddress = await getOrDetectLocalAddress(localAddress, chosen.ip);
+      return {
+        ip: chosen.ip,
+        port: parseInt(chosen.port, 10) || 4370,
+        localAddress,
+        terminalId: chosen.id,
+        terminalName: chosen.name,
+        orgId: chosen.org_id || targetOrg
+      };
+    }
+  } catch (e) {}
+
+  const ipRow = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`).catch(() => null);
+  const portRow = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`).catch(() => null);
+  const ip = (ipRow && ipRow.value) ? ipRow.value : '192.168.10.15';
+  const port = parseInt((portRow && portRow.value) ? portRow.value : 4370, 10) || 4370;
+  localAddress = await getOrDetectLocalAddress(localAddress, ip);
+  return { ip, port, localAddress, terminalId: null, terminalName: null, orgId: targetOrg };
+}
 
 let lastSyncStatus = {
   lastSyncTime: null,
@@ -101,7 +147,7 @@ function notifyWs(type, payload) {
 /**
  * Checks health of a single terminal and updates its database record.
  */
-async function checkTerminalHealth(termOrId, localAddress = null) {
+async function checkTerminalHealth(termOrId, localAddress = null, options = {}) {
   let terminal;
   if (typeof termOrId === 'object' && termOrId !== null) {
     terminal = termOrId;
@@ -112,6 +158,22 @@ async function checkTerminalHealth(termOrId, localAddress = null) {
 
   const deviceIp = terminal.ip;
   const devicePort = terminal.port || 4370;
+  const forceProbe = Boolean(options && options.force);
+
+  // Never collide with an active sync or TCP session on this device during routine background checks
+  if (!forceProbe && ((isSyncing && (!activeSyncIp || activeSyncIp === deviceIp)) || isDeviceBusy(deviceIp))) {
+    return {
+      success: true,
+      online: terminal.status === 'ONLINE' || isSyncing,
+      busy: true,
+      terminalId: terminal.id,
+      ip: deviceIp,
+      port: devicePort,
+      model: terminal.model,
+      serialNumber: terminal.serial_number,
+      firmware: terminal.firmware
+    };
+  }
 
   try {
     if (!localAddress) {
@@ -121,20 +183,57 @@ async function checkTerminalHealth(termOrId, localAddress = null) {
       } catch (e) {}
     }
     localAddress = await getOrDetectLocalAddress(localAddress, deviceIp);
-    const client = new SpeedFaceClient(deviceIp, devicePort, 4000, localAddress);
-    const connInfo = await client.testConnection();
+    const client = new SpeedFaceClient(deviceIp, devicePort, 6000, localAddress);
+    const hasFullIdentity = Boolean(
+      terminal.model &&
+      terminal.model !== 'Auto-Detect' &&
+      terminal.serial_number &&
+      terminal.firmware
+    );
+    const connInfo = await client.testConnection({
+      skipIdentity: !forceProbe && hasFullIdentity,
+      retries: forceProbe ? 2 : 1
+    });
 
     if (connInfo && connInfo.success) {
+      terminalFailCounts.set(deviceIp, 0);
       const now = new Date().toISOString();
       const prevLogs = terminal.log_count || 0;
+      const detectedModel = connInfo.model && connInfo.model.trim() ? connInfo.model.trim() : terminal.model;
       await updateTerminalMetrics(terminal.id, {
         status: 'ONLINE',
         last_seen: now,
         user_count: connInfo.userCounts || terminal.user_count,
         log_count: connInfo.logCounts || terminal.log_count,
+        model: detectedModel,
         serial_number: connInfo.serialNumber || terminal.serial_number,
         firmware: connInfo.firmware || terminal.firmware
       });
+
+      lastSyncStatus.deviceOnline = true;
+      lastSyncStatus.deviceInfo = {
+        ...connInfo,
+        model: detectedModel || connInfo.model,
+        serialNumber: connInfo.serialNumber || terminal.serial_number || null,
+        firmware: connInfo.firmware || terminal.firmware || null
+      };
+      lastSyncStatus.error = null;
+
+      const identityChanged = (
+        (connInfo.model && connInfo.model !== terminal.model) ||
+        (connInfo.serialNumber && connInfo.serialNumber !== terminal.serial_number) ||
+        (connInfo.firmware && connInfo.firmware !== terminal.firmware)
+      );
+
+      if (connInfo.model && connInfo.model !== terminal.model) {
+        console.log(`[DEVICE] Auto-identified terminal "${terminal.name}" (${deviceIp}) model: "${terminal.model || 'Unknown'}" -> "${connInfo.model}" (SN: ${connInfo.serialNumber || 'N/A'}, FW: ${connInfo.firmware || 'N/A'})`);
+      }
+
+      if (identityChanged && terminal.org_id && firebaseService && typeof firebaseService.syncTerminals === 'function') {
+        firebaseService.syncTerminals({ orgId: terminal.org_id, direction: 'upload' }).catch((e) => {
+          console.warn(`[DEVICE] Could not sync auto-identified model to cloud: ${e.message}`);
+        });
+      }
 
       // Live punch watcher: If terminal log count increased, trigger live sync immediately!
       if (connInfo.logCounts && prevLogs > 0 && connInfo.logCounts > prevLogs) {
@@ -147,6 +246,9 @@ async function checkTerminalHealth(termOrId, localAddress = null) {
         name: terminal.name,
         ip: deviceIp,
         port: devicePort,
+        model: detectedModel,
+        serialNumber: connInfo.serialNumber || terminal.serial_number || null,
+        firmware: connInfo.firmware || terminal.firmware || null,
         online: true,
         deviceInfo: connInfo
       });
@@ -177,6 +279,21 @@ async function checkTerminalHealth(termOrId, localAddress = null) {
       return { success: true, online: true, source: 'ADMS_PUSH', terminalId: terminal.id };
     }
 
+    // Hysteresis for background pings: require 2 consecutive failures before flipping an ONLINE terminal to OFFLINE
+    const prevFails = terminalFailCounts.get(deviceIp) || 0;
+    const nextFails = prevFails + 1;
+    terminalFailCounts.set(deviceIp, nextFails);
+
+    if (!forceProbe && terminal.status === 'ONLINE' && nextFails < 2) {
+      return {
+        success: false,
+        online: true,
+        transientMiss: true,
+        terminalId: terminal.id,
+        error: err.message
+      };
+    }
+
     await updateTerminalMetrics(terminal.id, { status: 'OFFLINE' });
     notifyWs('TERMINAL_STATUS', {
       terminalId: terminal.id,
@@ -193,33 +310,49 @@ async function checkTerminalHealth(termOrId, localAddress = null) {
 /**
  * Checks health of all enabled terminals in fleet.
  */
-async function checkAllTerminalsHealth() {
+async function checkAllTerminalsHealth(orgId = null, options = {}) {
+  if (isFleetHealthChecking && !options.force) {
+    return { skipped: true, reason: 'Health check already running' };
+  }
+  isFleetHealthChecking = true;
   try {
-    const terminals = await getAllTerminals();
+    let targetOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+    if (!targetOrg) {
+      const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`).catch(() => null);
+      targetOrg = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : null);
+    }
+    const terminals = await getAllTerminals(targetOrg);
     const enabledTerms = terminals.filter(t => t.is_enabled);
     const results = [];
 
     for (const t of enabledTerms) {
-      const res = await checkTerminalHealth(t);
+      const res = await checkTerminalHealth(t, null, options);
       results.push(res);
     }
 
-    const updatedTerminals = await getAllTerminals();
+    const updatedTerminals = await getAllTerminals(targetOrg);
     const total = updatedTerminals.length;
     const online = updatedTerminals.filter(t => t.status === 'ONLINE').length;
     const offline = total - online;
+
+    if (online > 0) {
+      lastSyncStatus.deviceOnline = true;
+    }
 
     notifyWs('FLEET_STATUS', {
       total,
       online,
       offline,
+      orgId: targetOrg,
       terminals: updatedTerminals
     });
 
-    return { total, online, offline, terminals: updatedTerminals };
+    return { total, online, offline, orgId: targetOrg, terminals: updatedTerminals };
   } catch (err) {
     console.warn('[SYNC] Fleet health check error:', err.message);
     return { error: err.message };
+  } finally {
+    isFleetHealthChecking = false;
   }
 }
 
@@ -321,9 +454,15 @@ async function syncTerminal(termId) {
 /**
  * Synchronize all enabled terminals in the fleet where auto_sync = 1.
  */
-async function syncAllTerminals() {
+async function syncAllTerminals(orgIdOrOpts = null) {
   if (isSyncing) return { success: false, message: 'A synchronization is already in progress' };
-  const terminals = await getAllTerminals();
+  const opts = (orgIdOrOpts && typeof orgIdOrOpts === 'object') ? orgIdOrOpts : { orgId: orgIdOrOpts };
+  let targetOrg = (opts.orgId && opts.orgId !== 'ALL' && opts.orgId !== 'all') ? String(opts.orgId).trim().toUpperCase() : null;
+  if (!targetOrg) {
+    const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`).catch(() => null);
+    targetOrg = (orgRow && orgRow.value ? orgRow.value.trim().toUpperCase() : null);
+  }
+  const terminals = await getAllTerminals(targetOrg);
   const activeTerms = terminals.filter(t => t.is_enabled && t.auto_sync);
   if (activeTerms.length === 0) {
     return { success: true, message: 'No enabled terminals configured for auto-sync', syncedCount: 0 };
@@ -333,7 +472,7 @@ async function syncAllTerminals() {
   for (const term of activeTerms) {
     if (stopSyncRequested) break;
     try {
-      const r = await syncFromDevice(term.ip, term.port, null, term.id, term.name);
+      const r = await syncFromDevice(term.ip, term.port, null, term.id, term.name, { auto: Boolean(opts.auto) });
       results.push({ terminalId: term.id, name: term.name, ...r });
     } catch (err) {
       results.push({ terminalId: term.id, name: term.name, success: false, error: err.message });
@@ -539,12 +678,14 @@ async function clearTerminalLogs(terminalId, overrideLocalAddress = null) {
   };
 }
 
-async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, localAddress = null, terminalId = null, terminalName = null) {
+async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, localAddress = null, terminalId = null, terminalName = null, options = {}) {
   if (isSyncing) {
     return { success: false, message: 'A synchronization is already in progress' };
   }
 
+  const isAutoCycle = Boolean(options && options.auto);
   isSyncing = true;
+  activeSyncIp = deviceIp;
   stopSyncRequested = false;
   lastSyncStatus.status = 'SYNCING';
   notifyWs('SYNC_STATUS', { status: 'SYNCING', message: 'Connecting to device...' });
@@ -568,8 +709,12 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
 
     // 1. Test connection and get device info
     console.log(`[SYNC] Connecting to SpeedFace at ${deviceIp}:${devicePort}...`);
-    const connInfo = await client.testConnection();
-    
+    const existingTerm = terminalId
+      ? await getTerminalById(terminalId).catch(() => null)
+      : await getTerminalByIp(deviceIp).catch(() => null);
+    const hasIdentity = Boolean(existingTerm && existingTerm.model && existingTerm.model !== 'Auto-Detect' && existingTerm.serial_number && existingTerm.firmware);
+    const connInfo = await client.testConnection({ skipIdentity: isAutoCycle && hasIdentity, retries: 2 });
+
     if (stopSyncRequested) {
       throw new Error('Synchronization stopped by user');
     }
@@ -578,8 +723,14 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
       throw new Error(connInfo.error || 'Failed to establish connection to device');
     }
 
+    terminalFailCounts.set(deviceIp, 0);
     lastSyncStatus.deviceOnline = true;
-    lastSyncStatus.deviceInfo = connInfo;
+    lastSyncStatus.deviceInfo = {
+      ...connInfo,
+      model: connInfo.model || (existingTerm ? existingTerm.model : null),
+      serialNumber: connInfo.serialNumber || (existingTerm ? existingTerm.serial_number : null),
+      firmware: connInfo.firmware || (existingTerm ? existingTerm.firmware : null)
+    };
     if (connInfo.logCounts) {
       lastKnownLogCount = connInfo.logCounts;
     }
@@ -588,11 +739,65 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
       online: true,
       ip: deviceIp,
       port: devicePort,
-      deviceInfo: connInfo
+      deviceInfo: lastSyncStatus.deviceInfo
     });
 
     if (stopSyncRequested) {
       throw new Error('Synchronization stopped by user');
+    }
+
+    // Resolve active organization partition for incoming biometric records (prefer terminal's own org_id)
+    let targetOrgId = null;
+    try {
+      if (existingTerm && existingTerm.org_id) {
+        targetOrgId = String(existingTerm.org_id).trim().toUpperCase();
+      }
+      if (!targetOrgId) {
+        const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+        targetOrgId = (orgRow && orgRow.value ? orgRow.value.trim() : 'DSOFFICE_LUNUGAMWEHERA').toUpperCase();
+      }
+    } catch (e) {
+      targetOrgId = 'DSOFFICE_LUNUGAMWEHERA';
+    }
+
+    // Smart Auto-Sync Delta Check: on periodic background cycles, skip full 1.5MB log transfer when counts are unchanged
+    if (
+      isAutoCycle &&
+      existingTerm &&
+      connInfo.logCounts > 0 &&
+      Number(existingTerm.log_count || 0) === Number(connInfo.logCounts) &&
+      Number(existingTerm.user_count || 0) === Number(connInfo.userCounts || 0)
+    ) {
+      const localCountRow = await dbGet(
+        `SELECT COUNT(*) as c FROM attendance_records WHERE UPPER(TRIM(org_id)) = ?`,
+        [targetOrgId]
+      ).catch(() => null);
+      if (localCountRow && localCountRow.c > 0) {
+        const nowIso = new Date().toISOString();
+        await updateTerminalMetrics(existingTerm.id, {
+          status: 'ONLINE',
+          last_seen: nowIso,
+          model: connInfo.model || undefined,
+          serial_number: connInfo.serialNumber || undefined,
+          firmware: connInfo.firmware || undefined
+        }).catch(() => {});
+        lastSyncStatus.status = 'IDLE';
+        lastSyncStatus.error = null;
+        notifyWs('SYNC_STATUS', {
+          status: 'IDLE',
+          lastSync: lastSyncStatus.lastSyncTime || nowIso,
+          newRecords: 0,
+          totalRecords: connInfo.logCounts,
+          deviceOnline: true
+        });
+        return {
+          success: true,
+          skippedUnchanged: true,
+          newRecords: 0,
+          totalDeviceLogs: connInfo.logCounts,
+          userCounts: connInfo.userCounts
+        };
+      }
     }
 
     // 2. Fetch Users
@@ -601,8 +806,8 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
     try {
       users = await client.getUsers();
       if (users.length > 0) {
-        await upsertEmployees(users);
-        console.log(`[SYNC] Synced ${users.length} users into employee registry.`);
+        await upsertEmployees(users, targetOrgId);
+        console.log(`[SYNC] Synced ${users.length} users into employee registry (${targetOrgId}).`);
       }
     } catch (uErr) {
       console.warn('[SYNC] Notice: User list retrieval:', uErr.message);
@@ -619,16 +824,7 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
       throw new Error('Synchronization stopped by user');
     }
 
-    console.log(`[SYNC] Pulled ${records.length} records from ${deviceIp}. Inserting into database...`);
-
-    // Resolve active organization partition for incoming biometric records
-    let targetOrgId = null;
-    try {
-      const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
-      targetOrgId = (orgRow && orgRow.value ? orgRow.value.trim() : 'DSOFFICE_LUNUGAMWEHERA').toUpperCase();
-    } catch (e) {
-      targetOrgId = 'DSOFFICE_LUNUGAMWEHERA';
-    }
+    console.log(`[SYNC] Pulled ${records.length} records from ${deviceIp}. Inserting into database (${targetOrgId})...`);
 
     const insertResult = await insertAttendanceBatch(records, targetOrgId);
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -653,7 +849,10 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
           last_sync: lastSyncStatus.lastSyncTime,
           last_seen: lastSyncStatus.lastSyncTime,
           log_count: records.length,
-          user_count: users ? users.length : undefined
+          user_count: users ? users.length : undefined,
+          model: connInfo.model || undefined,
+          serial_number: connInfo.serialNumber || undefined,
+          firmware: connInfo.firmware || undefined
         });
       } catch (e) {}
     }
@@ -676,16 +875,18 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
           const emp = await dbGet(`SELECT name, department FROM employees WHERE user_id = ?`, [nr.user_id]);
           broadcastLivePunch({
             ...nr,
+            org_id: targetOrgId,
             employee_name: emp ? emp.name : ''
           });
         } catch (e) {
-          broadcastLivePunch(nr);
+          broadcastLivePunch({ ...nr, org_id: targetOrgId });
         }
       }
 
       notifyWs('NEW_RECORDS_SYNCED', {
         newCount: insertResult.inserted,
-        totalDeviceLogs: records.length
+        totalDeviceLogs: records.length,
+        orgId: targetOrgId
       });
     }
 
@@ -698,7 +899,7 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
     });
 
     // Live Auto-Upload: Instantly upload new/pending records to Firebase Firestore organization partition
-    if (!stopSyncRequested) {
+    if (!stopSyncRequested && !firebaseService.pausedByUser && !firebaseService.stopRequested) {
       firebaseService.syncPendingAttendance({ orgId: targetOrgId, limit: 500 }).then(cloudRes => {
         if (cloudRes && cloudRes.success && cloudRes.uploadedCount > 0) {
           console.log(`[LIVE SYNC] Uploaded ${cloudRes.uploadedCount} latest punch(es) to Firestore partition: ${targetOrgId}`);
@@ -764,6 +965,7 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
     };
   } finally {
     isSyncing = false;
+    activeSyncIp = null;
     activeClient = null;
   }
 }
@@ -808,44 +1010,45 @@ function startAutoSync(intervalSeconds = 60, getSettingsFn) {
     return { ip, port, localAddress, enabled };
   }
 
-  // 1. Run initial health check immediately
-  resolveTarget().then(({ ip, port, localAddress }) => {
-    checkDeviceHealth(ip, port, localAddress);
-  });
+  // 1. Run initial fleet health check immediately (targets active partition's real terminals)
+  checkAllTerminalsHealth().catch(() => {});
 
-  // 2. Health check / fast watcher every 10 seconds for all terminals
+  // 2. Health check / fast watcher every 15 seconds for active partition terminals (never collides with sync)
   healthCheckTimer = setInterval(async () => {
+    if (isSyncing || isFleetHealthChecking) return;
     try {
       await checkAllTerminalsHealth();
     } catch (err) {}
-  }, 10000);
+  }, 15000);
 
-  // 3. Periodic full sync across all active terminals
+  // 3. Periodic smart sync across all active terminals
   syncTimer = setInterval(async () => {
     try {
       const { enabled } = await resolveTarget();
       if (!enabled) return;
-      await syncAllTerminals();
+      await syncAllTerminals({ auto: true });
     } catch (err) {
       console.warn('[SYNC] Scheduled fleet sync cycle error:', err.message);
     }
   }, ms);
 
-  // 4. Fast real-time Attendance Cloud Sync every 10 seconds
+  // 4. Fast real-time Attendance Cloud Sync every 10 seconds (strictly scoped to active partition)
   if (cloudAttendanceSyncTimer) clearInterval(cloudAttendanceSyncTimer);
   cloudAttendanceSyncTimer = setInterval(async () => {
     try {
       const status = await firebaseService.getStatus();
-      if (status.isSyncing) return;
+      if (status.isSyncing || status.pausedByUser || firebaseService.pausedByUser || firebaseService.stopRequested) return;
       if (!status.configured || !status.enabled || !status.autoSync) return;
       if (status.quotaExceeded && status.quotaExceededUntil && Date.now() < status.quotaExceededUntil) {
         return;
       }
-      const unsyncedRow = await dbGet(`SELECT count(*) as c FROM attendance_records WHERE synced_to_cloud = 0 OR synced_to_cloud IS NULL`);
-      if (unsyncedRow && unsyncedRow.c > 0) {
-        const cloudRes = await firebaseService.syncPendingAttendance({ limit: 50 });
+      const activeOrgId = (status.orgId || '').trim().toUpperCase();
+      if (!activeOrgId || activeOrgId === 'ALL') return;
+      const pendingInRange = Number(status.stats?.pendingAttendance || 0);
+      if (pendingInRange > 0) {
+        const cloudRes = await firebaseService.syncPendingAttendance({ orgId: activeOrgId, limit: 50 });
         if (cloudRes && cloudRes.uploadedCount > 0) {
-          notifyWs('ATTENDANCE_CLOUD_SYNCED', { uploadedCount: cloudRes.uploadedCount });
+          notifyWs('ATTENDANCE_CLOUD_SYNCED', { uploadedCount: cloudRes.uploadedCount, orgId: activeOrgId });
           notifyWs('FIREBASE_SYNC_PROGRESS', cloudRes);
         }
       }
@@ -859,11 +1062,12 @@ function startAutoSync(intervalSeconds = 60, getSettingsFn) {
   cloudSyncTimer = setInterval(async () => {
     try {
       const status = await firebaseService.getStatus();
+      if (status.isSyncing || status.pausedByUser || firebaseService.pausedByUser || firebaseService.stopRequested) return;
       if (status.configured && status.enabled && status.autoSync) {
         if (status.quotaExceeded && status.quotaExceededUntil && Date.now() < status.quotaExceededUntil) {
           return;
         }
-        const cloudRes = await firebaseService.syncAllCloudFirst({ reason: 'BACKGROUND_TIMER', daysBack: 7 });
+        const cloudRes = await firebaseService.syncAllCloudFirst({ reason: 'BACKGROUND_TIMER' });
         if (cloudRes.success) {
           notifyWs('FIREBASE_SYNC_PROGRESS', cloudRes);
         }
@@ -942,5 +1146,6 @@ module.exports = {
   startAutoSync,
   stopAutoSync,
   getSyncStatus,
-  setSyncWsBroadcast
+  setSyncWsBroadcast,
+  resolvePrimaryDeviceTarget
 };

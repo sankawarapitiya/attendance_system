@@ -40,14 +40,19 @@
   };
 
   function getActivePartition() {
+    const storedOrg = localStorage.getItem('speedface_cloud_org_id');
+    const cleanStored = (storedOrg && storedOrg !== 'undefined' && storedOrg !== 'null') ? storedOrg.trim().toUpperCase() : null;
     try {
       const saved = localStorage.getItem('speedface_auth_user');
       if (saved) {
         const u = JSON.parse(saved);
-        if (u.orgId) return u.orgId;
+        if (u && (u.role || '').toLowerCase() === 'super_admin') {
+          return cleanStored || (u.orgId ? String(u.orgId).trim().toUpperCase() : CLOUD_CONFIG.defaultOrgId);
+        }
+        if (u && u.orgId) return String(u.orgId).trim().toUpperCase();
       }
     } catch (e) {}
-    return localStorage.getItem('speedface_cloud_org_id') || CLOUD_CONFIG.defaultOrgId;
+    return cleanStored || CLOUD_CONFIG.defaultOrgId;
   }
 
   let activeOrgId = getActivePartition();
@@ -259,6 +264,7 @@
       enable_short_leave: d.enableShortLeave !== undefined ? (d.enableShortLeave ? 1 : 0) : 1,
       enable_half_day_calc: d.enableHalfDayCalc !== undefined ? (d.enableHalfDayCalc ? 1 : 0) : 1,
       enable_overtime: d.enableOvertime !== undefined ? (d.enableOvertime ? 1 : 0) : 1,
+      rule_priority: d.rulePriority || d.rule_priority || 'morning_grace,short_leave,half_day,overtime',
       org_id: d.organizationId || d.org_id || activeOrgId,
       employee_count: 0
     }));

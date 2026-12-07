@@ -44,6 +44,11 @@ const {
   upsertLeaveRequestsFromCloud,
   getSettingsMap,
   upsertSettings,
+  PARTITION_SETTING_KEYS,
+  getPartitionSettingsMap,
+  upsertPartitionSettings,
+  getPartitionById,
+  savePartition,
   getAllTerminals,
   getEmployeeGroups,
   getLeaveRequests,
@@ -111,6 +116,7 @@ class FirebaseService {
     this.isSyncing = false;
     this.writesSavedCount = 0;
     this.stopRequested = false;
+    this.pausedByUser = false;
     this.activeRestReq = null;
     this.quotaExceeded = false;
     this.quotaExceededUntil = null;
@@ -212,8 +218,12 @@ class FirebaseService {
     // Non-blocking ping test
     this.testConnection().catch(() => {});
 
-    // Start real-time Firestore leave requests listener
-    this.startLeaveRequestsListener();
+    // Start real-time Firestore leave requests listener for the currently active partition
+    this.getOrganizationConfig().then(cfg => {
+      this.startLeaveRequestsListener(cfg.orgId || 'DSOFFICE_LUNUGAMWEHERA');
+    }).catch(() => {
+      this.startLeaveRequestsListener();
+    });
   }
 
   /**
@@ -241,13 +251,31 @@ class FirebaseService {
     return tokenRes.token;
   }
 
+  _isUserAbortError(err) {
+    if (this.stopRequested) return true;
+    if (!err) return false;
+    if (err.code === 'SYNC_STOPPED') return true;
+    const msg = String(err.message || '');
+    return /aborted by user|stopped by user/i.test(msg);
+  }
+
   /**
    * Performs an atomic multi-document commit using the official Firestore REST API.
    * This eliminates gRPC stream stalls on Windows and returns instant HTTP status codes.
    */
   async _commitRestWrites(writes) {
     if (!writes || writes.length === 0) return { success: true, count: 0 };
+    if (this.stopRequested) {
+      const abortErr = new Error('Cloud sync aborted by user');
+      abortErr.code = 'SYNC_STOPPED';
+      throw abortErr;
+    }
     const token = await this._getAccessToken();
+    if (this.stopRequested) {
+      const abortErr = new Error('Cloud sync aborted by user');
+      abortErr.code = 'SYNC_STOPPED';
+      throw abortErr;
+    }
     const projectId = this.keyData?.project_id;
     if (!projectId) throw new Error('Project ID missing');
 
@@ -459,7 +487,7 @@ class FirebaseService {
       }
     } catch (e) {}
 
-    // Save to local SQLite settings
+    // Save active partition pointers to SQLite settings and org-scoped settings to partition_settings
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_org_id', ?)`, [orgId]);
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_org_name', ?)`, [orgName]);
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('org_name', ?)`, [orgName]);
@@ -469,12 +497,48 @@ class FirebaseService {
     const autoSync = params.autoSync !== undefined ? Boolean(params.autoSync) : true;
     const intervalSeconds = params.intervalSeconds ? Math.max(15, parseInt(params.intervalSeconds, 10) || 60) : (current.intervalSeconds || 60);
 
+    // Adjustable Attendance Cloud Sync Date Range (partition-scoped)
+    const rawRangeMode = String(
+      params.syncRangeMode !== undefined ? params.syncRangeMode : (current.syncRangeMode || 'rolling')
+    ).trim().toLowerCase();
+    const syncRangeMode = ['latest', 'rolling', 'custom', 'all'].includes(rawRangeMode) ? rawRangeMode : 'rolling';
+    const rawDaysBack = params.syncDaysBack !== undefined ? parseInt(params.syncDaysBack, 10) : (current.syncDaysBack || 7);
+    const syncDaysBack = Math.min(365, Math.max(1, isNaN(rawDaysBack) ? 7 : rawDaysBack));
+    const syncStartDate = params.syncStartDate !== undefined
+      ? String(params.syncStartDate || '').trim().slice(0, 10)
+      : (current.syncStartDate || '');
+    const syncEndDate = params.syncEndDate !== undefined
+      ? String(params.syncEndDate || '').trim().slice(0, 10)
+      : (current.syncEndDate || '');
+    const syncLatestOnTime = params.syncLatestOnTime !== undefined
+      ? Boolean(params.syncLatestOnTime)
+      : (current.syncLatestOnTime !== undefined ? current.syncLatestOnTime : true);
+
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_enabled', ?)`, [enabled ? '1' : '0']);
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_auto_sync', ?)`, [autoSync ? '1' : '0']);
     await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_interval', ?)`, [String(intervalSeconds)]);
+    await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_range_mode', ?)`, [syncRangeMode]);
+    await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_days_back', ?)`, [String(syncDaysBack)]);
+    await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_start_date', ?)`, [syncStartDate]);
+    await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_end_date', ?)`, [syncEndDate]);
+    await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_sync_latest_on_time', ?)`, [syncLatestOnTime ? '1' : '0']);
+
+    await upsertPartitionSettings(orgId, {
+      firestore_org_name: orgName,
+      org_name: orgName,
+      firestore_enabled: enabled ? '1' : '0',
+      firestore_auto_sync: autoSync ? '1' : '0',
+      firestore_sync_interval: String(intervalSeconds),
+      firestore_sync_range_mode: syncRangeMode,
+      firestore_sync_days_back: String(syncDaysBack),
+      firestore_sync_start_date: syncStartDate,
+      firestore_sync_end_date: syncEndDate,
+      firestore_sync_latest_on_time: syncLatestOnTime ? '1' : '0'
+    });
+    await savePartition({ org_id: orgId, org_name: orgName }).catch(() => {});
 
     const nowIso = new Date().toISOString();
-    const stats = await getCloudSyncStats();
+    const stats = await getCloudSyncStats(orgId);
     let cloudPaired = false;
     let cloudError = null;
 
@@ -507,8 +571,10 @@ class FirebaseService {
         this.isOnline = true;
         console.log(`[FIREBASE] Automatically paired with Cloud Organization: "${orgName}" (Partition: organizations/${orgId})`);
 
-        // Automatically sync employee directory to the new cloud partition
-        this.syncEmployees({ orgId, orgName, forceAll: true }).catch(() => {});
+        // Never auto-push other partitions' employees on pairing; only sync this partition's own employees if explicitly requested
+        if (params.uploadExistingEmployees === true) {
+          this.syncEmployees({ orgId, orgName, forceAll: true }).catch(() => {});
+        }
 
       } catch (err) {
         if (err.code === 'QUOTA_EXHAUSTED' || err.statusCode === 429) {
@@ -538,35 +604,216 @@ class FirebaseService {
   }
 
   /**
-   * Resolves configured Organization details from settings.
+   * Read-only lookup of organization display name & metadata from Firestore (performs 0 writes).
    */
-  async getOrganizationConfig() {
+  async fetchOrganizationMetadataFromCloud(orgId) {
+    await this.init();
+    if (!this.firestore || !orgId || orgId === 'ALL') return null;
+    const cleanOrg = String(orgId).trim().toUpperCase();
+    try {
+      const [orgSnap, cfgSnap] = await Promise.all([
+        this.firestore.doc(`organizations/${cleanOrg}`).get().catch(() => null),
+        this.firestore.doc(`organizations/${cleanOrg}/settings/system_config`).get().catch(() => null)
+      ]);
+      const orgData = (orgSnap && orgSnap.exists) ? orgSnap.data() : null;
+      const cfgData = (cfgSnap && cfgSnap.exists) ? cfgSnap.data() : null;
+      const orgName = (cfgData && (cfgData.org_name || cfgData.firestore_org_name)) ||
+                      (orgData && (orgData.organizationName || orgData.orgName)) ||
+                      null;
+      return {
+        exists: Boolean(orgData || cfgData),
+        orgId: cleanOrg,
+        orgName: orgName ? String(orgName).trim() : null,
+        orgData,
+        cfgData
+      };
+    } catch (err) {
+      console.warn(`[FIREBASE] Read-only metadata fetch warning for ${cleanOrg}:`, err.message);
+      return null;
+    }
+  }
+
+  /**
+   * Resolves configured Organization details from partition_settings / organization_partitions / settings.
+   */
+  async getOrganizationConfig(requestedOrgId = null) {
     const orgIdRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
-    const orgNameRow = await dbGet(`SELECT value FROM settings WHERE key = 'org_name'`);
-    const firestoreOrgNameRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_name'`);
     const enabledRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_enabled'`);
     const autoSyncRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_auto_sync'`);
     const intervalRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_interval'`);
+    const rangeModeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_range_mode'`);
+    const daysBackRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_days_back'`);
+    const startDateRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_start_date'`);
+    const endDateRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_end_date'`);
+    const latestOnTimeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_sync_latest_on_time'`);
 
-    let orgId = (orgIdRow && orgIdRow.value ? orgIdRow.value.trim() : '').toUpperCase();
+    let orgId = (requestedOrgId && requestedOrgId !== 'ALL' && requestedOrgId !== 'all')
+      ? String(requestedOrgId).trim().toUpperCase()
+      : (orgIdRow && orgIdRow.value ? orgIdRow.value.trim() : '').toUpperCase();
     if (!orgId) {
-      orgId = 'ORG_DEFAULT';
+      orgId = 'DSOFFICE_LUNUGAMWEHERA';
     }
 
-    const orgName = (firestoreOrgNameRow && firestoreOrgNameRow.value) ||
-                    (orgNameRow && orgNameRow.value) ||
-                    'General Organization';
+    const partSettings = await getPartitionSettingsMap(orgId, [
+      'firestore_org_name', 'org_name', 'firestore_enabled', 'firestore_auto_sync', 'firestore_sync_interval',
+      'firestore_sync_range_mode', 'firestore_sync_days_back', 'firestore_sync_start_date', 'firestore_sync_end_date',
+      'firestore_sync_latest_on_time'
+    ]).catch(() => ({}));
+    const partRow = await getPartitionById(orgId).catch(() => null);
 
-    const enabled = !enabledRow || enabledRow.value !== '0';
-    const autoSync = !autoSyncRow || autoSyncRow.value !== '0';
-    const intervalSeconds = intervalRow ? parseInt(intervalRow.value, 10) : 60;
+    const orgName = partSettings.firestore_org_name ||
+                    partSettings.org_name ||
+                    (partRow && partRow.org_name) ||
+                    orgId.replace(/_/g, ' ');
+
+    const enabledVal = partSettings.firestore_enabled !== undefined ? partSettings.firestore_enabled : (enabledRow ? enabledRow.value : '1');
+    const autoSyncVal = partSettings.firestore_auto_sync !== undefined ? partSettings.firestore_auto_sync : (autoSyncRow ? autoSyncRow.value : '1');
+    const intervalVal = partSettings.firestore_sync_interval !== undefined ? partSettings.firestore_sync_interval : (intervalRow ? intervalRow.value : '60');
+    const rangeModeVal = partSettings.firestore_sync_range_mode !== undefined ? partSettings.firestore_sync_range_mode : (rangeModeRow ? rangeModeRow.value : 'rolling');
+    const daysBackVal = partSettings.firestore_sync_days_back !== undefined ? partSettings.firestore_sync_days_back : (daysBackRow ? daysBackRow.value : '7');
+    const startDateVal = partSettings.firestore_sync_start_date !== undefined ? partSettings.firestore_sync_start_date : (startDateRow ? startDateRow.value : '');
+    const endDateVal = partSettings.firestore_sync_end_date !== undefined ? partSettings.firestore_sync_end_date : (endDateRow ? endDateRow.value : '');
+    const latestOnTimeVal = partSettings.firestore_sync_latest_on_time !== undefined ? partSettings.firestore_sync_latest_on_time : (latestOnTimeRow ? latestOnTimeRow.value : '1');
+
+    const enabled = enabledVal !== '0';
+    const autoSync = autoSyncVal !== '0';
+    const intervalSeconds = parseInt(intervalVal, 10);
+    const syncRangeMode = ['latest', 'rolling', 'custom', 'all'].includes(String(rangeModeVal).trim().toLowerCase())
+      ? String(rangeModeVal).trim().toLowerCase()
+      : 'rolling';
+    const parsedDaysBack = parseInt(daysBackVal, 10);
+    const syncDaysBack = Math.min(365, Math.max(1, isNaN(parsedDaysBack) ? 7 : parsedDaysBack));
+    const syncStartDate = String(startDateVal || '').trim().slice(0, 10);
+    const syncEndDate = String(endDateVal || '').trim().slice(0, 10);
+    const syncLatestOnTime = latestOnTimeVal !== '0';
 
     return {
       orgId,
       orgName,
       enabled,
       autoSync,
-      intervalSeconds: isNaN(intervalSeconds) ? 60 : Math.max(15, intervalSeconds)
+      intervalSeconds: isNaN(intervalSeconds) ? 60 : Math.max(15, intervalSeconds),
+      syncRangeMode,
+      syncDaysBack,
+      syncStartDate,
+      syncEndDate,
+      syncLatestOnTime
+    };
+  }
+
+  _getLocalYmd(dateObj = new Date()) {
+    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  /**
+   * Resolves the effective attendance sync date range (local YYYY-MM-DD, timezone-safe).
+   * Modes:
+   *  - 'rolling': Last N days (startDate = today - (N-1) days, endDate = null so today's live punches always upload)
+   *  - 'custom': Explicit startDate..endDate (endDate optional -> open through today)
+   *  - 'all': Entire local attendance history (startDate = null, endDate = null)
+   */
+  resolveSyncDateRange(orgConfig = {}, overrides = {}) {
+    const todayYmd = this._getLocalYmd(new Date());
+
+    // Explicit caller date override (e.g. manual Two-Way Date Range sync)
+    if (overrides && (overrides.startDate || overrides.endDate)) {
+      let s = overrides.startDate ? String(overrides.startDate).trim().slice(0, 10) : null;
+      let e = overrides.endDate ? String(overrides.endDate).trim().slice(0, 10) : null;
+      if (s && e && s > e) {
+        const tmp = s; s = e; e = tmp;
+      }
+      return {
+        mode: 'custom',
+        daysBack: null,
+        startDate: s,
+        endDate: e,
+        effectiveEndDate: e || todayYmd,
+        label: s && e ? `${s} → ${e}` : (s ? `From ${s}` : `Up to ${e}`)
+      };
+    }
+
+    const rawMode = String(
+      (overrides && overrides.syncRangeMode) || orgConfig.syncRangeMode || 'rolling'
+    ).trim().toLowerCase();
+    const mode = ['latest', 'rolling', 'custom', 'all'].includes(rawMode) ? rawMode : 'rolling';
+    const syncLatestOnTime = (overrides && overrides.syncLatestOnTime !== undefined)
+      ? Boolean(overrides.syncLatestOnTime)
+      : (orgConfig.syncLatestOnTime !== undefined ? Boolean(orgConfig.syncLatestOnTime) : true);
+
+    if (mode === 'latest') {
+      return {
+        mode: 'latest',
+        daysBack: 1,
+        startDate: todayYmd,
+        endDate: null,
+        includeToday: todayYmd,
+        syncLatestOnTime: true,
+        effectiveEndDate: todayYmd,
+        label: `Latest Records On Time (${todayYmd} / Live)`
+      };
+    }
+
+    if (mode === 'all') {
+      return {
+        mode: 'all',
+        daysBack: null,
+        startDate: null,
+        endDate: null,
+        includeToday: null,
+        syncLatestOnTime,
+        effectiveEndDate: todayYmd,
+        label: 'All Historical Records'
+      };
+    }
+
+    if (mode === 'custom') {
+      const defaultStart = `${todayYmd.slice(0, 7)}-01`;
+      let s = (orgConfig.syncStartDate && /^\d{4}-\d{2}-\d{2}$/.test(orgConfig.syncStartDate))
+        ? orgConfig.syncStartDate
+        : defaultStart;
+      let e = (orgConfig.syncEndDate && /^\d{4}-\d{2}-\d{2}$/.test(orgConfig.syncEndDate))
+        ? orgConfig.syncEndDate
+        : null;
+      if (s && e && s > e) {
+        const tmp = s; s = e; e = tmp;
+      }
+      const includeToday = (syncLatestOnTime && e && e < todayYmd) ? todayYmd : null;
+      return {
+        mode: 'custom',
+        daysBack: null,
+        startDate: s,
+        endDate: e,
+        includeToday,
+        syncLatestOnTime,
+        effectiveEndDate: includeToday ? todayYmd : (e || todayYmd),
+        label: e
+          ? (includeToday ? `${s} → ${e} + Live Today` : `${s} → ${e}`)
+          : `${s} → Today`
+      };
+    }
+
+    // Default: 'rolling' window (Last N days)
+    const rawDays = (overrides && overrides.daysBack !== undefined && overrides.daysBack !== null)
+      ? parseInt(overrides.daysBack, 10)
+      : parseInt(orgConfig.syncDaysBack, 10);
+    const daysBack = Math.min(365, Math.max(1, isNaN(rawDays) ? 7 : rawDays));
+    const startDt = new Date();
+    startDt.setDate(startDt.getDate() - (daysBack - 1));
+    const startDate = this._getLocalYmd(startDt);
+
+    return {
+      mode: 'rolling',
+      daysBack,
+      startDate,
+      endDate: null,
+      includeToday: syncLatestOnTime ? todayYmd : null,
+      syncLatestOnTime,
+      effectiveEndDate: todayYmd,
+      label: daysBack === 1 ? `Latest Records On Time (${startDate})` : `Last ${daysBack} Days (${startDate} → Today)`
     };
   }
 
@@ -580,12 +827,14 @@ class FirebaseService {
   }
 
   /**
-   * Returns complete real-time status of Firebase Firestore connection & sync stats.
+   * Returns complete real-time status of Firebase Firestore connection & sync stats (scoped to requestedOrgId).
    */
-  async getStatus() {
+  async getStatus(requestedOrgId = null) {
     this._resetStaleSyncLockIfNeeded();
-    const orgConfig = await this.getOrganizationConfig();
-    const stats = await getCloudSyncStats();
+    const orgConfig = await this.getOrganizationConfig(requestedOrgId);
+    const statsOrg = (requestedOrgId === 'ALL' || requestedOrgId === 'all') ? null : orgConfig.orgId;
+    const syncDateRange = this.resolveSyncDateRange(orgConfig);
+    const stats = await getCloudSyncStats(statsOrg, syncDateRange);
     const isConfigured = fs.existsSync(DEFAULT_KEY_PATH) && !!this.keyData;
 
     return {
@@ -596,6 +845,7 @@ class FirebaseService {
       option1Active: true,
       quotaResetEstimate: '12:30 PM local (07:00 UTC)',
       isSyncing: this.isSyncing,
+      pausedByUser: Boolean(this.pausedByUser),
       syncProgress: this.syncProgress,
       projectId: this.keyData?.project_id || null,
       clientEmail: this.keyData?.client_email || null,
@@ -604,10 +854,18 @@ class FirebaseService {
       enabled: orgConfig.enabled,
       autoSync: orgConfig.autoSync,
       intervalSeconds: orgConfig.intervalSeconds,
+      syncRangeMode: orgConfig.syncRangeMode,
+      syncDaysBack: orgConfig.syncDaysBack,
+      syncStartDate: orgConfig.syncStartDate,
+      syncEndDate: orgConfig.syncEndDate,
+      syncLatestOnTime: orgConfig.syncLatestOnTime,
+      syncDateRange,
       stats: {
         totalAttendance: stats.total_attendance || 0,
         syncedAttendance: stats.synced_attendance || 0,
         pendingAttendance: stats.pending_attendance || 0,
+        inRangeTotal: stats.in_range_total || 0,
+        outOfRangePending: stats.out_of_range_pending || 0,
         writesSaved: this.writesSavedCount || 0,
         lastCloudSyncedAt: stats.last_cloud_synced_at || this.lastSyncTime || null,
         totalEmployees: stats.total_employees || 0,
@@ -632,8 +890,22 @@ class FirebaseService {
    */
   async syncPendingAttendance(options = {}) {
     this._resetStaleSyncLockIfNeeded();
+    if (options.force) {
+      this.pausedByUser = false;
+      this.stopRequested = false;
+    } else if (this.pausedByUser) {
+      return {
+        success: false,
+        paused: true,
+        stopped: true,
+        message: 'Cloud upload is paused by user',
+        syncProgress: this.syncProgress
+      };
+    }
     if (this.isSyncing) {
-      this._pendingUploadRequested = true;
+      if (!this.stopRequested && !this.pausedByUser) {
+        this._pendingUploadRequested = true;
+      }
       return { success: false, inProgress: true, message: 'Sync already in progress (queued for next tick)', syncProgress: this.syncProgress };
     }
 
@@ -643,7 +915,7 @@ class FirebaseService {
       return { success: false, offline: true, error: 'Firebase is not configured' };
     }
 
-    const orgConfig = await this.getOrganizationConfig();
+    const orgConfig = await this.getOrganizationConfig(options.orgId);
     if (!orgConfig.enabled && !options.force) {
       return { success: false, message: 'Cloud sync is disabled in settings' };
     }
@@ -653,6 +925,7 @@ class FirebaseService {
 
     const orgId = (options.orgId || orgConfig.orgId || 'ORG_DEFAULT').trim().toUpperCase();
     const orgName = options.orgName || orgConfig.orgName || 'General Organization';
+    const dateRange = this.resolveSyncDateRange(orgConfig, options);
     // 50 records per batch provides rapid ~400ms REST commits and smooth UI updates
     const batchSize = Math.min(100, Math.max(20, options.limit || 50));
 
@@ -662,7 +935,7 @@ class FirebaseService {
     let totalUploaded = 0;
     let batchesProcessed = 0;
 
-    const initialStats = await getCloudSyncStats();
+    const initialStats = await getCloudSyncStats(orgId, dateRange);
     const totalPendingCount = initialStats.pending_attendance || 0;
     const totalToUpload = options.limit ? Math.min(options.limit, totalPendingCount) : totalPendingCount;
 
@@ -674,7 +947,8 @@ class FirebaseService {
       uploadedCount: 0,
       totalPending: totalPendingCount,
       percent: 0,
-      message: `Starting cloud upload to ${orgId}...`,
+      dateRange,
+      message: `Starting cloud upload to ${orgId} (${dateRange.label})...`,
       currentBatch: 0,
       totalBatches: Math.ceil(totalToUpload / batchSize) || 1,
       updatedAt: new Date().toISOString()
@@ -690,8 +964,8 @@ class FirebaseService {
           break;
         }
 
-        // 1. Fetch pending records from local SQLite
-        const pending = await getUnsyncedAttendance(batchSize, orgId);
+        // 1. Fetch pending records from local SQLite strictly inside configured date range
+        const pending = await getUnsyncedAttendance(batchSize, orgId, dateRange);
         if (!pending || pending.length === 0) {
           break; // All pending records have been uploaded
         }
@@ -707,15 +981,22 @@ class FirebaseService {
         const alreadySyncedIds = [];
         const nowIso = new Date().toISOString();
 
-        // Build mapping of docId -> rec with partition routing
+        // Build mapping of docId -> rec with strict partition ownership check
         const docIdToRec = {};
         for (const rec of pending) {
+          const recOrg = String(rec.org_id || '').trim().toUpperCase();
+          if (!recOrg || recOrg !== orgId) {
+            // Strict tenant safety: never upload a record belonging to a different partition
+            continue;
+          }
           const rawUserId = String(rec.user_id || '').trim();
           const cleanUserId = rawUserId.replace(/[\x00-\x1F\x7F-\x9F\/]/g, '_').trim() || 'USER';
           const punchKey = this._formatPunchKey(rec.punch_time);
-          const recOrg = (rec.org_id || orgId).trim().toUpperCase();
           const docId = `${recOrg}_${cleanUserId}_${punchKey}`;
           docIdToRec[docId] = { rec, recOrg };
+        }
+        if (Object.keys(docIdToRec).length === 0) {
+          break;
         }
 
         // Differential Pre-Check: Check which document IDs already exist in Firestore
@@ -730,6 +1011,11 @@ class FirebaseService {
           } catch (checkErr) {
             console.warn('[FIREBASE] Differential pre-check warning (falling back to direct write):', checkErr.message);
           }
+        }
+
+        if (this.stopRequested) {
+          console.log(`[FIREBASE] Cloud sync stop requested after pre-check. Breaking batch loop.`);
+          break;
         }
 
         for (const [docId, item] of Object.entries(docIdToRec)) {
@@ -794,6 +1080,10 @@ class FirebaseService {
 
         // 4. Commit truly new batch writes to Firestore REST API
         if (writes.length > 0) {
+          if (this.stopRequested) {
+            console.log(`[FIREBASE] Cloud sync stop requested before commit. Breaking batch loop.`);
+            break;
+          }
           if (inQuotaCooldown) {
             console.log(`[FIREBASE] Daily write quota in cooldown; ${writes.length} new punch(es) safely queued in local SQLite.`);
             break;
@@ -803,6 +1093,11 @@ class FirebaseService {
           totalUploaded += syncedIds.length;
         }
         batchesProcessed++;
+
+        if (this.stopRequested) {
+          console.log(`[FIREBASE] Cloud sync stop requested after batch. Breaking batch loop.`);
+          break;
+        }
 
         const percent = totalToUpload > 0 ? Math.min(100, Math.round((totalUploaded / totalToUpload) * 100)) : 100;
         this.syncProgress = {
@@ -828,13 +1123,13 @@ class FirebaseService {
 
       // Check if user requested stop during loop
       if (this.stopRequested) {
-        this.stopRequested = false;
         this.isSyncing = false;
-        const currentStats = await getCloudSyncStats();
+        const currentStats = await getCloudSyncStats(orgId, dateRange);
         const pendingLeft = currentStats.pending_attendance || 0;
         this.syncProgress = {
           isSyncing: false,
           state: 'STOPPED',
+          pausedByUser: this.pausedByUser,
           uploadedCount: totalUploaded,
           totalPending: pendingLeft,
           percent: totalToUpload > 0 ? Math.round((totalUploaded / totalToUpload) * 100) : 0,
@@ -909,17 +1204,47 @@ class FirebaseService {
         `, [totalUploaded, totalUploaded, `Uploaded ${totalUploaded} attendance punches to Firestore for ${orgId}`]);
       }
 
-      const remainingStats = await getCloudSyncStats();
+      const remainingStats = await getCloudSyncStats(orgId, dateRange);
 
       return {
         success: true,
         uploadedCount: totalUploaded,
         batchesProcessed,
         remainingPending: remainingStats.pending_attendance || 0,
+        outOfRangePending: remainingStats.out_of_range_pending || 0,
+        dateRange,
         orgId,
         syncProgress: this.syncProgress
       };
     } catch (err) {
+      if (this._isUserAbortError(err)) {
+        this.isSyncing = false;
+        const currentStats = await getCloudSyncStats(orgId, dateRange);
+        const pendingLeft = currentStats.pending_attendance || 0;
+        this.syncProgress = {
+          isSyncing: false,
+          state: 'STOPPED',
+          pausedByUser: this.pausedByUser,
+          uploadedCount: totalUploaded,
+          totalPending: pendingLeft,
+          percent: totalToUpload > 0 ? Math.round((totalUploaded / totalToUpload) * 100) : 0,
+          message: `Cloud sync stopped by user (${totalUploaded} uploaded, ${pendingLeft} queued in local SQLite).`,
+          currentBatch: batchesProcessed,
+          totalBatches: Math.ceil(totalToUpload / batchSize) || 1,
+          updatedAt: new Date().toISOString()
+        };
+        this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
+        return {
+          success: true,
+          stopped: true,
+          uploadedCount: totalUploaded,
+          batchesProcessed,
+          remainingPending: pendingLeft,
+          orgId,
+          syncProgress: this.syncProgress
+        };
+      }
+
       // Intelligently handle Google Cloud Firestore Daily Quota Exceeded (429 RESOURCE_EXHAUSTED)
       if (err.code === 'QUOTA_EXHAUSTED' || err.statusCode === 429) {
         this.quotaExceeded = true;
@@ -987,8 +1312,12 @@ class FirebaseService {
         syncProgress: this.syncProgress
       };
     } finally {
+      const wasStopped = this.stopRequested || this.pausedByUser;
       this.isSyncing = false;
-      if (this._pendingUploadRequested) {
+      this.stopRequested = false;
+      if (wasStopped) {
+        this._pendingUploadRequested = false;
+      } else if (this._pendingUploadRequested) {
         this._pendingUploadRequested = false;
         setTimeout(() => this.syncPendingAttendance(options).catch(() => {}), 200);
       }
@@ -1029,6 +1358,7 @@ class FirebaseService {
       endDate = tmp;
     }
 
+    this.pausedByUser = false;
     this.isSyncing = true;
     this.stopRequested = false;
     this.syncStartTime = Date.now();
@@ -1088,7 +1418,8 @@ class FirebaseService {
             mask_status: d.maskStatus !== undefined ? d.maskStatus : null,
             device_ip: d.deviceIp || 'Cloud Firestore',
             device_sn: d.deviceSn || '',
-            source: d.source || 'CLOUD_SYNC'
+            source: d.source || 'CLOUD_SYNC',
+            org_id: (d.organizationId || orgId).trim().toUpperCase()
           });
         });
 
@@ -1099,7 +1430,7 @@ class FirebaseService {
           this.syncProgress.percent = 35;
           this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
 
-          const insertRes = await insertAttendanceFromCloud(cloudRecords);
+          const insertRes = await insertAttendanceFromCloud(cloudRecords, orgId);
           newInsertedCount = insertRes.inserted;
         }
 
@@ -1125,7 +1456,7 @@ class FirebaseService {
         this.syncProgress.percent = (direction === 'upload') ? 15 : 55;
         this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
 
-        const localRecords = await getAttendanceByDateRange(startDate, endDate, false);
+        const localRecords = await getAttendanceByDateRange(startDate, endDate, false, orgId);
         const totalToUpload = localRecords.length;
         const batchSize = 50;
 
@@ -1139,6 +1470,10 @@ class FirebaseService {
 
           const alreadySyncedIds = [];
           for (const rec of batch) {
+            const recOrg = String(rec.org_id || '').trim().toUpperCase();
+            if (!recOrg || recOrg !== orgId) {
+              continue;
+            }
             const rawUserId = String(rec.user_id || '').trim();
             const cleanUserId = rawUserId.replace(/[\x00-\x1F\x7F-\x9F\/]/g, '_').trim() || 'USER';
             const punchKey = this._formatPunchKey(rec.punch_time);
@@ -1192,9 +1527,11 @@ class FirebaseService {
             syncedIds.push(rec.id);
           }
 
+          if (this.stopRequested) break;
           await this._commitRestWrites(writes);
           await markAttendanceCloudSynced(syncedIds);
           totalUploaded += syncedIds.length;
+          if (this.stopRequested) break;
 
           const uploadPercent = Math.min(45, Math.round((totalUploaded / (totalToUpload || 1)) * 45));
           this.syncProgress.uploaded = totalUploaded;
@@ -1202,6 +1539,12 @@ class FirebaseService {
           this.syncProgress.message = `Uploaded ${totalUploaded} of ${totalToUpload} punches to Firestore...`;
           this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
         }
+      }
+
+      if (this.stopRequested) {
+        const abortErr = new Error('Sync stopped by user');
+        abortErr.code = 'SYNC_STOPPED';
+        throw abortErr;
       }
 
       // -------------------------------------------------------------
@@ -1271,6 +1614,39 @@ class FirebaseService {
         syncProgress: this.syncProgress
       };
     } catch (err) {
+      if (this._isUserAbortError(err)) {
+        const currentStats = await getCloudSyncStats(orgId).catch(() => ({ pending_attendance: 0 }));
+        const pendingLeft = currentStats.pending_attendance || 0;
+        this.syncProgress = {
+          isSyncing: false,
+          state: 'STOPPED',
+          pausedByUser: this.pausedByUser,
+          direction,
+          startDate,
+          endDate,
+          downloaded: downloadedCount,
+          newInserted: newInsertedCount,
+          uploaded: totalUploaded,
+          totalPending: pendingLeft,
+          percent: 0,
+          message: `Cloud sync stopped by user (${totalUploaded} uploaded, ${pendingLeft} queued in local SQLite).`,
+          updatedAt: new Date().toISOString()
+        };
+        this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
+        return {
+          success: true,
+          stopped: true,
+          direction,
+          startDate,
+          endDate,
+          downloaded: downloadedCount,
+          newInserted: newInsertedCount,
+          uploaded: totalUploaded,
+          orgId,
+          syncProgress: this.syncProgress
+        };
+      }
+
       this.isOnline = false;
       this.lastError = err.message;
 
@@ -1307,6 +1683,7 @@ class FirebaseService {
       };
     } finally {
       this.isSyncing = false;
+      this.stopRequested = false;
     }
   }
 
@@ -1356,17 +1733,19 @@ class FirebaseService {
       let query;
       let params = [];
       if (options.userId) {
-        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id WHERE e.user_id = ?`;
-        params.push(String(options.userId).trim());
+        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id WHERE e.user_id = ? AND UPPER(TRIM(e.org_id)) = ?`;
+        params.push(String(options.userId).trim(), orgId);
       } else if (forceAll) {
-        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id ORDER BY e.user_id ASC`;
+        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id WHERE UPPER(TRIM(e.org_id)) = ? ORDER BY e.user_id ASC`;
+        params.push(orgId);
       } else {
-        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id WHERE e.synced_to_cloud = 0 OR e.synced_to_cloud IS NULL LIMIT 400`;
+        query = `SELECT e.*, c.name as leave_category_name FROM employees e LEFT JOIN leave_categories c ON COALESCE(e.leave_category_id, 1) = c.id WHERE UPPER(TRIM(e.org_id)) = ? AND (e.synced_to_cloud = 0 OR e.synced_to_cloud IS NULL) LIMIT 400`;
+        params.push(orgId);
       }
       const employees = await dbAll(query, params);
 
       if (!employees || employees.length === 0) {
-        return { success: true, count: 0, message: 'No pending employees to sync' };
+        return { success: true, count: 0, downloaded: downloadedCount, uploaded: 0, message: 'No pending employees to sync', orgId };
       }
 
       const batchSize = 100;
@@ -1435,6 +1814,8 @@ class FirebaseService {
       return {
         success: true,
         count: totalSynced,
+        downloaded: downloadedCount,
+        uploaded: totalSynced,
         stopped: this.stopRequested,
         orgId
       };
@@ -1452,27 +1833,35 @@ class FirebaseService {
    * Local SQLite records remain 100% untouched and safely queued for future upload.
    */
   async stopSync() {
-    this.stopRequested = true;
+    const wasSyncing = Boolean(this.isSyncing);
+    this.pausedByUser = true;
+    this.stopRequested = wasSyncing || Boolean(this.activeRestReq);
+    this._pendingUploadRequested = false;
 
     // Abort active in-flight HTTP request if any
     if (this.activeRestReq) {
       try {
-        this.activeRestReq.destroy(new Error('Cloud sync aborted by user'));
+        const abortErr = new Error('Cloud sync aborted by user');
+        abortErr.code = 'SYNC_STOPPED';
+        this.activeRestReq.destroy(abortErr);
       } catch (e) {}
       this.activeRestReq = null;
     }
 
-    const currentStats = await getCloudSyncStats();
+    const orgConfig = await this.getOrganizationConfig().catch(() => ({ orgId: null }));
+    const dateRange = this.resolveSyncDateRange(orgConfig);
+    const currentStats = await getCloudSyncStats(orgConfig.orgId || null, dateRange);
     const pendingLeft = currentStats.pending_attendance || 0;
 
     this.isSyncing = false;
     this.syncProgress = {
       isSyncing: false,
       state: 'STOPPED',
+      pausedByUser: true,
       uploadedCount: this.syncProgress.uploadedCount || 0,
       totalPending: pendingLeft,
       percent: this.syncProgress.percent || 0,
-      message: `Cloud sync cancelled by user (${pendingLeft} records safely kept in local SQLite).`,
+      message: `Cloud upload stopped & auto-sync paused by user (${pendingLeft} records safely kept in local SQLite).`,
       currentBatch: this.syncProgress.currentBatch || 0,
       totalBatches: this.syncProgress.totalBatches || 0,
       updatedAt: new Date().toISOString()
@@ -1487,7 +1876,9 @@ class FirebaseService {
 
     return {
       success: true,
-      message: 'Cloud sync stopped. Local records 100% safe.',
+      wasSyncing,
+      pausedByUser: true,
+      message: 'Cloud upload stopped and auto-upload paused. Local records 100% safe.',
       syncProgress: this.syncProgress
     };
   }
@@ -1982,6 +2373,7 @@ class FirebaseService {
               enableShortLeave: Boolean(s.enable_short_leave),
               enableHalfDayCalc: Boolean(s.enable_half_day_calc),
               enableOvertime: Boolean(s.enable_overtime),
+              rulePriority: s.rule_priority || 'morning_grace,short_leave,half_day,overtime',
               organizationId: orgId,
               syncedAt: nowIso
             };
@@ -2187,6 +2579,7 @@ class FirebaseService {
       enableShortLeave: Boolean(shift.enable_short_leave),
       enableHalfDayCalc: Boolean(shift.enable_half_day_calc),
       enableOvertime: Boolean(shift.enable_overtime),
+      rulePriority: shift.rule_priority || 'morning_grace,short_leave,half_day,overtime',
       organizationId: targetOrg,
       syncedAt: nowIso
     };
@@ -2655,7 +3048,10 @@ class FirebaseService {
     });
 
     const categoryRes = await this.syncLeaveManagement({ orgId, direction });
-    const balanceRes = await this.syncEmployeeLeaves({ orgId, year });
+    let balanceRes = { success: true, uploadedCount: 0, downloadedCount: 0 };
+    if (direction === 'two_way' || direction === 'upload') {
+      balanceRes = await this.syncEmployeeLeaves({ orgId, year });
+    }
 
     const totalDownloaded = categoryRes.downloadedCount || 0;
     const totalUploaded = (categoryRes.uploadedCount || 0) + (balanceRes.uploadedCount || 0);
@@ -3011,20 +3407,44 @@ class FirebaseService {
    * Resets cloud sync flags in local SQLite database so all records can be re-synced.
    * Useful when switching organization partitions or re-populating Firestore.
    */
-  async resetCloudSync(scope = 'all') {
+  async resetCloudSync(scope = 'all', orgId = null, options = {}) {
+    const cleanOrg = (orgId && orgId !== 'ALL' && orgId !== 'all') ? String(orgId).trim().toUpperCase() : null;
+    const orgConfig = await this.getOrganizationConfig(cleanOrg);
+    const dateRange = options.allHistory ? { mode: 'all', startDate: null, endDate: null, label: 'All Historical Records' } : this.resolveSyncDateRange(orgConfig, options);
+
     if (scope === 'attendance' || scope === 'all') {
-      await dbRun(`UPDATE attendance_records SET synced_to_cloud = 0, cloud_synced_at = NULL`);
+      const conds = [];
+      const params = [];
+      if (cleanOrg) {
+        conds.push(`UPPER(TRIM(org_id)) = ?`);
+        params.push(cleanOrg);
+      }
+      if (dateRange && dateRange.startDate) {
+        conds.push(`substr(punch_time, 1, 10) >= ?`);
+        params.push(dateRange.startDate);
+      }
+      if (dateRange && dateRange.endDate) {
+        conds.push(`substr(punch_time, 1, 10) <= ?`);
+        params.push(dateRange.endDate);
+      }
+      const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      await dbRun(`UPDATE attendance_records SET synced_to_cloud = 0, cloud_synced_at = NULL ${whereClause}`, params);
     }
     if (scope === 'employees' || scope === 'all') {
-      await dbRun(`UPDATE employees SET synced_to_cloud = 0, cloud_synced_at = NULL`);
+      if (cleanOrg) {
+        await dbRun(`UPDATE employees SET synced_to_cloud = 0, cloud_synced_at = NULL WHERE UPPER(TRIM(org_id)) = ?`, [cleanOrg]);
+      } else {
+        await dbRun(`UPDATE employees SET synced_to_cloud = 0, cloud_synced_at = NULL`);
+      }
     }
     // Also clear quota flag so a fresh attempt is permitted
     this.quotaExceeded = false;
     this.quotaExceededUntil = null;
-    const stats = await getCloudSyncStats();
+    const stats = await getCloudSyncStats(cleanOrg, dateRange);
     return {
       success: true,
-      message: `Reset cloud sync status for ${scope}. Records queued for cloud upload.`,
+      dateRange,
+      message: `Reset cloud sync status for ${scope}${cleanOrg ? ` (${cleanOrg})` : ''} [${dateRange.label}]. Records queued for cloud upload.`,
       stats
     };
   }
@@ -3037,17 +3457,12 @@ class FirebaseService {
     await this.init();
     if (!this.keyData) return { success: false, error: 'Firebase is not configured' };
 
-    const orgConfig = await this.getOrganizationConfig();
+    const orgConfig = await this.getOrganizationConfig(options.orgId);
     const orgId = (options.orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
     const direction = options.direction || 'two_way'; // 'two_way', 'upload', 'download'
     const docRef = this.firestore.doc(`organizations/${orgId}/settings/system_config`);
 
-    const keysToSync = [
-      'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer', 'org_logo',
-      'device_ip', 'device_port', 'auto_sync_interval', 'auto_sync_enabled',
-      'firestore_org_name', 'firestore_enabled', 'firestore_auto_sync', 'firestore_sync_interval',
-      'session_idle_timeout_mins'
-    ];
+    const keysToSync = PARTITION_SETTING_KEYS;
 
     let downloaded = 0;
     let uploaded = 0;
@@ -3064,27 +3479,39 @@ class FirebaseService {
             }
           });
           if (Object.keys(settingsToUpsert).length > 0) {
-            await upsertSettings(settingsToUpsert);
+            await upsertPartitionSettings(orgId, settingsToUpsert);
+            const resolvedName = settingsToUpsert.org_name || settingsToUpsert.firestore_org_name;
+            if (resolvedName) {
+              await savePartition({ org_id: orgId, org_name: resolvedName }).catch(() => {});
+            }
+            // Keep legacy settings table mirrored ONLY if this orgId is the active partition
+            const activeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+            if (activeRow && String(activeRow.value || '').trim().toUpperCase() === orgId) {
+              await upsertSettings(settingsToUpsert);
+            }
             downloaded = Object.keys(settingsToUpsert).length;
           }
         }
       }
 
       if (direction === 'two_way' || direction === 'upload') {
-        const localSettings = await getSettingsMap(keysToSync);
-        const nowIso = new Date().toISOString();
-        const payload = {
-          ...localSettings,
-          organizationId: orgId,
-          updatedAt: nowIso
-        };
-        if (direction === 'upload') {
-          // Replace cloud settings document with current local system settings
-          await docRef.set(payload);
-        } else {
-          await docRef.set(payload, { merge: true });
+        // Strictly read ONLY partition-scoped settings for orgId (never upload another org's global settings!)
+        const localSettings = await getPartitionSettingsMap(orgId, keysToSync);
+        if (Object.keys(localSettings).length > 0) {
+          const nowIso = new Date().toISOString();
+          const payload = {
+            ...localSettings,
+            organizationId: orgId,
+            updatedAt: nowIso
+          };
+          if (direction === 'upload') {
+            // Replace cloud settings document with current partition settings
+            await docRef.set(payload);
+          } else {
+            await docRef.set(payload, { merge: true });
+          }
+          uploaded = Object.keys(localSettings).length;
         }
-        uploaded = Object.keys(localSettings).length;
       }
 
       return {
@@ -3216,7 +3643,8 @@ class FirebaseService {
               mask_status: d.maskStatus !== undefined ? d.maskStatus : null,
               device_ip: d.deviceIp || 'Cloud Firestore',
               device_sn: d.deviceSn || '',
-              source: d.source || 'CLOUD_RESTORE'
+              source: d.source || 'CLOUD_RESTORE',
+              org_id: (d.organizationId || orgId).trim().toUpperCase()
             });
           });
 
@@ -3224,7 +3652,7 @@ class FirebaseService {
           this.syncProgress.percent = 85;
           this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
 
-          const insertRes = await insertAttendanceFromCloud(cloudRecords);
+          const insertRes = await insertAttendanceFromCloud(cloudRecords, orgId);
           results.attendance = insertRes.inserted || 0;
         }
       }
@@ -3306,15 +3734,15 @@ class FirebaseService {
         if (!snap.empty) {
           for (const doc of snap.docs) {
             const data = doc.data();
-            await upsertTerminalFromCloud(data);
+            await upsertTerminalFromCloud(data, orgId);
             downloaded++;
           }
         }
       }
 
-      // 2. Upload local terminals to Cloud Firestore if 'two_way' or 'upload'
+      // 2. Upload local terminals strictly belonging to orgId if 'two_way' or 'upload'
       if (direction === 'two_way' || direction === 'upload') {
-        const terminals = await getAllTerminals();
+        const terminals = await getAllTerminals(orgId);
         if (terminals && terminals.length > 0) {
           const writes = [];
           for (const t of terminals) {
@@ -3325,7 +3753,7 @@ class FirebaseService {
               ip: t.ip,
               port: t.port || 4370,
               commKey: t.comm_key || '0',
-              model: t.model || 'SpeedFace-V5L',
+              model: t.model || 'Auto-Detect',
               serialNumber: t.serial_number || '',
               firmware: t.firmware || '',
               location: t.location || '',
@@ -3665,9 +4093,10 @@ class FirebaseService {
     await this.init();
     if (!this.keyData) return { success: false, error: 'Firebase credentials missing' };
 
-    const orgConfig = await this.getOrganizationConfig();
+    const orgConfig = await this.getOrganizationConfig(options.orgId);
     const orgId = (options.orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
     const orgName = options.orgName || orgConfig.orgName || 'General Organization';
+    const direction = options.direction || 'two_way'; // 'two_way', 'download', 'upload'
     const projectId = this.keyData.project_id;
     const nowIso = new Date().toISOString();
 
@@ -3680,121 +4109,130 @@ class FirebaseService {
     let totalUploaded = 0;
     let writesSavedCount = 0;
 
-    // 1. Download from Cloud Firestore for date range
-    const attCol = this.firestore.collection(`organizations/${orgId}/attendance`);
-    const snapshot = await attCol
-      .where('punchDate', '>=', startDate)
-      .where('punchDate', '<=', endDate)
-      .get();
-
-    const cloudRecords = [];
     const cloudDocIds = new Set();
-    snapshot.forEach(doc => {
-      cloudDocIds.add(doc.id);
-      const d = doc.data();
-      cloudRecords.push({
-        user_id: d.rawUserId || d.userId,
-        punch_time: d.punchTime,
-        verify_mode: d.verifyMode !== undefined ? d.verifyMode : 15,
-        verify_name: d.verifyName || 'Biometric',
-        punch_state: d.punchState !== undefined ? d.punchState : 0,
-        punch_state_name: d.punchStateName || 'Punch',
-        work_code: d.workCode || 0,
-        temperature: d.temperature !== undefined ? d.temperature : null,
-        mask_status: d.maskStatus !== undefined ? d.maskStatus : null,
-        device_ip: d.deviceIp || 'Cloud Firestore',
-        device_sn: d.deviceSn || '',
-        source: d.source || 'CLOUD_SYNC',
-        org_id: (d.organizationId || orgId).trim().toUpperCase()
+
+    // 1. Download from Cloud Firestore for date range
+    if (direction === 'two_way' || direction === 'download') {
+      const attCol = this.firestore.collection(`organizations/${orgId}/attendance`);
+      const snapshot = await attCol
+        .where('punchDate', '>=', startDate)
+        .where('punchDate', '<=', endDate)
+        .get();
+
+      const cloudRecords = [];
+      snapshot.forEach(doc => {
+        cloudDocIds.add(doc.id);
+        const d = doc.data();
+        cloudRecords.push({
+          user_id: d.rawUserId || d.userId,
+          punch_time: d.punchTime,
+          verify_mode: d.verifyMode !== undefined ? d.verifyMode : 15,
+          verify_name: d.verifyName || 'Biometric',
+          punch_state: d.punchState !== undefined ? d.punchState : 0,
+          punch_state_name: d.punchStateName || 'Punch',
+          work_code: d.workCode || 0,
+          temperature: d.temperature !== undefined ? d.temperature : null,
+          mask_status: d.maskStatus !== undefined ? d.maskStatus : null,
+          device_ip: d.deviceIp || 'Cloud Firestore',
+          device_sn: d.deviceSn || '',
+          source: d.source || 'CLOUD_SYNC',
+          org_id: (d.organizationId || orgId).trim().toUpperCase()
+        });
       });
-    });
 
-    downloadedCount = cloudRecords.length;
+      downloadedCount = cloudRecords.length;
 
-    // Insert new cloud punches into SQLite
-    if (cloudRecords.length > 0) {
-      const insertRes = await insertAttendanceFromCloud(cloudRecords);
-      newInsertedCount = insertRes.inserted || 0;
+      // Insert new cloud punches into SQLite with explicit orgId
+      if (cloudRecords.length > 0) {
+        const insertRes = await insertAttendanceFromCloud(cloudRecords, orgId);
+        newInsertedCount = insertRes.inserted || 0;
+      }
     }
 
-    // 2. Upload local records that are not yet in cloud
-    const localRecords = await getAttendanceByDateRange(startDate, endDate, false);
-    const unsyncedFallback = await getUnsyncedAttendance(500, orgId);
-    const combinedMap = new Map();
-    localRecords.forEach(r => combinedMap.set(r.id, r));
-    unsyncedFallback.forEach(r => combinedMap.set(r.id, r));
-    const allRecordsToConsider = Array.from(combinedMap.values());
+    // 2. Upload local records strictly belonging to orgId AND within startDate..endDate (skipped when direction === 'download')
+    if (direction === 'two_way' || direction === 'upload') {
+      const localRecords = await getAttendanceByDateRange(startDate, endDate, false, orgId);
+      const unsyncedFallback = await getUnsyncedAttendance(500, orgId, { startDate, endDate });
+      const combinedMap = new Map();
+      localRecords.forEach(r => combinedMap.set(r.id, r));
+      unsyncedFallback.forEach(r => combinedMap.set(r.id, r));
+      const allRecordsToConsider = Array.from(combinedMap.values()).filter(
+        r => String(r.org_id || '').trim().toUpperCase() === orgId
+      );
 
-    const batchSize = 50;
-    for (let i = 0; i < allRecordsToConsider.length; i += batchSize) {
-      if (this.stopRequested) break;
-      const batch = allRecordsToConsider.slice(i, i + batchSize);
-      const writes = [];
-      const syncedIds = [];
-      const alreadyInCloudIds = [];
+      const batchSize = 50;
+      for (let i = 0; i < allRecordsToConsider.length; i += batchSize) {
+        if (this.stopRequested) break;
+        const batch = allRecordsToConsider.slice(i, i + batchSize);
+        const writes = [];
+        const syncedIds = [];
+        const alreadyInCloudIds = [];
 
-      for (const rec of batch) {
-        const rawUserId = String(rec.user_id || '').trim();
-        const cleanUserId = rawUserId.replace(/[\x00-\x1F\x7F-\x9F\/]/g, '_').trim() || 'USER';
-        const punchKey = this._formatPunchKey(rec.punch_time);
-        const docId = `${orgId}_${cleanUserId}_${punchKey}`;
+        for (const rec of batch) {
+          const rawUserId = String(rec.user_id || '').trim();
+          const cleanUserId = rawUserId.replace(/[\x00-\x1F\x7F-\x9F\/]/g, '_').trim() || 'USER';
+          const punchKey = this._formatPunchKey(rec.punch_time);
+          const docId = `${orgId}_${cleanUserId}_${punchKey}`;
 
-        // If punch already exists in cloud, skip billable write!
-        if (cloudDocIds.has(docId)) {
-          alreadyInCloudIds.push(rec.id);
-          writesSavedCount++;
-          continue;
+          // If punch already exists in cloud, skip billable write!
+          if (cloudDocIds.has(docId)) {
+            alreadyInCloudIds.push(rec.id);
+            writesSavedCount++;
+            continue;
+          }
+
+          const punchEpoch = Date.parse(rec.punch_time) || Date.now();
+          const punchIso = new Date(punchEpoch).toISOString();
+          const punchDate = rec.punch_time ? String(rec.punch_time).slice(0, 10) : punchIso.slice(0, 10);
+
+          const payload = {
+            id: docId,
+            organizationId: orgId,
+            organizationName: orgName,
+            userId: cleanUserId,
+            rawUserId: rawUserId,
+            employeeName: rec.employee_name || '',
+            department: rec.department || 'General',
+            role: rec.role || 'Staff',
+            serviceId: rec.employee_service_id || '',
+            cardNo: rec.card_no || '',
+            punchTime: rec.punch_time,
+            punchIso,
+            punchEpoch,
+            punchDate,
+            verifyMode: rec.verify_mode !== undefined ? rec.verify_mode : 15,
+            verifyName: rec.verify_name || 'Biometric',
+            punchState: rec.punch_state !== undefined ? rec.punch_state : 0,
+            punchStateName: rec.punch_state_name || 'Punch',
+            workCode: rec.work_code || 0,
+            temperature: rec.temperature !== null ? rec.temperature : null,
+            maskStatus: rec.mask_status !== null ? rec.mask_status : null,
+            deviceIp: rec.device_ip || '192.168.10.15',
+            deviceSn: rec.device_sn || '',
+            source: rec.source || 'DIRECT_SYNC',
+            syncedAt: nowIso
+          };
+
+          writes.push({
+            update: {
+              name: `projects/${projectId}/databases/(default)/documents/organizations/${orgId}/attendance/${docId}`,
+              fields: toFirestoreFields(payload)
+            }
+          });
+          syncedIds.push(rec.id);
         }
 
-        const punchEpoch = Date.parse(rec.punch_time) || Date.now();
-        const punchIso = new Date(punchEpoch).toISOString();
-        const punchDate = rec.punch_time ? String(rec.punch_time).slice(0, 10) : punchIso.slice(0, 10);
+        if (alreadyInCloudIds.length > 0) {
+          await markAttendanceCloudSynced(alreadyInCloudIds);
+        }
 
-        const payload = {
-          id: docId,
-          organizationId: orgId,
-          organizationName: orgName,
-          userId: cleanUserId,
-          rawUserId: rawUserId,
-          employeeName: rec.employee_name || '',
-          department: rec.department || 'General',
-          role: rec.role || 'Staff',
-          serviceId: rec.employee_service_id || '',
-          cardNo: rec.card_no || '',
-          punchTime: rec.punch_time,
-          punchIso,
-          punchEpoch,
-          punchDate,
-          verifyMode: rec.verify_mode !== undefined ? rec.verify_mode : 15,
-          verifyName: rec.verify_name || 'Biometric',
-          punchState: rec.punch_state !== undefined ? rec.punch_state : 0,
-          punchStateName: rec.punch_state_name || 'Punch',
-          workCode: rec.work_code || 0,
-          temperature: rec.temperature !== null ? rec.temperature : null,
-          maskStatus: rec.mask_status !== null ? rec.mask_status : null,
-          deviceIp: rec.device_ip || '192.168.10.15',
-          deviceSn: rec.device_sn || '',
-          source: rec.source || 'DIRECT_SYNC',
-          syncedAt: nowIso
-        };
-
-        writes.push({
-          update: {
-            name: `projects/${projectId}/databases/(default)/documents/organizations/${orgId}/attendance/${docId}`,
-            fields: toFirestoreFields(payload)
-          }
-        });
-        syncedIds.push(rec.id);
-      }
-
-      if (alreadyInCloudIds.length > 0) {
-        await markAttendanceCloudSynced(alreadyInCloudIds);
-      }
-
-      if (writes.length > 0) {
-        await this._commitRestWrites(writes);
-        await markAttendanceCloudSynced(syncedIds);
-        totalUploaded += syncedIds.length;
+        if (writes.length > 0) {
+          if (this.stopRequested) break;
+          await this._commitRestWrites(writes);
+          await markAttendanceCloudSynced(syncedIds);
+          totalUploaded += syncedIds.length;
+        }
+        if (this.stopRequested) break;
       }
     }
 
@@ -3834,17 +4272,33 @@ class FirebaseService {
       return { success: false, offline: true, error: 'Firebase credentials are not configured' };
     }
 
-    const orgConfig = await this.getOrganizationConfig();
+    const orgConfig = await this.getOrganizationConfig(options.orgId);
     const orgId = (options.orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
     const orgName = options.orgName || orgConfig.orgName || 'General Organization';
     const reason = options.reason || 'MANUAL';
     const force = Boolean(options.force);
+    const isBackgroundReason = (reason === 'BACKGROUND_TIMER' || reason === 'AUTO' || reason === 'LIVE_SYNC');
+    if (isBackgroundReason && this.pausedByUser && !force) {
+      return {
+        success: false,
+        paused: true,
+        stopped: true,
+        message: 'Cloud sync is paused by user',
+        syncProgress: this.syncProgress
+      };
+    }
+    if (force || reason === 'MANUAL') {
+      this.pausedByUser = false;
+    }
+    const rawDir = String(options.direction || options.forceDirection || 'two_way').trim().toLowerCase();
+    const direction = ['download', 'upload', 'two_way'].includes(rawDir) ? rawDir : 'two_way';
+    const isDownloadOnly = direction === 'download';
 
     if (!orgConfig.enabled && !force) {
       return { success: false, message: 'Cloud Firestore sync is disabled in settings' };
     }
 
-    if (this.quotaExceeded && this.quotaExceededUntil && Date.now() < this.quotaExceededUntil && !force) {
+    if (!isDownloadOnly && this.quotaExceeded && this.quotaExceededUntil && Date.now() < this.quotaExceededUntil && !force) {
       return { success: false, quotaExceeded: true, message: 'In Firestore quota backoff cooldown' };
     }
 
@@ -3867,6 +4321,7 @@ class FirebaseService {
     };
 
     const updateProgress = (percent, message, dir = 'download') => {
+      if (this.stopRequested) return;
       this.syncProgress = {
         isSyncing: true,
         state: 'SYNCING',
@@ -3881,17 +4336,17 @@ class FirebaseService {
     };
 
     try {
-      updateProgress(5, `Starting Cloud-First Master Sync for ${orgName} (${orgId})...`);
+      updateProgress(5, `Starting ${isDownloadOnly ? 'Cloud Download' : 'Cloud-First Master Sync'} for ${orgName} (${orgId})...`);
 
       // ----------------------------------------------------------------------
       // PHASE 1: SETTINGS & TERMINALS (Cloud-First)
       // ----------------------------------------------------------------------
-      updateProgress(10, 'Checking & synchronizing system settings and terminal fleet...');
-      const setRes = await this.syncSettings({ orgId, direction: 'two_way' });
+      updateProgress(10, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} system settings and terminal fleet...`);
+      const setRes = await this.syncSettings({ orgId, direction });
       summary.settings.downloaded = setRes.downloaded || 0;
       summary.settings.uploaded = setRes.uploaded || 0;
 
-      const termRes = await this.syncTerminals({ orgId, direction: 'two_way' });
+      const termRes = await this.syncTerminals({ orgId, direction });
       summary.terminals.downloaded = termRes.downloaded || 0;
       summary.terminals.uploaded = termRes.uploaded || 0;
 
@@ -3900,86 +4355,105 @@ class FirebaseService {
       // ----------------------------------------------------------------------
       // PHASE 2: SYSTEM USERS (Cloud-First)
       // ----------------------------------------------------------------------
-      updateProgress(25, 'Checking & synchronizing system users (admin, manager, staff)...');
-      const userRes = await this.twoWaySyncSystemUsers(orgId);
-      summary.systemUsers.downloaded = userRes.downloaded || 0;
-      summary.systemUsers.uploaded = userRes.uploaded || 0;
+      updateProgress(25, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} system users (admin, manager, staff)...`);
+      if (isDownloadOnly) {
+        const pullUsers = await this.syncSystemUsersFromCloud(orgId);
+        summary.systemUsers.downloaded = pullUsers.count || 0;
+        summary.systemUsers.uploaded = 0;
+      } else if (direction === 'upload') {
+        const pushUsers = await this.syncSystemUsersToCloud(orgId);
+        summary.systemUsers.downloaded = 0;
+        summary.systemUsers.uploaded = pushUsers.count || 0;
+      } else {
+        const userRes = await this.twoWaySyncSystemUsers(orgId);
+        summary.systemUsers.downloaded = userRes.downloaded || 0;
+        summary.systemUsers.uploaded = userRes.uploaded || 0;
+      }
 
       if (this.stopRequested) throw new Error('Sync stopped by user');
 
       // ----------------------------------------------------------------------
       // PHASE 3: METADATA (Employees, Groups, Shifts, Holidays, Leave System)
       // ----------------------------------------------------------------------
-      updateProgress(40, 'Checking & synchronizing employee profiles and metadata...');
-      const empRes = await this.syncEmployees({ orgId, direction: 'two_way' });
+      updateProgress(40, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} employee profiles and metadata...`);
+      const empRes = await this.syncEmployees({ orgId, direction });
       summary.employees.downloaded = empRes.downloaded || 0;
-      summary.employees.uploaded = empRes.uploaded || empRes.count || 0;
+      summary.employees.uploaded = isDownloadOnly ? 0 : (empRes.uploaded || 0);
 
-      const grpRes = await this.syncEmployeeGroups({ orgId, direction: 'two_way' });
+      const grpRes = await this.syncEmployeeGroups({ orgId, direction });
       summary.employeeGroups.downloaded = grpRes.downloaded || 0;
       summary.employeeGroups.uploaded = grpRes.uploaded || 0;
 
-      updateProgress(55, 'Checking & synchronizing working shifts and public holidays...');
-      const shiftRes = await this.syncWorkingShifts({ orgId, direction: 'two_way' });
+      updateProgress(55, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} working shifts and public holidays...`);
+      const shiftRes = await this.syncWorkingShifts({ orgId, direction });
       summary.shifts.downloaded = shiftRes.downloadedCount || 0;
       summary.shifts.uploaded = shiftRes.uploadedCount || 0;
 
-      const holRes = await this.syncHolidays({ orgId, direction: 'two_way' });
+      const holRes = await this.syncHolidays({ orgId, direction });
       summary.holidays.downloaded = holRes.downloadedCount || 0;
       summary.holidays.uploaded = holRes.uploadedCount || 0;
 
-      updateProgress(70, 'Checking & synchronizing leave policies, balances, and requests...');
-      const leaveRes = await this.twoWaySyncLeaveSystem({ orgId, direction: 'two_way' });
+      updateProgress(70, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} leave policies, balances, and requests...`);
+      const leaveRes = await this.twoWaySyncLeaveSystem({ orgId, direction });
       summary.leaveCategories.downloaded = leaveRes.categories?.downloadedCount || 0;
       summary.leaveCategories.uploaded = leaveRes.categories?.uploadedCount || 0;
       summary.leaveBalances.downloaded = leaveRes.balances?.downloadedCount || 0;
       summary.leaveBalances.uploaded = leaveRes.balances?.uploadedCount || 0;
 
-      const reqRes = await this.syncLeaveRequests({ orgId, direction: 'two_way' });
+      const reqRes = await this.syncLeaveRequests({ orgId, direction });
       summary.leaveRequests.downloaded = reqRes.downloaded || 0;
       summary.leaveRequests.uploaded = reqRes.uploaded || 0;
 
       if (this.stopRequested) throw new Error('Sync stopped by user');
 
       // ----------------------------------------------------------------------
-      // PHASE 4: ATTENDANCE RECORDS (Cloud-First Bidirectional)
+      // PHASE 4: ATTENDANCE RECORDS (Cloud-First / Download-Only, scoped to configured Date Range)
       // ----------------------------------------------------------------------
-      updateProgress(80, 'Downloading cloud attendance punches...', 'download');
-      const today = new Date().toISOString().slice(0, 10);
-      const daysBack = parseInt(options.daysBack, 10) || 30;
-      const defaultStartDate = new Date(Date.now() - (daysBack * 86400000)).toISOString().slice(0, 10);
-      const startDate = (options.startDate || defaultStartDate).slice(0, 10);
-      const endDate = (options.endDate || today).slice(0, 10);
+      const dateRange = this.resolveSyncDateRange(orgConfig, options);
+      const today = this._getLocalYmd(new Date());
+      const startDate = (dateRange.startDate || '2000-01-01').slice(0, 10);
+      const endDate = (dateRange.effectiveEndDate || today).slice(0, 10);
 
-      updateProgress(90, 'Uploading local attendance records to cloud...', 'upload');
-      const attRes = await this.twoWaySyncAttendance({ orgId, orgName, startDate, endDate });
+      updateProgress(80, `Downloading cloud attendance punches (${dateRange.label})...`, 'download');
+      if (!isDownloadOnly) {
+        updateProgress(90, `Uploading local attendance records (${dateRange.label})...`, 'upload');
+      }
+      const attRes = await this.twoWaySyncAttendance({ orgId, orgName, startDate, endDate, direction });
       summary.attendance.downloaded = attRes.downloaded || 0;
       summary.attendance.newInserted = attRes.newInserted || 0;
       summary.attendance.uploaded = attRes.uploaded || 0;
       summary.attendance.writesSaved = attRes.writesSaved || 0;
 
+      if (this.stopRequested) {
+        const abortErr = new Error('Sync stopped by user');
+        abortErr.code = 'SYNC_STOPPED';
+        throw abortErr;
+      }
+
       // ----------------------------------------------------------------------
-      // PHASE 5: TOUCH CLOUD METADATA & PERSIST LOG
+      // PHASE 5: TOUCH CLOUD METADATA (ONLY WHEN UPLOADING) & PERSIST LOG
       // ----------------------------------------------------------------------
       const nowIso = new Date().toISOString();
       this.isOnline = true;
       this.lastSyncTime = nowIso;
       this.lastError = null;
 
-      try {
-        const orgMetaWrite = [{
-          update: {
-            name: `projects/${this.keyData.project_id}/databases/(default)/documents/organizations/${orgId}`,
-            fields: toFirestoreFields({
-              organizationId: orgId,
-              organizationName: orgName,
-              lastSyncAt: nowIso,
-              updatedAt: nowIso
-            })
-          }
-        }];
-        await this._commitRestWrites(orgMetaWrite).catch(() => {});
-      } catch (e) {}
+      if (!isDownloadOnly) {
+        try {
+          const orgMetaWrite = [{
+            update: {
+              name: `projects/${this.keyData.project_id}/databases/(default)/documents/organizations/${orgId}`,
+              fields: toFirestoreFields({
+                organizationId: orgId,
+                organizationName: orgName,
+                lastSyncAt: nowIso,
+                updatedAt: nowIso
+              })
+            }
+          }];
+          await this._commitRestWrites(orgMetaWrite).catch(() => {});
+        } catch (e) {}
+      }
 
       const totalItemsDownloaded = 
         summary.settings.downloaded + summary.terminals.downloaded + summary.systemUsers.downloaded +
@@ -4017,14 +4491,41 @@ class FirebaseService {
       return {
         success: true,
         orgId,
+        direction,
         reason,
         message: completeMsg,
         summary,
+        syncedRecords: summary.attendance.downloaded || 0,
+        syncedAttendance: summary.attendance.newInserted || 0,
+        syncedEmployees: summary.employees.downloaded || 0,
         totalItemsDownloaded,
         totalItemsUploaded,
         syncProgress: this.syncProgress
       };
     } catch (err) {
+      if (this._isUserAbortError(err)) {
+        const currentStats = await getCloudSyncStats(orgId).catch(() => ({ pending_attendance: 0 }));
+        const pendingLeft = currentStats.pending_attendance || 0;
+        this.syncProgress = {
+          isSyncing: false,
+          state: 'STOPPED',
+          pausedByUser: this.pausedByUser,
+          totalPending: pendingLeft,
+          percent: 0,
+          message: `Cloud sync stopped by user (${pendingLeft} records safely kept in local SQLite).`,
+          summary,
+          updatedAt: new Date().toISOString()
+        };
+        this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
+        return {
+          success: true,
+          stopped: true,
+          reason,
+          summary,
+          syncProgress: this.syncProgress
+        };
+      }
+
       this.lastError = err.message;
       this.syncProgress = {
         isSyncing: false,
@@ -4050,6 +4551,7 @@ class FirebaseService {
       };
     } finally {
       this.isSyncing = false;
+      this.stopRequested = false;
     }
   }
 }

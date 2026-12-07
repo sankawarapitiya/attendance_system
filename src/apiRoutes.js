@@ -48,7 +48,12 @@ const {
   getEmployeeGroupById,
   saveEmployeeGroup,
   deleteEmployeeGroup,
-  assignGroupToEmployees
+  assignGroupToEmployees,
+  PARTITION_SETTING_KEYS,
+  getPartitionSettingsMap,
+  upsertPartitionSettings,
+  getPartitionById,
+  savePartition
 } = require('./db');
 const { 
   syncFromDevice, 
@@ -62,7 +67,8 @@ const {
   clearTerminalLogs: purgeTerminalLogsHardware,
   getSyncStatus, 
   startAutoSync, 
-  stopAutoSync 
+  stopAutoSync,
+  resolvePrimaryDeviceTarget
 } = require('./syncService');
 const { SpeedFaceClient } = require('./zktProtocol');
 const { firebaseService } = require('./firebaseService');
@@ -127,6 +133,28 @@ const maintenanceService = require('./maintenanceService');
 // Apply RBAC session parser and Tenant Boundary Enforcer globally on API routes
 router.use(optionalAuth);
 router.use(enforceTenantBoundary);
+
+function getLocalDateYmd(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function getRequestedOrgId(req) {
+  const raw = req.query?.orgId || req.body?.orgId || req.headers['x-organization-id'] || '';
+  const clean = String(raw).trim().toUpperCase();
+  return clean || null;
+}
+
+async function resolveActiveOrgId(req) {
+  const reqOrg = getRequestedOrgId(req);
+  if (reqOrg) return reqOrg;
+  try {
+    const row = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    if (row && row.value && row.value.trim()) {
+      return row.value.trim().toUpperCase();
+    }
+  } catch (e) {}
+  return 'DSOFFICE_LUNUGAMWEHERA';
+}
 
 function ipToLong(ip) {
   try {
@@ -264,7 +292,10 @@ router.get('/stats', async (req, res) => {
 
     const syncStatus = getSyncStatus();
     const admsDevices = getConnectedAdmsDevices();
-    const isOnline = Boolean(syncStatus.deviceOnline || admsDevices.length > 0);
+    const partTerminals = await getAllTerminals((orgId && orgId !== 'ALL') ? orgId : null).catch(() => []);
+    const activeOnlineTerm = (partTerminals || []).find(t => t.is_enabled !== 0 && t.status === 'ONLINE');
+    const primaryTerm = activeOnlineTerm || (partTerminals || []).find(t => t.is_enabled !== 0) || null;
+    const isOnline = Boolean(activeOnlineTerm || syncStatus.deviceOnline || admsDevices.length > 0);
 
     res.json({
       success: true,
@@ -282,8 +313,16 @@ router.get('/stats', async (req, res) => {
         latestPunch: latestPunch || null,
         syncStatus,
         deviceOnline: isOnline,
-        deviceInfo: syncStatus.deviceInfo || null,
-        deviceIp: (syncStatus.deviceInfo && syncStatus.deviceInfo.ip) || '192.168.10.15',
+        deviceInfo: syncStatus.deviceInfo || (primaryTerm ? {
+          ip: primaryTerm.ip,
+          port: primaryTerm.port,
+          model: primaryTerm.model,
+          serialNumber: primaryTerm.serial_number,
+          firmware: primaryTerm.firmware,
+          userCounts: primaryTerm.user_count,
+          logCounts: primaryTerm.log_count
+        } : null),
+        deviceIp: (primaryTerm && primaryTerm.ip) || (syncStatus.deviceInfo && syncStatus.deviceInfo.ip) || '192.168.10.15',
         admsConnected: admsDevices.length > 0,
         admsDevices,
         orgId: orgId || null
@@ -367,7 +406,7 @@ router.get('/records', async (req, res) => {
         s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
         s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
         s.ot_min_mins, s.ot_step_mins,
-        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
         s.work_days, s.color as shift_color
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
@@ -388,6 +427,9 @@ router.get('/records', async (req, res) => {
       const dates = [...new Set(records.map(r => String(r.punch_time).slice(0, 10)))];
       const months = [...new Set(dates.map(d => d.slice(0, 7)))];
 
+      const contextOrgClause = (orgId && orgId !== 'ALL' && orgId !== 'all')
+        ? ` AND COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?`
+        : '';
       const contextSql = `
         SELECT 
           a.id, a.user_id, a.punch_time, a.punch_state,
@@ -395,16 +437,19 @@ router.get('/records', async (req, res) => {
           s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
           s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
           s.ot_min_mins, s.ot_step_mins,
-          s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+          s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
           s.work_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
         LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
         WHERE strftime('%Y-%m', a.punch_time) IN (${months.map(() => '?').join(',')})
           AND a.user_id IN (${userIds.map(() => '?').join(',')})
+          ${contextOrgClause}
         ORDER BY a.punch_time ASC
       `;
-      const contextRecords = await dbAll(contextSql, [...months, ...userIds]);
+      const contextParams = [...months, ...userIds];
+      if (contextOrgClause) contextParams.push(String(orgId).trim().toUpperCase());
+      const contextRecords = await dbAll(contextSql, contextParams);
       graceHelper = buildMonthlyGraceAndLateMap(contextRecords, holidays);
     } else {
       graceHelper = buildMonthlyGraceAndLateMap([], holidays);
@@ -433,6 +478,7 @@ router.get('/records', async (req, res) => {
         enable_short_leave: r.enable_short_leave !== undefined ? r.enable_short_leave : 1,
         enable_half_day_calc: r.enable_half_day_calc !== undefined ? r.enable_half_day_calc : 1,
         enable_overtime: r.enable_overtime !== undefined ? r.enable_overtime : 1,
+        rule_priority: r.rule_priority || 'morning_grace,short_leave,half_day,overtime',
         work_days: r.work_days || '1,2,3,4,5'
       };
       const dayClass = getDayClassification(r.punch_time, shiftObj, holidays);
@@ -498,7 +544,7 @@ router.get('/records/export', async (req, res) => {
         s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
         s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
         s.ot_min_mins, s.ot_step_mins,
-        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
         s.work_days
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
@@ -521,7 +567,7 @@ router.get('/records/export', async (req, res) => {
           s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
           s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
           s.ot_min_mins, s.ot_step_mins,
-          s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+          s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
           s.work_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
@@ -559,6 +605,7 @@ router.get('/records/export', async (req, res) => {
         enable_short_leave: r.enable_short_leave !== undefined ? r.enable_short_leave : 1,
         enable_half_day_calc: r.enable_half_day_calc !== undefined ? r.enable_half_day_calc : 1,
         enable_overtime: r.enable_overtime !== undefined ? r.enable_overtime : 1,
+        rule_priority: r.rule_priority || 'morning_grace,short_leave,half_day,overtime',
         work_days: r.work_days || '1,2,3,4,5'
       };
       const dayClass = getDayClassification(r.punch_time, shiftObj, holidays);
@@ -615,7 +662,7 @@ router.get('/records/daily', async (req, res) => {
 
     // If no date at all specified, default to today
     if (!targetDate && !startDate && !endDate && !isAllRecords) {
-      targetDate = new Date().toISOString().split('T')[0];
+      targetDate = getLocalDateYmd();
     }
 
     // Build conditions for attendance records
@@ -660,7 +707,7 @@ router.get('/records/daily', async (req, res) => {
         s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
         s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
         s.ot_min_mins, s.ot_step_mins,
-        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
         s.work_days, s.color as shift_color
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
@@ -695,7 +742,7 @@ router.get('/records/daily', async (req, res) => {
                s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
                s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
                s.ot_min_mins, s.ot_step_mins,
-               s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+               s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
                s.work_days, s.color as shift_color
         FROM employees e
         LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
@@ -773,7 +820,7 @@ router.get('/records/daily/export', async (req, res) => {
     const isAllRecords = (quickDate === 'all' && !startDate && !endDate && !targetDate);
 
     if (!targetDate && !startDate && !endDate && !isAllRecords) {
-      targetDate = new Date().toISOString().split('T')[0];
+      targetDate = getLocalDateYmd();
     }
 
     const conditions = [];
@@ -817,7 +864,7 @@ router.get('/records/daily/export', async (req, res) => {
         s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
         s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
         s.ot_min_mins, s.ot_step_mins,
-        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
         s.work_days
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
@@ -852,7 +899,7 @@ router.get('/records/daily/export', async (req, res) => {
                s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
                s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
                s.ot_min_mins, s.ot_step_mins,
-               s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+               s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
                s.work_days, s.color as shift_color
         FROM employees e
         LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
@@ -1056,20 +1103,35 @@ router.get('/user-login/timesheet', async (req, res) => {
     }
 
     const trimmedId = String(fingerprintId).trim();
+    const orgId = await resolveActiveOrgId(req);
+    const hasSpecificOrg = Boolean(orgId && orgId !== 'ALL');
 
-    // 1. Find employee by user_id, or fallback to employee_service_id / card_no / order_by_id
-    let emp = await dbGet(`
+    // 1. Find employee within active partition by user_id, or fallback to employee_service_id / card_no / order_by_id
+    let empSql = `
       SELECT e.*, s.name as shift_name, s.start_time as shift_start, s.end_time as shift_end,
              s.grace_period_mins, s.monthly_grace_days, s.half_day_hours, s.full_day_hours,
              s.monthly_short_leaves, s.ot_min_mins, s.ot_step_mins, s.work_days
       FROM employees e
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
-      WHERE e.user_id = ? OR e.employee_service_id = ? OR e.card_no = ? OR e.order_by_id = ?
-    `, [trimmedId, trimmedId, trimmedId, trimmedId]);
+      WHERE (e.user_id = ? OR e.employee_service_id = ? OR e.card_no = ? OR e.order_by_id = ?)
+    `;
+    const empParams = [trimmedId, trimmedId, trimmedId, trimmedId];
+    if (hasSpecificOrg) {
+      empSql += ` AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`;
+      empParams.push(orgId);
+    }
+    let emp = await dbGet(empSql, empParams);
 
-    // 2. If not found in employees table, check if punches exist for this user_id in attendance_records
+    // 2. If not found in employees table, check if punches exist for this user_id in active partition
     if (!emp) {
-      const punchRecord = await dbGet(`SELECT user_id FROM attendance_records WHERE user_id = ? LIMIT 1`, [trimmedId]);
+      let punchSql = `SELECT user_id FROM attendance_records WHERE user_id = ?`;
+      const punchParams = [trimmedId];
+      if (hasSpecificOrg) {
+        punchSql += ` AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`;
+        punchParams.push(orgId);
+      }
+      punchSql += ` LIMIT 1`;
+      const punchRecord = await dbGet(punchSql, punchParams);
       if (punchRecord) {
         emp = {
           user_id: trimmedId,
@@ -1078,7 +1140,8 @@ router.get('/user-login/timesheet', async (req, res) => {
           role: 'Staff',
           shift_name: 'General Shift',
           shift_start: '08:30',
-          shift_end: '16:15'
+          shift_end: '16:15',
+          org_id: hasSpecificOrg ? orgId : undefined
         };
       }
     }
@@ -1086,23 +1149,22 @@ router.get('/user-login/timesheet', async (req, res) => {
     if (!emp) {
       return res.status(404).json({
         success: false,
-        error: `FingerPrint ID '${trimmedId}' was not found in the employee registry or attendance logs.`
+        error: `FingerPrint ID '${trimmedId}' was not found in partition '${orgId}'.`
       });
     }
 
-    // 3. Generate monthly timesheet report for this employee
+    // 3. Generate monthly timesheet report for this employee within active partition
     const targetMonth = month || new Date().toISOString().slice(0, 7);
     const reportData = await generateMonthlyReport(targetMonth, {
       userId: emp.user_id,
       scope: 'single',
-      activeOnly: false
+      activeOnly: false,
+      orgId: hasSpecificOrg ? orgId : null
     });
 
-    // 4. Retrieve institution letterhead details from settings
-    const orgNameRow = await dbGet(`SELECT value FROM settings WHERE key = 'org_name'`);
-    const orgSubtitleRow = await dbGet(`SELECT value FROM settings WHERE key = 'org_subtitle'`);
-    const orgAddressRow = await dbGet(`SELECT value FROM settings WHERE key = 'org_address'`);
-    const orgPhoneRow = await dbGet(`SELECT value FROM settings WHERE key = 'org_phone'`);
+    // 4. Retrieve partition-specific institution letterhead details
+    const partSettings = hasSpecificOrg ? await getPartitionSettingsMap(orgId) : {};
+    const partRow = hasSpecificOrg ? await getPartitionById(orgId) : null;
 
     res.json({
       success: true,
@@ -1115,10 +1177,10 @@ router.get('/user-login/timesheet', async (req, res) => {
       totals: reportData.totals,
       timesheet: reportData.timesheet,
       org: {
-        name: orgNameRow?.value || 'SpeedFace-V5L Attendance Management',
-        subtitle: orgSubtitleRow?.value || '',
-        address: orgAddressRow?.value || '',
-        phone: orgPhoneRow?.value || ''
+        name: partSettings.org_name || partRow?.org_name || (hasSpecificOrg ? orgId : 'SpeedFace-V5L Attendance Management'),
+        subtitle: partSettings.org_subtitle || '',
+        address: partSettings.org_address || '',
+        phone: partSettings.org_phone || ''
       }
     });
   } catch (err) {
@@ -1130,25 +1192,31 @@ router.get('/user-login/timesheet', async (req, res) => {
 // MULTI-TERMINAL FLEET MANAGEMENT & STATUS MONITOR ROUTES
 // ==========================================
 
-// GET /api/terminals - List all terminals with live status and fleet summary
+// GET /api/terminals - List terminals scoped to active partition with live status and fleet summary
 router.get('/terminals', async (req, res) => {
   try {
-    const terminals = await getAllTerminals();
+    const orgId = await resolveActiveOrgId(req);
+    const terminals = await getAllTerminals(orgId === 'ALL' ? null : orgId);
     const total = terminals.length;
     const online = terminals.filter(t => t.status === 'ONLINE').length;
     const offline = total - online;
+    const partSettings = (orgId && orgId !== 'ALL') ? await getPartitionSettingsMap(orgId, ['auto_sync_enabled', 'auto_sync_interval']) : {};
     const autoSyncRow = await dbGet(`SELECT value FROM settings WHERE key = 'auto_sync_enabled'`);
     const intervalRow = await dbGet(`SELECT value FROM settings WHERE key = 'auto_sync_interval'`);
 
+    const autoSyncVal = partSettings.auto_sync_enabled !== undefined ? partSettings.auto_sync_enabled : (autoSyncRow ? autoSyncRow.value : 'true');
+    const intervalVal = partSettings.auto_sync_interval !== undefined ? partSettings.auto_sync_interval : (intervalRow ? intervalRow.value : '60');
+
     res.json({
       success: true,
+      orgId,
       count: total,
       kpi: {
         total,
         online,
         offline,
-        autoSyncEnabled: autoSyncRow ? autoSyncRow.value !== 'false' : true,
-        autoSyncInterval: intervalRow ? parseInt(intervalRow.value, 10) : 60
+        autoSyncEnabled: autoSyncVal !== 'false',
+        autoSyncInterval: parseInt(intervalVal, 10) || 60
       },
       terminals
     });
@@ -1157,17 +1225,24 @@ router.get('/terminals', async (req, res) => {
   }
 });
 
-// POST /api/terminals - Register a new biometric terminal
+// POST /api/terminals - Register a new biometric terminal under active partition (auto-identifies hardware model)
 router.post('/terminals', async (req, res) => {
   try {
     const body = req.body || {};
     if (!body.ip) {
       return res.status(400).json({ success: false, error: 'Terminal IP address is required' });
     }
-    const newTerm = await createTerminal(body);
-    // Optionally test connection asynchronously
-    checkTerminalHealth(newTerm).catch(() => {});
-    res.json({ success: true, message: `Terminal "${newTerm.name}" registered successfully!`, terminal: newTerm });
+    const orgId = await resolveActiveOrgId(req);
+    const targetOrg = (orgId && orgId !== 'ALL') ? orgId : null;
+    let newTerm = await createTerminal(body, targetOrg);
+    // Probe terminal immediately to auto-identify hardware model, serial number & firmware
+    try {
+      await checkTerminalHealth(newTerm);
+      const refreshed = await getTerminalById(newTerm.id);
+      if (refreshed) newTerm = refreshed;
+    } catch (e) {}
+    const modelNote = newTerm.model && newTerm.model !== 'Auto-Detect' ? ` (Detected Model: ${newTerm.model})` : '';
+    res.json({ success: true, message: `Terminal "${newTerm.name}" registered successfully!${modelNote}`, terminal: newTerm });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -1218,7 +1293,7 @@ router.post('/terminals/:id/test', async (req, res) => {
   try {
     const terminal = await getTerminalById(req.params.id);
     if (!terminal) return res.status(404).json({ success: false, error: 'Terminal not found' });
-    const result = await checkTerminalHealth(terminal);
+    const result = await checkTerminalHealth(terminal, null, { force: true });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1416,15 +1491,14 @@ router.post('/device/sync', async (req, res) => {
     }
 
     const body = req.body || {};
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    const ip = body.ip || (ipSetting ? ipSetting.value : '192.168.10.15');
-    const port = parseInt(body.port || (portSetting ? portSetting.value : 4370), 10);
-    const localAddress = body.interfaceIp || (ifaceIpSetting ? ifaceIpSetting.value : null);
+    const ip = body.ip || primary.ip;
+    const port = parseInt(body.port || primary.port || 4370, 10);
+    const localAddress = body.interfaceIp || primary.localAddress || null;
 
-    const result = await syncFromDevice(ip, port, localAddress);
+    const result = await syncFromDevice(ip, port, localAddress, body.ip ? null : primary.terminalId, body.ip ? null : primary.terminalName);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1467,15 +1541,12 @@ router.get('/device/status', async (req, res) => {
       });
     }
 
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    const ip = ipSetting ? ipSetting.value : '192.168.10.15';
-    const port = parseInt(portSetting ? portSetting.value : 4370, 10);
-    const localAddress = ifaceIpSetting ? ifaceIpSetting.value : null;
-
-    const health = await checkDeviceHealth(ip, port, localAddress);
+    const health = primary.terminalId
+      ? await checkTerminalHealth(primary.terminalId, primary.localAddress, { force: false })
+      : await checkDeviceHealth(primary.ip, primary.port, primary.localAddress);
     res.json({ success: true, ...health });
   } catch (err) {
     res.status(500).json({ success: false, online: false, error: err.message });
@@ -1495,15 +1566,27 @@ router.post('/device/test', async (req, res) => {
     }
 
     const body = req.body || {};
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    const ip = body.ip || (ipSetting ? ipSetting.value : '192.168.10.15');
-    const port = parseInt(body.port || (portSetting ? portSetting.value : 4370), 10);
-    const localAddress = body.interfaceIp || (ifaceIpSetting ? ifaceIpSetting.value : null);
+    const ip = body.ip || primary.ip;
+    const port = parseInt(body.port || primary.port || 4370, 10);
+    const localAddress = body.interfaceIp || primary.localAddress || null;
 
-    const result = await checkDeviceHealth(ip, port, localAddress);
+    // If an explicit IP was requested (e.g. from the Add/Edit Terminal modal), probe directly to auto-identify model
+    if (body.ip) {
+      const client = new SpeedFaceClient(ip, port, 6000, localAddress);
+      const connInfo = await client.testConnection({ retries: 2 });
+      return res.json({
+        success: Boolean(connInfo && connInfo.success),
+        online: Boolean(connInfo && connInfo.success),
+        ...connInfo
+      });
+    }
+
+    const result = primary.terminalId
+      ? await checkTerminalHealth(primary.terminalId, localAddress, { force: true })
+      : await checkDeviceHealth(ip, port, localAddress);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, online: false, error: err.message });
@@ -1540,14 +1623,13 @@ router.get('/device/time-status', async (req, res) => {
       }
     }
 
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
     const timeZoneSetting = await dbGet(`SELECT value FROM settings WHERE key = 'time_zone'`);
 
-    if (!ip) ip = ipSetting ? ipSetting.value : '192.168.10.15';
-    if (!port) port = parseInt(portSetting ? portSetting.value : 4370, 10);
-    const localAddress = req.query.interfaceIp || (ifaceIpSetting ? ifaceIpSetting.value : null);
+    if (!ip) ip = primary.ip;
+    if (!port) port = parseInt(primary.port || 4370, 10);
+    const localAddress = req.query.interfaceIp || primary.localAddress || null;
     const timeZone = req.query.timeZone || (timeZoneSetting ? timeZoneSetting.value : 'Asia/Colombo');
 
     const status = await timeService.getDeviceTimeStatus({ ip, port, localAddress, timeZone });
@@ -1627,11 +1709,11 @@ router.post('/device/sync-time', async (req, res) => {
       }
     }
 
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    if (!ip) ip = ipSetting ? ipSetting.value : '192.168.10.15';
-    if (!port) port = parseInt(portSetting ? portSetting.value : 4370, 10);
+    if (!ip) ip = primary.ip;
+    if (!port) port = parseInt(primary.port || 4370, 10);
 
     const result = await timeService.syncDeviceTime({
       mode,
@@ -1660,13 +1742,12 @@ router.post('/device/reboot', async (req, res) => {
     }
 
     const body = req.body || {};
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
+    const reqOrgId = await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    const ip = body.ip || (ipSetting ? ipSetting.value : '192.168.10.15');
-    const port = parseInt(body.port || (portSetting ? portSetting.value : 4370), 10);
-    const localAddress = body.interfaceIp || (ifaceIpSetting ? ifaceIpSetting.value : null);
+    const ip = body.ip || primary.ip;
+    const port = parseInt(body.port || primary.port || 4370, 10);
+    const localAddress = body.interfaceIp || primary.localAddress || null;
 
     const client = new SpeedFaceClient(ip, port, 6000, localAddress);
     const result = await client.reboot();
@@ -1676,15 +1757,22 @@ router.post('/device/reboot', async (req, res) => {
   }
 });
 
-// Data metrics summary for Data Management & Reset
+// Data metrics summary for Data Management & Reset (partition-scoped)
 router.get('/device/data-summary', async (req, res) => {
   try {
-    const attCount = await dbGet(`SELECT COUNT(*) as count FROM attendance_records`);
-    const empCount = await dbGet(`SELECT COUNT(*) as count FROM employees`);
+    const orgId = await resolveActiveOrgId(req);
+    const hasSpecificOrg = Boolean(orgId && orgId !== 'ALL');
+    const attCount = hasSpecificOrg
+      ? await dbGet(`SELECT COUNT(*) as count FROM attendance_records WHERE UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [orgId])
+      : await dbGet(`SELECT COUNT(*) as count FROM attendance_records`);
+    const empCount = hasSpecificOrg
+      ? await dbGet(`SELECT COUNT(*) as count FROM employees WHERE UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [orgId])
+      : await dbGet(`SELECT COUNT(*) as count FROM employees`);
     const logCount = await dbGet(`SELECT COUNT(*) as count FROM sync_logs`);
 
     res.json({
       success: true,
+      orgId,
       attendanceCount: attCount?.count || 0,
       employeeCount: empCount?.count || 0,
       syncLogCount: logCount?.count || 0
@@ -1746,21 +1834,36 @@ router.post('/device/reset-data', async (req, res) => {
       });
     }
 
+    const orgId = await resolveActiveOrgId(req);
+    const hasSpecificOrg = Boolean(orgId && orgId !== 'ALL');
+
     let deletedAttendance = 0;
     let deletedEmployees = 0;
     let deletedLogs = 0;
     let terminalResult = null;
 
     if (resetAttendance) {
-      const row = await dbGet(`SELECT COUNT(*) as count FROM attendance_records`);
-      deletedAttendance = row ? row.count : 0;
-      await dbRun(`DELETE FROM attendance_records`);
+      if (hasSpecificOrg) {
+        const row = await dbGet(`SELECT COUNT(*) as count FROM attendance_records WHERE UPPER(TRIM(org_id)) = ?`, [orgId]);
+        deletedAttendance = row ? row.count : 0;
+        await dbRun(`DELETE FROM attendance_records WHERE UPPER(TRIM(org_id)) = ?`, [orgId]);
+      } else {
+        const row = await dbGet(`SELECT COUNT(*) as count FROM attendance_records`);
+        deletedAttendance = row ? row.count : 0;
+        await dbRun(`DELETE FROM attendance_records`);
+      }
     }
 
     if (resetEmployees) {
-      const row = await dbGet(`SELECT COUNT(*) as count FROM employees`);
-      deletedEmployees = row ? row.count : 0;
-      await dbRun(`DELETE FROM employees`);
+      if (hasSpecificOrg) {
+        const row = await dbGet(`SELECT COUNT(*) as count FROM employees WHERE UPPER(TRIM(org_id)) = ?`, [orgId]);
+        deletedEmployees = row ? row.count : 0;
+        await dbRun(`DELETE FROM employees WHERE UPPER(TRIM(org_id)) = ?`, [orgId]);
+      } else {
+        const row = await dbGet(`SELECT COUNT(*) as count FROM employees`);
+        deletedEmployees = row ? row.count : 0;
+        await dbRun(`DELETE FROM employees`);
+      }
     }
 
     if (resetSyncLogs) {
@@ -1875,6 +1978,7 @@ router.get('/employees/export', async (req, res) => {
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       LEFT JOIN leave_categories lc ON COALESCE(e.leave_category_id, 1) = lc.id
       LEFT JOIN attendance_records a ON e.user_id = a.user_id
+        AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       ${whereClause}
       GROUP BY e.user_id
       ORDER BY CAST(e.user_id AS INTEGER) ASC, e.user_id ASC
@@ -2042,8 +2146,12 @@ router.post('/employees/upload', async (req, res) => {
       return res.status(400).json({ success: false, error: 'No valid employee records found to import' });
     }
 
+    const activeOrgId = (req.body.org_id && String(req.body.org_id).trim().toUpperCase() !== 'ALL')
+      ? String(req.body.org_id).trim().toUpperCase()
+      : await resolveActiveOrgId(req);
+
     if (replaceExisting) {
-      await dbRun('DELETE FROM employees');
+      await dbRun(`DELETE FROM employees WHERE UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [activeOrgId]);
     }
 
     let insertedCount = 0;
@@ -2052,13 +2160,14 @@ router.post('/employees/upload', async (req, res) => {
       const sId = parseInt(emp.shift_id, 10) || 1;
       const activeVal = emp.is_active !== undefined ? (emp.is_active ? 1 : 0) : 1;
 
-      const empOrgId = emp.org_id || req.body.org_id || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+      const rawEmpOrg = emp.org_id ? String(emp.org_id).trim().toUpperCase() : '';
+      const empOrgId = (rawEmpOrg && rawEmpOrg !== 'ALL') ? rawEmpOrg : activeOrgId;
 
       await dbRun(`
         INSERT INTO employees (
           user_id, name, department, role, email, phone, shift_id,
-          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, card_no, user_group, org_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, card_no, user_group, org_id, synced_to_cloud, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
@@ -2080,6 +2189,7 @@ router.post('/employees/upload', async (req, res) => {
           card_no = COALESCE(excluded.card_no, employees.card_no),
           user_group = COALESCE(excluded.user_group, employees.user_group),
           org_id = COALESCE(excluded.org_id, employees.org_id),
+          synced_to_cloud = 0,
           updated_at = CURRENT_TIMESTAMP
       `, [
         emp.user_id,
@@ -2091,14 +2201,14 @@ router.post('/employees/upload', async (req, res) => {
         sId,
         emp.employee_service_id || null,
         emp.nic || null,
-        emp.title || null,
+        (emp.title && String(emp.title).trim() !== '-') ? emp.title : null,
         emp.first_name || null,
         emp.last_name || null,
         emp.gender || null,
         emp.birthday || null,
         emp.appointment_date || null,
         emp.employment_status || 'Permanent',
-        emp.order_by_id || null,
+        (emp.order_by_id && String(emp.order_by_id).trim() !== '-') ? emp.order_by_id : null,
         activeVal,
         emp.card_no || null,
         emp.user_group || null,
@@ -2112,12 +2222,8 @@ router.post('/employees/upload', async (req, res) => {
 
     if (syncToDevice && insertedCount > 0 && !config.isCloudDeploy) {
       try {
-        const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-        const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
-        const ip = ipSetting ? ipSetting.value : '192.168.10.15';
-        const localAddress = ifaceIpSetting ? ifaceIpSetting.value : null;
-
-        const client = new SpeedFaceClient(ip, 4370, 8000, localAddress);
+        const primary = await resolvePrimaryDeviceTarget(activeOrgId);
+        const client = new SpeedFaceClient(primary.ip, primary.port || 4370, 8000, primary.localAddress || null);
         const usersToSync = employeeList.filter(e => e.user_id).map(e => ({
           user_id: e.user_id,
           name: e.name || `Employee ${e.user_id}`,
@@ -2204,6 +2310,7 @@ router.get('/employees', async (req, res) => {
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       LEFT JOIN leave_categories lc ON COALESCE(e.leave_category_id, 1) = lc.id
       LEFT JOIN attendance_records a ON e.user_id = a.user_id
+        AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       ${whereClause}
       GROUP BY e.user_id
       ORDER BY CAST(e.user_id AS INTEGER) ASC, e.user_id ASC
@@ -2242,6 +2349,11 @@ router.get('/employees', async (req, res) => {
 router.get(['/employees/:id', '/v1/users/:id', '/users/:id', '/v1/users/:userId', '/employees/:userId'], async (req, res) => {
   try {
     const userId = req.params.userId || req.params.id;
+    const orgId = getRequestedOrgId(req);
+    const hasSpecificOrg = Boolean(orgId && orgId !== 'ALL');
+    const empParams = [userId];
+    const orgFilter = hasSpecificOrg ? ` AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?` : '';
+    if (hasSpecificOrg) empParams.push(orgId);
     const emp = await dbGet(`
       SELECT 
         e.*,
@@ -2260,9 +2372,9 @@ router.get(['/employees/:id', '/v1/users/:id', '/users/:id', '/v1/users/:userId'
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       LEFT JOIN leave_categories lc ON COALESCE(e.leave_category_id, 1) = lc.id
       LEFT JOIN attendance_records a ON e.user_id = a.user_id
-      WHERE e.user_id = ?
+      WHERE e.user_id = ?${orgFilter}
       GROUP BY e.user_id
-    `, [userId]);
+    `, empParams);
 
     if (!emp) {
       return res.status(404).json({ success: false, error: `Employee with User ID ${userId} not found` });
@@ -2314,32 +2426,37 @@ const handleEmployeeSave = async (req, res) => {
     const {
       name, department, role, email, phone, photo, shift_id, syncToDevice = true,
       employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active,
-      org_id, user_group
+      org_id, user_group, card_no
     } = req.body;
 
-    const employeeOrgId = org_id || req.headers['x-organization-id'] || (existing ? existing.org_id : 'DSOFFICE_LUNUGAMWEHERA');
+    const cleanBodyOrg = (org_id && String(org_id).trim().toUpperCase() !== 'ALL') ? String(org_id).trim().toUpperCase() : '';
+    const cleanHeaderOrg = (req.headers['x-organization-id'] && String(req.headers['x-organization-id']).trim().toUpperCase() !== 'ALL')
+      ? String(req.headers['x-organization-id']).trim().toUpperCase()
+      : '';
+    const employeeOrgId = cleanBodyOrg || (existing && existing.org_id ? String(existing.org_id).trim().toUpperCase() : '') || cleanHeaderOrg || await resolveActiveOrgId(req);
     const activeVal = is_active !== undefined ? (is_active ? 1 : 0) : (existing ? existing.is_active : 1);
     const leaveCatId = (req.body.leave_category_id ?? req.body.leaveCategoryId) !== undefined
       ? (parseInt(req.body.leave_category_id ?? req.body.leaveCategoryId, 10) || 1)
       : (existing ? existing.leave_category_id : 1);
 
     const finalName = name !== undefined ? name : (existing ? existing.name : '');
-    const finalDept = department !== undefined ? department : (existing ? existing.department : 'General');
-    const finalRole = role !== undefined ? role : (existing ? existing.role : 'Staff');
+    const finalDept = department !== undefined ? (String(department).trim() || 'General') : (existing ? existing.department : 'General');
+    const finalRole = role !== undefined ? (String(role).trim() || 'Staff') : (existing ? existing.role : 'Staff');
     const finalEmail = email !== undefined ? email : (existing ? existing.email : '');
     const finalPhone = phone !== undefined ? phone : (existing ? existing.phone : '');
     const finalShiftId = shift_id !== undefined ? (parseInt(shift_id, 10) || 1) : (existing ? existing.shift_id : 1);
     const finalServiceId = employee_service_id !== undefined ? (employee_service_id || null) : (existing ? existing.employee_service_id : null);
     const finalNic = nic !== undefined ? (nic || null) : (existing ? existing.nic : null);
-    const finalTitle = title !== undefined ? (title || null) : (existing ? existing.title : null);
+    const finalTitle = title !== undefined ? ((title && String(title).trim() !== '-') ? String(title).trim() : null) : (existing && existing.title !== '-' ? existing.title : null);
     const finalFirstName = first_name !== undefined ? (first_name || null) : (existing ? existing.first_name : null);
     const finalLastName = last_name !== undefined ? (last_name || null) : (existing ? existing.last_name : null);
     const finalGender = gender !== undefined ? (gender || null) : (existing ? existing.gender : null);
     const finalBirthday = birthday !== undefined ? (birthday || null) : (existing ? existing.birthday : null);
     const finalAppointmentDate = appointment_date !== undefined ? (appointment_date || null) : (existing ? existing.appointment_date : null);
     const finalEmploymentStatus = employment_status !== undefined ? (employment_status || null) : (existing ? existing.employment_status : 'Active');
-    const finalOrderById = order_by_id !== undefined ? (order_by_id || null) : (existing ? existing.order_by_id : null);
+    const finalOrderById = order_by_id !== undefined ? ((order_by_id && String(order_by_id).trim() !== '-') ? String(order_by_id).trim() : null) : (existing && existing.order_by_id !== '-' ? existing.order_by_id : null);
     const finalUserGroup = user_group !== undefined ? (user_group || null) : (existing ? existing.user_group : null);
+    const finalCardNo = card_no !== undefined ? (card_no || null) : (existing ? existing.card_no : null);
 
     let photoPath = null;
     let photoBuffer = null;
@@ -2368,8 +2485,8 @@ const handleEmployeeSave = async (req, res) => {
       await dbRun(`
         INSERT INTO employees (
           user_id, name, department, role, email, phone, photo, shift_id,
-          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, org_id, synced_to_cloud, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, card_no, org_id, synced_to_cloud, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
@@ -2391,17 +2508,18 @@ const handleEmployeeSave = async (req, res) => {
           is_active = excluded.is_active,
           leave_category_id = excluded.leave_category_id,
           user_group = excluded.user_group,
+          card_no = excluded.card_no,
           org_id = excluded.org_id,
           synced_to_cloud = 0,
           updated_at = CURRENT_TIMESTAMP
       `, [user_id, finalName, finalDept, finalRole, finalEmail, finalPhone, photoPath, finalShiftId,
-          finalServiceId, finalNic, finalTitle, finalFirstName, finalLastName, finalGender, finalBirthday, finalAppointmentDate, finalEmploymentStatus, finalOrderById, activeVal, leaveCatId, finalUserGroup, employeeOrgId]);
+          finalServiceId, finalNic, finalTitle, finalFirstName, finalLastName, finalGender, finalBirthday, finalAppointmentDate, finalEmploymentStatus, finalOrderById, activeVal, leaveCatId, finalUserGroup, finalCardNo, employeeOrgId]);
     } else {
       await dbRun(`
         INSERT INTO employees (
           user_id, name, department, role, email, phone, shift_id,
-          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, org_id, synced_to_cloud, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+          employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, card_no, org_id, synced_to_cloud, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
@@ -2422,11 +2540,12 @@ const handleEmployeeSave = async (req, res) => {
           is_active = excluded.is_active,
           leave_category_id = excluded.leave_category_id,
           user_group = excluded.user_group,
+          card_no = excluded.card_no,
           org_id = excluded.org_id,
           synced_to_cloud = 0,
           updated_at = CURRENT_TIMESTAMP
       `, [user_id, finalName, finalDept, finalRole, finalEmail, finalPhone, finalShiftId,
-          finalServiceId, finalNic, finalTitle, finalFirstName, finalLastName, finalGender, finalBirthday, finalAppointmentDate, finalEmploymentStatus, finalOrderById, activeVal, leaveCatId, finalUserGroup, employeeOrgId]);
+          finalServiceId, finalNic, finalTitle, finalFirstName, finalLastName, finalGender, finalBirthday, finalAppointmentDate, finalEmploymentStatus, finalOrderById, activeVal, leaveCatId, finalUserGroup, finalCardNo, employeeOrgId]);
     }
 
     // Initialize/update employee leave balances for the assigned leave category
@@ -2456,8 +2575,9 @@ const handleEmployeeSave = async (req, res) => {
 
     if (syncToDevice && !config.isCloudDeploy) {
       try {
-        const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-        const ip = ipSetting ? ipSetting.value : '192.168.10.15';
+        const primary = await resolvePrimaryDeviceTarget(employeeOrgId);
+        const ip = primary.ip;
+        const port = primary.port || 4370;
 
         // Query user_sn from attendance_records to pass direct UID
         let userUid = null;
@@ -2468,7 +2588,7 @@ const handleEmployeeSave = async (req, res) => {
           userUid = parseInt(user_id, 10);
         }
 
-        const client = new SpeedFaceClient(ip, 4370, 6000);
+        const client = new SpeedFaceClient(ip, port, 6000, primary.localAddress || null);
         await client.setUser({
           userId: user_id,
           name: finalName || '',
@@ -2529,7 +2649,7 @@ router.delete(['/employees/:id', '/v1/users/:id', '/users/:id'], async (req, res
     const deleteAttendance = req.body?.deleteAttendance === true || req.query?.deleteAttendance === 'true';
 
     // 1. Verify employee exists in database
-    const emp = await dbGet(`SELECT user_id, name, employee_service_id, department, role FROM employees WHERE user_id = ?`, [userId]);
+    const emp = await dbGet(`SELECT user_id, name, employee_service_id, department, role, org_id FROM employees WHERE user_id = ?`, [userId]);
     if (!emp) {
       return res.status(404).json({ success: false, error: `Employee with User ID ${userId} not found` });
     }
@@ -2545,7 +2665,7 @@ router.delete(['/employees/:id', '/v1/users/:id', '/users/:id'], async (req, res
     await dbRun(`DELETE FROM employees WHERE user_id = ?`, [userId]);
 
     // 3b. Delete from Cloud Firestore (employee profile + optional cloud attendance records)
-    const orgId = req.headers['x-organization-id'] || req.body?.orgId || null;
+    const orgId = emp.org_id || req.body?.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req);
     firebaseService.deleteEmployeeFromCloud(userId, orgId, deleteAttendance).catch(e => {
       console.warn(`[FIREBASE] Background delete employee ${userId} notice:`, e.message);
     });
@@ -2557,12 +2677,8 @@ router.delete(['/employees/:id', '/v1/users/:id', '/users/:id'], async (req, res
     if (deleteFromDevice && !config.isCloudDeploy) {
       // Direct TCP command
       try {
-        const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-        const portSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_port'`);
-        const ip = ipSetting ? ipSetting.value : '192.168.10.15';
-        const port = portSetting ? parseInt(portSetting.value, 10) : 4370;
-
-        const client = new SpeedFaceClient(ip, port, 5000);
+        const primary = await resolvePrimaryDeviceTarget(orgId);
+        const client = new SpeedFaceClient(primary.ip, primary.port || 4370, 5000, primary.localAddress || null);
         await client.deleteUser(userId);
         deviceDeleted = true;
       } catch (dErr) {
@@ -2753,11 +2869,26 @@ router.post('/shifts', async (req, res) => {
       enable_short_leave = 1,
       enable_half_day_calc = 1,
       enable_overtime = 1,
+      rule_priority = 'morning_grace,short_leave,half_day,overtime',
       work_days = '1,2,3,4,5', 
       color = '#2563eb', 
       is_default = 0,
       org_id
     } = req.body;
+
+    const ALLOWED_RULE_KEYS = ['morning_grace', 'short_leave', 'half_day', 'overtime'];
+    const normalizeRulePriority = (raw) => {
+      const list = Array.isArray(raw) ? raw : String(raw || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+      const out = [];
+      for (const k of list) {
+        if (ALLOWED_RULE_KEYS.includes(k) && !out.includes(k)) out.push(k);
+      }
+      for (const k of ALLOWED_RULE_KEYS) {
+        if (!out.includes(k)) out.push(k);
+      }
+      return out.join(',');
+    };
+    const cleanRulePriority = normalizeRulePriority(rule_priority);
 
     if (!name || !start_time || !end_time) {
       return res.status(400).json({ success: false, error: 'Shift name, start time, and end time are required' });
@@ -2775,10 +2906,10 @@ router.post('/shifts', async (req, res) => {
         half_day_hours, late_half_day_hours, full_day_hours, 
         monthly_short_leaves, morning_short_leave_start, morning_short_leave_end, evening_short_leave_start, evening_short_leave_end, disallow_grace_and_short_leave_same_day,
         ot_min_mins, ot_step_mins,
-        enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime,
+        enable_morning_grace, enable_short_leave, enable_half_day_calc, enable_overtime, rule_priority,
         work_days, color, is_default, org_id, sync_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
     `, [
       name.trim(), 
       start_time.trim(), 
@@ -2801,6 +2932,7 @@ router.post('/shifts', async (req, res) => {
       enable_short_leave !== undefined ? (enable_short_leave ? 1 : 0) : 1,
       enable_half_day_calc !== undefined ? (enable_half_day_calc ? 1 : 0) : 1,
       enable_overtime !== undefined ? (enable_overtime ? 1 : 0) : 1,
+      cleanRulePriority,
       work_days.trim(), 
       color || '#2563eb', 
       is_default ? 1 : 0,
@@ -2846,11 +2978,26 @@ router.put('/shifts/:id', async (req, res) => {
       enable_short_leave,
       enable_half_day_calc,
       enable_overtime,
+      rule_priority,
       work_days, 
       color, 
       is_default,
       org_id
     } = req.body;
+
+    const ALLOWED_RULE_KEYS = ['morning_grace', 'short_leave', 'half_day', 'overtime'];
+    const normalizeRulePriority = (raw) => {
+      const list = Array.isArray(raw) ? raw : String(raw || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+      const out = [];
+      for (const k of list) {
+        if (ALLOWED_RULE_KEYS.includes(k) && !out.includes(k)) out.push(k);
+      }
+      for (const k of ALLOWED_RULE_KEYS) {
+        if (!out.includes(k)) out.push(k);
+      }
+      return out.join(',');
+    };
+    const cleanRulePriority = rule_priority !== undefined ? normalizeRulePriority(rule_priority) : null;
 
     const existingShift = await dbGet(`SELECT * FROM working_shifts WHERE id = ?`, [shiftId]);
     if (!existingShift) {
@@ -2886,6 +3033,7 @@ router.put('/shifts/:id', async (req, res) => {
         enable_short_leave = COALESCE(?, enable_short_leave),
         enable_half_day_calc = COALESCE(?, enable_half_day_calc),
         enable_overtime = COALESCE(?, enable_overtime),
+        rule_priority = COALESCE(?, rule_priority),
         work_days = COALESCE(?, work_days),
         color = COALESCE(?, color),
         is_default = COALESCE(?, is_default),
@@ -2915,6 +3063,7 @@ router.put('/shifts/:id', async (req, res) => {
       enable_short_leave !== undefined ? (enable_short_leave ? 1 : 0) : null,
       enable_half_day_calc !== undefined ? (enable_half_day_calc ? 1 : 0) : null,
       enable_overtime !== undefined ? (enable_overtime ? 1 : 0) : null,
+      cleanRulePriority,
       work_days ? work_days.trim() : null,
       color || null,
       is_default !== undefined ? (is_default ? 1 : 0) : null,
@@ -3299,17 +3448,20 @@ router.post('/employees/sync-all', async (req, res) => {
       });
     }
 
-    const ipSetting = await dbGet(`SELECT value FROM settings WHERE key = 'device_ip'`);
-    const ip = ipSetting ? ipSetting.value : '192.168.10.15';
-    const ifaceIpSetting = await dbGet(`SELECT value FROM settings WHERE key = 'network_interface_ip'`);
-    const localAddress = ifaceIpSetting ? ifaceIpSetting.value : null;
+    const reqOrgId = (req.body?.orgId && String(req.body.orgId).trim().toUpperCase() !== 'ALL')
+      ? String(req.body.orgId).trim().toUpperCase()
+      : await resolveActiveOrgId(req);
+    const primary = await resolvePrimaryDeviceTarget(reqOrgId);
 
-    const employees = await dbAll(`SELECT * FROM employees WHERE name IS NOT NULL AND name != ''`);
+    const employees = await dbAll(
+      `SELECT * FROM employees WHERE UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ? AND name IS NOT NULL AND name != ''`,
+      [reqOrgId]
+    );
     if (!employees || employees.length === 0) {
       return res.json({ success: true, count: 0, message: 'No employee names configured yet to sync' });
     }
 
-    const client = new SpeedFaceClient(ip, 4370, 10000, localAddress);
+    const client = new SpeedFaceClient(primary.ip, primary.port || 4370, 10000, primary.localAddress || null);
     const result = await client.setUsersBatch(employees);
 
     res.json({
@@ -3397,13 +3549,51 @@ router.post('/network-interfaces/test', async (req, res) => {
   }
 });
 
-// 10. Settings management
+// 10. Settings management (partition-scoped for organization/device/sync settings)
 router.get('/settings', async (req, res) => {
   try {
+    const orgId = await resolveActiveOrgId(req);
     const rows = await dbAll(`SELECT key, value FROM settings`);
-    const settings = {};
-    rows.forEach(r => { settings[r.key] = r.value; });
-    res.json({ success: true, settings });
+    const globalSettings = {};
+    rows.forEach(r => { globalSettings[r.key] = r.value; });
+
+    if (orgId && orgId !== 'ALL') {
+      const partSettings = await getPartitionSettingsMap(orgId);
+      const partRow = await getPartitionById(orgId).catch(() => null);
+
+      // Start from non-org global settings (network interface, etc.) and layer ONLY this partition's settings
+      const settings = {};
+      for (const [k, v] of Object.entries(globalSettings)) {
+        if (!PARTITION_SETTING_KEYS.includes(k)) {
+          settings[k] = v;
+        }
+      }
+
+      // Clean per-partition defaults (never leak another partition's letterhead/address/phone/logo!)
+      const defaultOrgName = (partRow && partRow.org_name) ? partRow.org_name : orgId.replace(/_/g, ' ');
+      settings.firestore_org_id = orgId;
+      settings.firestore_org_name = partSettings.firestore_org_name || partSettings.org_name || defaultOrgName;
+      settings.org_name = partSettings.org_name || partSettings.firestore_org_name || defaultOrgName;
+      settings.org_subtitle = partSettings.org_subtitle || '';
+      settings.org_address = partSettings.org_address || '';
+      settings.org_phone = partSettings.org_phone || '';
+      settings.org_email = partSettings.org_email || '';
+      settings.org_website = partSettings.org_website || '';
+      settings.org_footer = partSettings.org_footer || 'SpeedFace-V5L Automated Biometric Attendance & Payroll System';
+      settings.org_logo = partSettings.org_logo || '';
+      settings.device_ip = partSettings.device_ip || '192.168.10.15';
+      settings.device_port = partSettings.device_port || '4370';
+      settings.auto_sync_interval = partSettings.auto_sync_interval || '60';
+      settings.auto_sync_enabled = partSettings.auto_sync_enabled !== undefined ? partSettings.auto_sync_enabled : 'true';
+      settings.firestore_enabled = partSettings.firestore_enabled !== undefined ? partSettings.firestore_enabled : (globalSettings.firestore_enabled || '1');
+      settings.firestore_auto_sync = partSettings.firestore_auto_sync !== undefined ? partSettings.firestore_auto_sync : (globalSettings.firestore_auto_sync || '1');
+      settings.firestore_sync_interval = partSettings.firestore_sync_interval || globalSettings.firestore_sync_interval || '60';
+      settings.session_idle_timeout_mins = partSettings.session_idle_timeout_mins !== undefined ? partSettings.session_idle_timeout_mins : '5';
+
+      return res.json({ success: true, orgId, settings });
+    }
+
+    res.json({ success: true, orgId, settings: globalSettings });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3412,15 +3602,47 @@ router.get('/settings', async (req, res) => {
 router.post('/settings', async (req, res) => {
   try {
     const body = req.body || {};
-    const settingKeys = [
+    const orgId = await resolveActiveOrgId(req);
+    const hasSpecificOrg = Boolean(orgId && orgId !== 'ALL');
+
+    const globalOnlyKeys = ['network_interface', 'network_interface_ip'];
+    const partitionScopedKeys = [
       'device_ip', 'device_port', 'auto_sync_interval', 'auto_sync_enabled',
-      'network_interface', 'network_interface_ip',
-      'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer', 'org_logo', 'session_idle_timeout_mins'
+      'org_name', 'org_subtitle', 'org_address', 'org_phone', 'org_email', 'org_website', 'org_footer', 'org_logo',
+      'session_idle_timeout_mins', 'firestore_org_name', 'firestore_enabled', 'firestore_auto_sync', 'firestore_sync_interval'
     ];
 
-    for (const key of settingKeys) {
+    for (const key of globalOnlyKeys) {
       if (body[key] !== undefined) {
         await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, [key, String(body[key]).trim()]);
+      }
+    }
+
+    const partUpdates = {};
+    for (const key of partitionScopedKeys) {
+      if (body[key] !== undefined) {
+        partUpdates[key] = String(body[key]).trim();
+      }
+    }
+    if (partUpdates.org_name && !partUpdates.firestore_org_name) {
+      partUpdates.firestore_org_name = partUpdates.org_name;
+    }
+
+    if (hasSpecificOrg && Object.keys(partUpdates).length > 0) {
+      await upsertPartitionSettings(orgId, partUpdates);
+      if (partUpdates.org_name) {
+        await savePartition({ org_id: orgId, org_name: partUpdates.org_name }).catch(() => {});
+      }
+      // Mirror to legacy settings table only if this orgId is currently the server's active org
+      const activeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+      if (!activeRow || String(activeRow.value || '').trim().toUpperCase() === orgId) {
+        for (const [k, v] of Object.entries(partUpdates)) {
+          await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, [k, v]);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(partUpdates)) {
+        await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, [k, v]);
       }
     }
 
@@ -3432,24 +3654,28 @@ router.post('/settings', async (req, res) => {
       }
     }
 
+    const partSettings = hasSpecificOrg ? await getPartitionSettingsMap(orgId) : {};
     const rows = await dbAll(`SELECT key, value FROM settings`);
     const settings = {};
     rows.forEach(r => { settings[r.key] = r.value; });
+    Object.assign(settings, partSettings);
 
     // Trigger instant check on newly saved interface & IP in background
     setTimeout(() => {
       checkDeviceHealth(settings.device_ip, settings.device_port, settings.network_interface_ip).catch(() => {});
     }, 100);
 
-    // Push updated system settings to Cloud Firestore to replace cloud setting data
+    // Push updated partition settings to Cloud Firestore strictly for this orgId
     let cloudSync = null;
-    try {
-      cloudSync = await firebaseService.syncSettings({ direction: 'upload' });
-    } catch (cloudErr) {
-      logger.warn('SETTINGS_CLOUD_SYNC', `Failed to push settings to cloud: ${cloudErr.message}`);
+    if (hasSpecificOrg && Object.keys(partUpdates).length > 0) {
+      try {
+        cloudSync = await firebaseService.syncSettings({ orgId, direction: 'upload' });
+      } catch (cloudErr) {
+        logger.warn('SETTINGS_CLOUD_SYNC', `Failed to push settings to cloud: ${cloudErr.message}`);
+      }
     }
 
-    res.json({ success: true, message: 'Settings saved successfully', settings, cloudSync });
+    res.json({ success: true, orgId, message: 'Settings saved successfully', settings, cloudSync });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3671,6 +3897,13 @@ router.get(['/v1/users', '/users'], async (req, res) => {
     const conditions = [];
     const params = [];
 
+    // Filter by organization partition
+    const reqOrgId = getRequestedOrgId(req);
+    if (reqOrgId && reqOrgId !== 'ALL') {
+      conditions.push(`UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`);
+      params.push(reqOrgId);
+    }
+
     // Filter by status
     const status = (req.query.status || 'all').toLowerCase();
     if (status === 'active') {
@@ -3841,10 +4074,11 @@ router.get([
 // FIREBASE FIRESTORE CLOUD SYNC & MULTI-ORGANIZATION ROUTES
 // ============================================================================
 
-// 1. Get Firebase Status & Stats
+// 1. Get Firebase Status & Stats (scoped to requested orgId)
 router.get('/firebase/status', async (req, res) => {
   try {
-    const status = await firebaseService.getStatus();
+    const orgId = getRequestedOrgId(req);
+    const status = await firebaseService.getStatus(orgId);
     res.json({ success: true, status });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -3903,12 +4137,22 @@ router.post('/firebase/pair-organization', async (req, res) => {
   }
 });
 
-// 5. Trigger Immediate Attendance Sync
+// 5. Trigger Immediate Attendance Sync (honors partition's configured date range or optional override)
 router.post('/firebase/sync-now', async (req, res) => {
   try {
-    const limit = req.body?.limit ? parseInt(req.body.limit, 10) : 500;
-    const force = req.body?.force === true;
-    const result = await firebaseService.syncPendingAttendance({ limit, force });
+    const body = req.body || {};
+    const limit = body.limit ? parseInt(body.limit, 10) : 500;
+    const force = body.force === true;
+    const orgId = getRequestedOrgId(req);
+    const result = await firebaseService.syncPendingAttendance({
+      limit,
+      force,
+      orgId: (orgId && orgId !== 'ALL') ? orgId : undefined,
+      startDate: body.startDate || undefined,
+      endDate: body.endDate || undefined,
+      daysBack: body.daysBack !== undefined ? body.daysBack : undefined,
+      syncRangeMode: body.syncRangeMode || undefined
+    });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -3919,18 +4163,25 @@ router.post('/firebase/sync-now', async (req, res) => {
 router.post('/firebase/sync-employees', async (req, res) => {
   try {
     const forceAll = req.body?.forceAll === true;
-    const result = await firebaseService.syncEmployees({ forceAll });
+    const orgId = getRequestedOrgId(req);
+    const result = await firebaseService.syncEmployees({ forceAll, orgId: (orgId && orgId !== 'ALL') ? orgId : undefined });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 7. Reset Cloud Sync Status (Allows re-uploading all records to configured Organization partition)
+// 7. Reset Cloud Sync Status (Allows re-uploading records strictly for the active Organization partition & date range)
 router.post('/firebase/reset-sync', async (req, res) => {
   try {
-    const scope = req.body?.scope || 'all';
-    const result = await firebaseService.resetCloudSync(scope);
+    const body = req.body || {};
+    const scope = body.scope || 'all';
+    const orgId = getRequestedOrgId(req);
+    const result = await firebaseService.resetCloudSync(scope, orgId, {
+      allHistory: body.allHistory === true,
+      startDate: body.startDate || undefined,
+      endDate: body.endDate || undefined
+    });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -3941,11 +4192,13 @@ router.post('/firebase/reset-sync', async (req, res) => {
 router.post('/firebase/two-way-sync', async (req, res) => {
   try {
     const { startDate, endDate, direction, orgId, scope } = req.body || {};
+    const resolvedOrgId = orgId || getRequestedOrgId(req) || undefined;
     if (scope === 'all') {
       const result = await firebaseService.syncAllCloudFirst({
         startDate,
         endDate,
-        orgId,
+        orgId: (resolvedOrgId && resolvedOrgId !== 'ALL') ? resolvedOrgId : undefined,
+        direction: direction || 'two_way',
         force: true,
         reason: 'MANUAL_TWO_WAY_FULL'
       });
@@ -3955,7 +4208,7 @@ router.post('/firebase/two-way-sync', async (req, res) => {
       startDate,
       endDate,
       direction: direction || 'two_way',
-      orgId
+      orgId: (resolvedOrgId && resolvedOrgId !== 'ALL') ? resolvedOrgId : undefined
     });
     res.json(result);
   } catch (err) {
@@ -3963,15 +4216,18 @@ router.post('/firebase/two-way-sync', async (req, res) => {
   }
 });
 
-// 8d. Master Cloud-First Bidirectional Synchronization (Settings, Users, Metadata, Attendance)
+// 8d. Master Cloud-First Synchronization (honors direction / forceDirection: 'download' | 'upload' | 'two_way')
 router.post('/firebase/sync-all', async (req, res) => {
   try {
-    const { orgId, daysBack, startDate, endDate, force, reason } = req.body || {};
+    const { orgId, daysBack, startDate, endDate, force, reason, direction, forceDirection } = req.body || {};
+    const resolvedOrgId = orgId || getRequestedOrgId(req) || undefined;
+    const resolvedDirection = direction || forceDirection || 'two_way';
     const result = await firebaseService.syncAllCloudFirst({
-      orgId,
+      orgId: (resolvedOrgId && resolvedOrgId !== 'ALL') ? resolvedOrgId : undefined,
       daysBack,
       startDate,
       endDate,
+      direction: resolvedDirection,
       force: force !== undefined ? Boolean(force) : true,
       reason: reason || 'MANUAL_UI'
     });
@@ -4043,7 +4299,8 @@ router.post('/firebase/restore-from-cloud', async (req, res) => {
 // 8d. Get Cloud vs Local Diff Summary & Writes Saved
 router.get('/firebase/diff-summary', async (req, res) => {
   try {
-    const status = await firebaseService.getStatus();
+    const orgId = getRequestedOrgId(req);
+    const status = await firebaseService.getStatus(orgId);
     res.json({
       success: true,
       orgId: status.orgId,
@@ -4138,10 +4395,25 @@ router.post('/auth/login', async (req, res) => {
           });
         }
 
-        // Save under organizations/{orgId}/system_users in Firestore
-        firebaseService.saveSystemUserToCloud(existingUser).catch(() => {});
+        // Resolve true organization display name for cleanInputOrg (never leak previous org's settings!)
+        let fbOrgName = cleanInputOrg.replace(/_/g, ' ');
+        try {
+          const partRow = await getPartitionById(cleanInputOrg);
+          const partSettings = await getPartitionSettingsMap(cleanInputOrg, ['org_name', 'firestore_org_name']);
+          if (partSettings.org_name || partSettings.firestore_org_name) {
+            fbOrgName = partSettings.org_name || partSettings.firestore_org_name;
+          } else if (partRow && partRow.org_name) {
+            fbOrgName = partRow.org_name;
+          } else {
+            const cloudMeta = await firebaseService.fetchOrganizationMetadataFromCloud(cleanInputOrg).catch(() => null);
+            if (cloudMeta && cloudMeta.orgName) {
+              fbOrgName = cloudMeta.orgName;
+            }
+          }
+          await savePartition({ org_id: cleanInputOrg, org_name: fbOrgName }).catch(() => {});
+        } catch (e) {}
 
-        const token = Buffer.from(JSON.stringify({ uid: existingUser.uid, role: existingUser.role, orgId: trimmedOrgId, time: Date.now() })).toString('base64');
+        const token = Buffer.from(JSON.stringify({ uid: existingUser.uid, role: existingUser.role, orgId: cleanInputOrg, time: Date.now() })).toString('base64');
         return res.json({
           success: true,
           authType: 'FIREBASE_AUTH',
@@ -4152,7 +4424,8 @@ router.post('/auth/login', async (req, res) => {
             username: existingUser.username,
             displayName: existingUser.display_name,
             role: existingUser.role, // role determined from system user data
-            orgId: trimmedOrgId
+            orgId: cleanInputOrg,
+            orgName: fbOrgName
           }
         });
       } else {
@@ -4209,16 +4482,26 @@ router.post('/auth/login', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Invalid username or password' });
     }
 
-    // Automatically sync system user data and role to Firestore collection organizations/{orgId}/system_users
-    firebaseService.saveSystemUserToCloud({
-      ...user,
-      org_id: trimmedOrgId
-    }).catch(() => {});
+    // Never upload local user or previous location data to Firestore on login!
+    // Resolve the true display name for the logged-in partition (read-only lookup).
+    let activeOrgName = cleanInputOrg.replace(/_/g, ' ');
+    try {
+      const partRow = await getPartitionById(cleanInputOrg);
+      const partSettings = await getPartitionSettingsMap(cleanInputOrg, ['org_name', 'firestore_org_name']);
+      if (partSettings.org_name || partSettings.firestore_org_name) {
+        activeOrgName = partSettings.org_name || partSettings.firestore_org_name;
+      } else if (partRow && partRow.org_name) {
+        activeOrgName = partRow.org_name;
+      } else {
+        const cloudMeta = await firebaseService.fetchOrganizationMetadataFromCloud(cleanInputOrg).catch(() => null);
+        if (cloudMeta && cloudMeta.orgName) {
+          activeOrgName = cloudMeta.orgName;
+        }
+      }
+      await savePartition({ org_id: cleanInputOrg, org_name: activeOrgName }).catch(() => {});
+    } catch (e) {}
 
-    const orgNameSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_name'`);
-    const activeOrgName = orgNameSetting ? orgNameSetting.value : trimmedOrgId;
-
-    const token = Buffer.from(JSON.stringify({ uid: user.uid, role: user.role, orgId: trimmedOrgId, time: Date.now() })).toString('base64');
+    const token = Buffer.from(JSON.stringify({ uid: user.uid, role: user.role, orgId: cleanInputOrg, time: Date.now() })).toString('base64');
 
     return res.json({
       success: true,
@@ -4230,7 +4513,7 @@ router.post('/auth/login', async (req, res) => {
         username: user.username,
         displayName: user.display_name,
         role: user.role, // role is retrieved from database record, never selected at login window
-        orgId: trimmedOrgId,
+        orgId: cleanInputOrg,
         orgName: activeOrgName
       }
     });
@@ -4262,7 +4545,12 @@ router.get('/auth/me', async (req, res) => {
     }
 
     const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
-    const orgNameSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_name'`);
+    const resolvedOrgId = (user.role === 'super_admin'
+      ? (payload.orgId || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA'))
+      : (user.org_id || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA'))).trim().toUpperCase();
+    const partRow = await getPartitionById(resolvedOrgId).catch(() => null);
+    const partSettings = await getPartitionSettingsMap(resolvedOrgId, ['org_name', 'firestore_org_name']).catch(() => ({}));
+    const resolvedOrgName = partSettings.org_name || partSettings.firestore_org_name || partRow?.org_name || resolvedOrgId;
 
     res.json({
       success: true,
@@ -4272,8 +4560,8 @@ router.get('/auth/me', async (req, res) => {
         username: user.username,
         displayName: user.display_name,
         role: user.role,
-        orgId: user.org_id || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA'),
-        orgName: orgNameSetting ? orgNameSetting.value : user.org_id
+        orgId: resolvedOrgId,
+        orgName: resolvedOrgName
       }
     });
   } catch (err) {
@@ -5346,54 +5634,74 @@ router.post('/partition/switch', async (req, res) => {
     if (!orgId) return res.status(400).json({ success: false, error: 'Partition orgId required' });
     const cleanOrgId = String(orgId).trim().toUpperCase();
 
-    const { getPartitionById, savePartition, dbRun, dbGet } = require('./db');
-    let partition = await getPartitionById(cleanOrgId);
+    const { getPartitionById: getPart, savePartition: savePart, dbRun } = require('./db');
+    let partition = await getPart(cleanOrgId);
     if (!partition && cleanOrgId !== 'ALL') {
-      await savePartition({ org_id: cleanOrgId, org_name: cleanOrgId.replace(/_/g, ' ') });
-      partition = await getPartitionById(cleanOrgId);
+      let initialName = cleanOrgId.replace(/_/g, ' ');
+      if (firebaseService && typeof firebaseService.fetchOrganizationMetadataFromCloud === 'function') {
+        const meta = await firebaseService.fetchOrganizationMetadataFromCloud(cleanOrgId).catch(() => null);
+        if (meta && meta.orgName) initialName = meta.orgName;
+      }
+      await savePart({ org_id: cleanOrgId, org_name: initialName });
+      partition = await getPart(cleanOrgId);
     }
 
-    // Update SQLite settings for active partition
+    // Update SQLite active partition pointer (do NOT overwrite target partition's cloud data!)
     if (cleanOrgId !== 'ALL') {
       await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_org_id', ?)`, [cleanOrgId]);
       await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('cloud_org_id', ?)`, [cleanOrgId]);
       if (partition?.org_name) {
         await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_org_name', ?)`, [partition.org_name]);
-        await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('org_name', ?)`, [partition.org_name]);
       }
     }
 
-    // Switch Firebase real-time listeners and active orgId
+    // Switch Firebase real-time listeners and pull ONLY target partition's cloud data (STRICTLY DOWNLOAD-ONLY: 0 uploads!)
     let autoSynced = false;
     let syncedCount = 0;
+    let syncedEmployees = 0;
     if (firebaseService) {
       await firebaseService.switchActivePartition(cleanOrgId);
 
-      // If local SQLite has 0 records for this partition, attempt cloud pull
       if (cleanOrgId !== 'ALL') {
-        const empRow = await dbGet(`SELECT COUNT(*) as count FROM employees WHERE org_id = ?`, [cleanOrgId]);
-        if (!empRow || empRow.count === 0) {
-          try {
-            if (typeof firebaseService.syncAllCloudFirst === 'function') {
-              const pullRes = await firebaseService.syncAllCloudFirst({ orgId: cleanOrgId });
+        try {
+          if (typeof firebaseService.syncAllCloudFirst === 'function') {
+            const pullRes = await firebaseService.syncAllCloudFirst({
+              orgId: cleanOrgId,
+              direction: 'download',
+              reason: 'PARTITION_SWITCH',
+              daysBack: 30,
+              force: true
+            });
+            if (pullRes && pullRes.success) {
               autoSynced = true;
-              syncedCount = pullRes?.syncedAttendance || 0;
+              syncedCount = pullRes.syncedAttendance || pullRes.summary?.attendance?.newInserted || 0;
+              syncedEmployees = pullRes.syncedEmployees || pullRes.summary?.employees?.downloaded || 0;
             }
-            autoSynced = true;
-            syncedCount = pullRes?.syncedAttendance || 0;
-          } catch (syncErr) {
-            console.warn('[PARTITION] Auto-sync notice:', syncErr.message);
           }
+        } catch (syncErr) {
+          console.warn('[PARTITION] Download-only partition pull notice:', syncErr.message);
         }
       }
+    }
+
+    // Re-read partition & its partition-scoped settings after download so response has latest cloud metadata
+    partition = cleanOrgId !== 'ALL' ? await getPart(cleanOrgId) : null;
+    const partSettings = cleanOrgId !== 'ALL' ? await getPartitionSettingsMap(cleanOrgId) : {};
+    const resolvedOrgName = partSettings.org_name || partSettings.firestore_org_name || partition?.org_name || cleanOrgId;
+
+    if (cleanOrgId !== 'ALL' && resolvedOrgName) {
+      await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('firestore_org_name', ?)`, [resolvedOrgName]);
+      await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('org_name', ?)`, [resolvedOrgName]);
     }
 
     res.json({
       success: true,
       orgId: cleanOrgId,
-      orgName: partition?.org_name || cleanOrgId,
+      orgName: resolvedOrgName,
+      settings: partSettings,
       autoSynced,
-      syncedCount
+      syncedCount,
+      syncedEmployees
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

@@ -5,6 +5,61 @@ const { COMMANDS, REQUEST_DATA, MAX_CHUNK } = require('node-zklib/constants');
 const { createTCPHeader, decodeTCPHeader, checkNotEventTCP } = require('node-zklib/utils');
 const { getVerifyModeName, getPunchStateName } = require('./db');
 
+// Per-IP TCP serialization lock so two requests never collide on a single-session ZKTeco device
+const _deviceLocks = new Map();
+const _activeDeviceIps = new Set();
+const _lastReleaseTimes = new Map();
+const DEVICE_COOLDOWN_MS = 180;
+
+function isDeviceBusy(ip) {
+  return _activeDeviceIps.has(String(ip || '').trim());
+}
+
+async function withDeviceLock(ip, fn) {
+  const key = String(ip || '').trim();
+  const prev = _deviceLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const tail = prev.then(() => current);
+  _deviceLocks.set(key, tail);
+
+  await prev;
+  _activeDeviceIps.add(key);
+
+  // Respect brief TCP settle gap after previous disconnect so ZKTeco firmware finishes closing session
+  const lastDone = _lastReleaseTimes.get(key) || 0;
+  const waitMs = DEVICE_COOLDOWN_MS - (Date.now() - lastDone);
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+
+  try {
+    return await fn();
+  } finally {
+    _lastReleaseTimes.set(key, Date.now());
+    _activeDeviceIps.delete(key);
+    release();
+    if (_deviceLocks.get(key) === tail) {
+      _deviceLocks.delete(key);
+    }
+  }
+}
+
+async function safeDisconnect(zk) {
+  if (!zk) return;
+  try {
+    await Promise.race([
+      zk.disconnect(),
+      new Promise((r) => setTimeout(r, 1000))
+    ]);
+  } catch (e) {}
+  try {
+    if (zk.zklibTcp && zk.zklibTcp.socket && !zk.zklibTcp.socket.destroyed) {
+      zk.zklibTcp.socket.destroy();
+    }
+  } catch (e) {}
+}
+
 /**
  * Returns all active, non-internal IPv4 addresses assigned to this machine.
  */
@@ -46,6 +101,11 @@ function decodeZKTime(time) {
   time = Math.floor((time - (month - 1)) / 12);
   const year = time + 2000;
 
+  // Validate real calendar date (reject impossible dates like June 31 or Feb 30)
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const maxDayInMonth = new Date(year, month, 0).getDate();
+  if (day > maxDayInMonth) return null;
+
   // Format as YYYY-MM-DD HH:mm:ss
   const yyyy = String(year);
   const mm = String(month).padStart(2, '0');
@@ -55,6 +115,79 @@ function decodeZKTime(time) {
   const ss = String(second).padStart(2, '0');
 
   return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
+}
+
+/**
+ * Auto-detects the attendance log record byte stride (40-byte standard ZKTeco vs 49-byte SpeedFace-V5L).
+ */
+function detectAttendanceRecordSize(buf, expectedLogCount = 0) {
+  const candidates = [40, 49];
+
+  // 1. Exact match against device-reported log count
+  if (expectedLogCount > 0) {
+    for (const stride of candidates) {
+      if (buf.length === expectedLogCount * stride) {
+        return stride;
+      }
+    }
+  }
+
+  // 2. Score each candidate stride on sample records from start and end of buffer
+  const maxYear = new Date().getFullYear() + 1;
+  let bestStride = 49;
+  let bestScore = -1;
+
+  for (const stride of candidates) {
+    const total = Math.floor(buf.length / stride);
+    if (total === 0) continue;
+
+    let score = (buf.length % stride === 0) ? 10 : 0;
+    const sampleIndices = [];
+    const headCount = Math.min(25, total);
+    for (let i = 0; i < headCount; i++) sampleIndices.push(i);
+    for (let i = Math.max(headCount, total - 25); i < total; i++) sampleIndices.push(i);
+
+    let validCount = 0;
+    let sequentialSnBonus = 0;
+    let prevSn = null;
+
+    for (const idx of sampleIndices) {
+      const slice = buf.subarray(idx * stride, (idx + 1) * stride);
+      const userSn = slice.readUInt16LE(0);
+      const userId = slice.subarray(2, 26).toString('ascii').replace(/\0/g, '').trim();
+      const verifyMode = slice.readUInt8(26);
+      const timeUint = slice.readUInt32LE(27);
+      const punchState = slice.readUInt8(31);
+      const punchTime = decodeZKTime(timeUint);
+
+      if (
+        userId &&
+        /^[a-zA-Z0-9_-]+$/.test(userId) &&
+        punchTime &&
+        verifyMode <= 25 &&
+        punchState <= 10
+      ) {
+        const yr = parseInt(punchTime.slice(0, 4), 10);
+        if (yr >= 2005 && yr <= maxYear) {
+          validCount++;
+          if (prevSn !== null && ((prevSn + 1) & 0xffff) === userSn) {
+            sequentialSnBonus++;
+          }
+          prevSn = userSn;
+          continue;
+        }
+      }
+      prevSn = null;
+    }
+
+    score += (validCount / sampleIndices.length) * 100 + sequentialSnBonus * 2;
+    if (score > bestScore) {
+      bestScore = score;
+      bestStride = stride;
+    }
+  }
+
+  return bestStride;
 }
 
 /**
@@ -166,75 +299,164 @@ class SpeedFaceClient {
   }
 
   /**
-   * Tests TCP connection and retrieves device information.
+   * Reads hardware identity (model name, serial number, firmware, platform, vendor, MAC)
+   * directly from an already-connected ZKTeco TCP socket.
    */
-  async testConnection() {
-    const zk = this.createInstance();
+  async readDeviceIdentity(zk) {
+    const parseOptVal = (buf, expectedKey = null) => {
+      if (!buf || buf.length <= 8) return null;
+      const raw = buf.subarray(8).toString('ascii').replace(/\0/g, '').trim();
+      if (!raw) return null;
+      const eqIdx = raw.indexOf('=');
+      if (eqIdx !== -1) {
+        const val = raw.slice(eqIdx + 1).trim();
+        return val || null;
+      }
+      if (expectedKey && raw.toLowerCase() === expectedKey.toLowerCase()) return null;
+      return raw;
+    };
+
+    const queryOption = async (key) => {
+      try {
+        const res = await zk.zklibTcp.executeCmd(COMMANDS.CMD_OPTIONS_RRQ, key + '\0');
+        return parseOptVal(res, key);
+      } catch (e) {
+        return null;
+      }
+    };
+
+    const deviceName = await queryOption('~DeviceName');
+    const serialNumber = await queryOption('~SerialNumber');
+    const platform = await queryOption('~Platform');
+    const vendor = await queryOption('~OEMVendor');
+    const macAddress = await queryOption('MAC');
+
+    let firmware = null;
     try {
-      await zk.createSocket();
-      let info = {};
-      try {
-        info = await zk.getInfo();
-      } catch (err) {
-        console.warn('Could not get full info:', err.message);
-      }
+      const verRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_VERSION, '');
+      firmware = parseOptVal(verRes);
+    } catch (e) {}
 
-      // Query device time
-      let deviceTime = null;
-      try {
-        const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
-        if (timeRes && timeRes.length >= 12) {
-          const rawTime = timeRes.readUInt32LE(8);
-          deviceTime = decodeZKTime(rawTime);
+    // Pick best human-readable model identifier
+    let model = deviceName || null;
+    if (!model && platform) {
+      model = platform;
+    }
+
+    return {
+      model,
+      deviceName: deviceName || null,
+      serialNumber: serialNumber || null,
+      firmware: firmware || null,
+      platform: platform || null,
+      vendor: vendor || null,
+      macAddress: macAddress || null
+    };
+  }
+
+  /**
+   * Tests TCP connection and retrieves device information & auto-identified hardware model.
+   * Serialized per device IP with 1 automatic retry on transient TCP errors.
+   */
+  async testConnection(options = {}) {
+    const skipIdentity = Boolean(options && options.skipIdentity);
+    const maxAttempts = (options && options.retries !== undefined) ? Math.max(1, 1 + Number(options.retries)) : 2;
+
+    return withDeviceLock(this.ip, async () => {
+      let lastErr = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const zk = this.createInstance();
+        try {
+          await zk.createSocket();
+          let info = {};
+          try {
+            info = await zk.getInfo();
+          } catch (err) {
+            console.warn('Could not get full info:', err.message);
+          }
+
+          // Query device time
+          let deviceTime = null;
+          try {
+            const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
+            if (timeRes && timeRes.length >= 12) {
+              const rawTime = timeRes.readUInt32LE(8);
+              deviceTime = decodeZKTime(rawTime);
+            }
+          } catch (tErr) {
+            console.warn('Could not get device time:', tErr.message);
+          }
+
+          // Auto-identify hardware model, serial number, firmware, platform, vendor & MAC
+          let identity = {};
+          if (!skipIdentity) {
+            try {
+              identity = await this.readDeviceIdentity(zk);
+            } catch (idErr) {
+              console.warn('Could not auto-identify device model:', idErr.message);
+            }
+          }
+
+          await safeDisconnect(zk);
+          return {
+            success: true,
+            ip: this.ip,
+            port: this.port,
+            deviceTime,
+            model: identity.model || null,
+            deviceName: identity.deviceName || null,
+            serialNumber: identity.serialNumber || null,
+            firmware: identity.firmware || null,
+            platform: identity.platform || null,
+            vendor: identity.vendor || null,
+            macAddress: identity.macAddress || null,
+            userCounts: info.userCounts || 0,
+            logCounts: info.logCounts || 0,
+            logCapacity: info.logCapacity || 200000
+          };
+        } catch (err) {
+          lastErr = err;
+          await safeDisconnect(zk);
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 350));
+          }
         }
-      } catch (tErr) {
-        console.warn('Could not get device time:', tErr.message);
       }
 
-      await zk.disconnect();
-      return {
-        success: true,
-        ip: this.ip,
-        port: this.port,
-        deviceTime,
-        userCounts: info.userCounts || 0,
-        logCounts: info.logCounts || 0,
-        logCapacity: info.logCapacity || 200000
-      };
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
       return {
         success: false,
         ip: this.ip,
         port: this.port,
-        error: err.message || 'Connection failed'
+        error: (lastErr && lastErr.message) || 'Connection failed'
       };
-    }
+    });
   }
 
   /**
    * Pulls all users enrolled on the SpeedFace device.
    */
   async getUsers() {
-    const zk = this.createInstance();
-    try {
-      await zk.createSocket();
-      const usersRes = await zk.getUsers();
-      await zk.disconnect();
+    return withDeviceLock(this.ip, async () => {
+      const zk = this.createInstance();
+      try {
+        await zk.createSocket();
+        const usersRes = await zk.getUsers();
+        await safeDisconnect(zk);
 
-      const users = (usersRes && usersRes.data) || [];
-      return users.map((u) => ({
-        uid: u.uid,
-        userId: String(u.userId || u.uid).trim(),
-        name: (u.name || '').trim(),
-        role: u.role,
-        cardNo: u.cardno || 0,
-        password: u.password || ''
-      }));
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
-      throw err;
-    }
+        const users = (usersRes && usersRes.data) || [];
+        return users.map((u) => ({
+          uid: u.uid,
+          userId: String(u.userId || u.uid).trim(),
+          name: (u.name || '').trim(),
+          role: u.role,
+          cardNo: u.cardno || 0,
+          password: u.password || ''
+        }));
+      } catch (err) {
+        await safeDisconnect(zk);
+        throw err;
+      }
+    });
   }
 
   /**
@@ -334,86 +556,100 @@ class SpeedFaceClient {
   }
 
   async getAttendances(onProgress = null) {
-    const zk = this.createInstance();
-    try {
-      await zk.createSocket();
+    return withDeviceLock(this.ip, async () => {
+      const zk = this.createInstance();
+      try {
+        await zk.createSocket();
 
-      // Read raw attendance buffer
-      const res = await this.readBufferSequential(zk.zklibTcp, REQUEST_DATA.GET_ATTENDANCE_LOGS, onProgress);
-      try { await zk.zklibTcp.freeData(); } catch (e) {}
-      await zk.disconnect();
+        // Fetch logCounts first to enable exact 40-byte vs 49-byte record stride detection
+        let expectedLogCount = 0;
+        try {
+          const info = await zk.getInfo();
+          expectedLogCount = info?.logCounts || 0;
+        } catch (e) {}
 
-      if (!res || !res.data || res.data.length < 4) {
-        return [];
+        // Read raw attendance buffer
+        const res = await this.readBufferSequential(zk.zklibTcp, REQUEST_DATA.GET_ATTENDANCE_LOGS, onProgress);
+        try { await zk.zklibTcp.freeData(); } catch (e) {}
+        await safeDisconnect(zk);
+
+        if (!res || !res.data || res.data.length < 4) {
+          return [];
+        }
+
+        // First 4 bytes indicate total data payload size
+        const buf = res.data.subarray(4);
+        const RECORD_SIZE = detectAttendanceRecordSize(buf, expectedLogCount);
+        const totalRecords = Math.floor(buf.length / RECORD_SIZE);
+        const maxValidYear = new Date().getFullYear() + 1;
+
+        console.log(`[ZKT] Device ${this.ip}: payload=${buf.length}B, expectedLogs=${expectedLogCount}, detected recordSize=${RECORD_SIZE}B (${totalRecords} records)`);
+
+        const records = [];
+        for (let i = 0; i < totalRecords; i++) {
+          const slice = buf.subarray(i * RECORD_SIZE, (i + 1) * RECORD_SIZE);
+          const userSn = slice.readUInt16LE(0);
+          const userId = slice.subarray(2, 26).toString('ascii').replace(/\0/g, '').trim();
+          const verifyMode = slice.readUInt8(26);
+          const timeUint = slice.readUInt32LE(27);
+          const punchState = slice.readUInt8(31);
+          const workCode = slice.readUInt8(32);
+
+          // Skip blank or invalid entries
+          if (!userId || timeUint === 0) continue;
+
+          const punchTime = decodeZKTime(timeUint);
+          if (!punchTime) continue;
+
+          // Ensure valid calendar year (2000 .. currentYear + 1) and clean alphanumeric userId
+          const year = parseInt(punchTime.slice(0, 4), 10);
+          if (isNaN(year) || year < 2000 || year > maxValidYear) continue;
+          if (!/^[a-zA-Z0-9_-]+$/.test(userId)) continue;
+
+          records.push({
+            user_sn: userSn,
+            user_id: userId,
+            punch_time: punchTime,
+            verify_mode: verifyMode,
+            verify_name: getVerifyModeName(verifyMode),
+            punch_state: punchState,
+            punch_state_name: getPunchStateName(punchState),
+            work_code: workCode,
+            device_ip: this.ip,
+            source: 'DIRECT_SYNC'
+          });
+        }
+
+        return records;
+      } catch (err) {
+        await safeDisconnect(zk);
+        throw err;
       }
-
-      // First 4 bytes indicate total data payload size
-      const buf = res.data.subarray(4);
-      const RECORD_SIZE = 49;
-      const totalRecords = Math.floor(buf.length / RECORD_SIZE);
-
-      const records = [];
-      for (let i = 0; i < totalRecords; i++) {
-        const slice = buf.subarray(i * RECORD_SIZE, (i + 1) * RECORD_SIZE);
-        const userSn = slice.readUInt16LE(0);
-        const userId = slice.subarray(2, 26).toString('ascii').replace(/\0/g, '').trim();
-        const verifyMode = slice.readUInt8(26);
-        const timeUint = slice.readUInt32LE(27);
-        const punchState = slice.readUInt8(31);
-        const workCode = slice.readUInt8(32);
-
-        // Skip blank or invalid entries
-        if (!userId || timeUint === 0) continue;
-
-        const punchTime = decodeZKTime(timeUint);
-        if (!punchTime) continue;
-
-        // Ensure reasonable year (2000 - 2035) and valid alphanumeric userId
-        const year = parseInt(punchTime.slice(0, 4), 10);
-        if (isNaN(year) || year < 2000 || year > 2035) continue;
-        if (!/^[a-zA-Z0-9_-]+$/.test(userId)) continue;
-
-        records.push({
-          user_sn: userSn,
-          user_id: userId,
-          punch_time: punchTime,
-          verify_mode: verifyMode,
-          verify_name: getVerifyModeName(verifyMode),
-          punch_state: punchState,
-          punch_state_name: getPunchStateName(punchState),
-          work_code: workCode,
-          device_ip: this.ip,
-          source: 'DIRECT_SYNC'
-        });
-      }
-
-      return records;
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
-      throw err;
-    }
+    });
   }
 
   /**
    * Retrieves the current clock time from the SpeedFace terminal.
    */
   async getTime() {
-    const zk = this.createInstance();
-    try {
-      await zk.createSocket();
-      const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
-      let deviceTime = null;
-      let rawTime = null;
-      if (timeRes && timeRes.length >= 12) {
-        rawTime = timeRes.readUInt32LE(8);
-        deviceTime = decodeZKTime(rawTime);
+    return withDeviceLock(this.ip, async () => {
+      const zk = this.createInstance();
+      try {
+        await zk.createSocket();
+        const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
+        let deviceTime = null;
+        let rawTime = null;
+        if (timeRes && timeRes.length >= 12) {
+          rawTime = timeRes.readUInt32LE(8);
+          deviceTime = decodeZKTime(rawTime);
+        }
+        await safeDisconnect(zk);
+        return { success: true, deviceTime, rawTime };
+      } catch (err) {
+        await safeDisconnect(zk);
+        throw err;
       }
-      await zk.disconnect();
-      return { success: true, deviceTime, rawTime };
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
-      throw err;
-    }
+    });
   }
 
   /**
@@ -421,50 +657,52 @@ class SpeedFaceClient {
    * @param {Date|string|number} [targetDate] - Custom Date, ISO string, or timestamp. If omitted/null, uses current time.
    */
   async syncTime(targetDate = null) {
-    const zk = this.createInstance();
-    try {
-      await zk.createSocket();
-      let dateToSet;
-      if (!targetDate) {
-        dateToSet = new Date();
-      } else if (targetDate instanceof Date) {
-        dateToSet = targetDate;
-      } else {
-        dateToSet = new Date(targetDate);
-      }
-
-      if (isNaN(dateToSet.getTime())) {
-        throw new Error('Invalid date/time provided for synchronization.');
-      }
-
-      const encoded = encodeZKTime(dateToSet);
-      const timeBuf = Buffer.alloc(4);
-      timeBuf.writeUInt32LE(encoded, 0);
-
-      await zk.zklibTcp.executeCmd(COMMANDS.CMD_SET_TIME, timeBuf);
-
-      // Verify and read back confirmed device time
-      let confirmedTime = null;
+    return withDeviceLock(this.ip, async () => {
+      const zk = this.createInstance();
       try {
-        const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
-        if (timeRes && timeRes.length >= 12) {
-          const rawTime = timeRes.readUInt32LE(8);
-          confirmedTime = decodeZKTime(rawTime);
+        await zk.createSocket();
+        let dateToSet;
+        if (!targetDate) {
+          dateToSet = new Date();
+        } else if (targetDate instanceof Date) {
+          dateToSet = targetDate;
+        } else {
+          dateToSet = new Date(targetDate);
         }
-      } catch (e) {
-        console.warn('Could not read back confirmed time:', e.message);
-      }
 
-      await zk.disconnect();
-      return { 
-        success: true, 
-        syncedTime: confirmedTime || dateToSet.toISOString(),
-        formattedTime: confirmedTime || dateToSet.toLocaleString('sv-SE').replace('T', ' ')
-      };
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
-      throw err;
-    }
+        if (isNaN(dateToSet.getTime())) {
+          throw new Error('Invalid date/time provided for synchronization.');
+        }
+
+        const encoded = encodeZKTime(dateToSet);
+        const timeBuf = Buffer.alloc(4);
+        timeBuf.writeUInt32LE(encoded, 0);
+
+        await zk.zklibTcp.executeCmd(COMMANDS.CMD_SET_TIME, timeBuf);
+
+        // Verify and read back confirmed device time
+        let confirmedTime = null;
+        try {
+          const timeRes = await zk.zklibTcp.executeCmd(COMMANDS.CMD_GET_TIME, '');
+          if (timeRes && timeRes.length >= 12) {
+            const rawTime = timeRes.readUInt32LE(8);
+            confirmedTime = decodeZKTime(rawTime);
+          }
+        } catch (e) {
+          console.warn('Could not read back confirmed time:', e.message);
+        }
+
+        await safeDisconnect(zk);
+        return { 
+          success: true, 
+          syncedTime: confirmedTime || dateToSet.toISOString(),
+          formattedTime: confirmedTime || dateToSet.toLocaleString('sv-SE').replace('T', ' ')
+        };
+      } catch (err) {
+        await safeDisconnect(zk);
+        throw err;
+      }
+    });
   }
 
   /**
@@ -697,22 +935,26 @@ class SpeedFaceClient {
    * Clears attendance log records stored on the physical SpeedFace terminal.
    */
   async clearAttendanceLogs() {
-    const zk = this.createInstance();
-    try {
-      await zk.createSocket();
-      await zk.clearAttendanceLog();
-      await zk.zklibTcp.executeCmd(COMMANDS.CMD_REFRESHDATA, '');
-      await zk.disconnect();
-      return { success: true, message: 'Terminal attendance logs cleared successfully' };
-    } catch (err) {
-      try { await zk.disconnect(); } catch (e) {}
-      throw err;
-    }
+    return withDeviceLock(this.ip, async () => {
+      const zk = this.createInstance();
+      try {
+        await zk.createSocket();
+        await zk.clearAttendanceLog();
+        await zk.zklibTcp.executeCmd(COMMANDS.CMD_REFRESHDATA, '');
+        await safeDisconnect(zk);
+        return { success: true, message: 'Terminal attendance logs cleared successfully' };
+      } catch (err) {
+        await safeDisconnect(zk);
+        throw err;
+      }
+    });
   }
 }
 
 module.exports = {
   SpeedFaceClient,
   decodeZKTime,
-  encodeZKTime
+  encodeZKTime,
+  isDeviceBusy,
+  withDeviceLock
 };

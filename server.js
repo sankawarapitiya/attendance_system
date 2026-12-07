@@ -10,7 +10,7 @@ const config = require('./src/config');
 const logger = require('./src/logger');
 const { initDatabase, initBackupScheduler, closeDatabase, dbGet } = require('./src/db');
 const { setupAdmsRoutes, setWebSocketBroadcast } = require('./src/admsServer');
-const { syncFromDevice, startAutoSync, stopAutoSync, setSyncWsBroadcast } = require('./src/syncService');
+const { syncFromDevice, syncAllTerminals, resolvePrimaryDeviceTarget, startAutoSync, stopAutoSync, setSyncWsBroadcast } = require('./src/syncService');
 const apiRoutes = require('./src/apiRoutes');
 const { firebaseService } = require('./src/firebaseService');
 const { setMaintenanceWsBroadcast, initAutoPruneScheduler } = require('./src/maintenanceService');
@@ -342,7 +342,7 @@ const { setMaintenanceWsBroadcast, initAutoPruneScheduler } = require('./src/mai
           const fbStatus = await firebaseService.getStatus();
           if (fbStatus.configured && fbStatus.enabled) {
             logger.info('CLOUD', 'Initiating startup Cloud-First Master Sync across all partitions...');
-            const syncRes = await firebaseService.syncAllCloudFirst({ reason: 'STARTUP', daysBack: 30 });
+            const syncRes = await firebaseService.syncAllCloudFirst({ reason: 'STARTUP' });
             logger.info('CLOUD', `Initial startup sync complete: ${syncRes.message}`);
           }
         } catch (err) {
@@ -357,11 +357,16 @@ const { setMaintenanceWsBroadcast, initAutoPruneScheduler } = require('./src/mai
         logger.info('CLOUD', ' Primary data source: Google Cloud Firestore.');
         logger.info('CLOUD', '================================================================');
       } else {
-        // Initial device connectivity check
+        // Initial device connectivity check against active partition's registered terminal(s)
         setTimeout(async () => {
-          logger.info('INIT', `Verifying initial connection with SpeedFace at ${config.deviceIp}:${config.devicePort}...`);
           try {
-            await syncFromDevice(config.deviceIp, config.devicePort);
+            const primary = await resolvePrimaryDeviceTarget();
+            logger.info('INIT', `Verifying initial connection with biometric terminal at ${primary.ip}:${primary.port}...`);
+            if (primary.terminalId) {
+              await syncAllTerminals({ auto: true });
+            } else {
+              await syncFromDevice(primary.ip, primary.port, primary.localAddress, null, null, { auto: true });
+            }
           } catch (err) {
             logger.warn('INIT', `Initial sync notice: ${err.message}`);
           }

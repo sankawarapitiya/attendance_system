@@ -1,4 +1,4 @@
-const { dbAll, dbGet } = require('./db');
+const { dbAll, dbGet, getHolidaysByOrg } = require('./db');
 const {
   DAY_NAMES,
   timeToMinutes,
@@ -61,7 +61,7 @@ async function getEnrolledEmployees(userId = null, search = '', { activeOnly = t
       s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
       s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end,
       s.disallow_grace_and_short_leave_same_day, s.ot_min_mins, s.ot_step_mins,
-      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
       s.work_days, s.color as shift_color
     FROM employees e
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
@@ -77,7 +77,7 @@ async function getEnrolledEmployees(userId = null, search = '', { activeOnly = t
 async function generateDailyReport(targetDate, { userId = null, search = '', statusFilter = 'all', activeOnly = true, orgId = null, group = null } = {}) {
   const dateStr = targetDate || toYmd(new Date());
   const monthStart = dateStr.slice(0, 7) + '-01';
-  const holidays = await dbAll('SELECT * FROM holidays');
+  const holidays = await getHolidaysByOrg(orgId);
   const allEmployees = await getEnrolledEmployees(userId, search, { activeOnly, orgId, group });
 
   const conds = [
@@ -117,7 +117,7 @@ async function generateDailyReport(targetDate, { userId = null, search = '', sta
       s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
       s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
       s.ot_min_mins, s.ot_step_mins,
-      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
@@ -227,7 +227,7 @@ async function generateWeeklyReport(startDateStr, endDateStr, { userId = null, s
     cur.setDate(cur.getDate() + 1);
   }
 
-  const holidays = await dbAll('SELECT * FROM holidays');
+  const holidays = await getHolidaysByOrg(orgId);
   const allEmployees = await getEnrolledEmployees(userId, search, { activeOnly, orgId, group });
 
   const monthStart = sYmd.slice(0, 7) + '-01';
@@ -259,7 +259,7 @@ async function generateWeeklyReport(startDateStr, endDateStr, { userId = null, s
       s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
       s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
       s.ot_min_mins, s.ot_step_mins,
-      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
@@ -440,7 +440,7 @@ async function generateMonthlyReport(yearMonthStr, { userId = null, search = '',
     cur.setDate(cur.getDate() + 1);
   }
 
-  const holidays = await dbAll('SELECT * FROM holidays');
+  const holidays = await getHolidaysByOrg(orgId);
   const allEmployees = await getEnrolledEmployees(userId, search, { activeOnly, orgId, group });
 
   const conds = [
@@ -471,7 +471,7 @@ async function generateMonthlyReport(yearMonthStr, { userId = null, search = '',
       s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
       s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
       s.ot_min_mins, s.ot_step_mins,
-      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
@@ -931,7 +931,8 @@ async function getUserCalculatedAttendance(userId, options = {}) {
   const contextStartStr = startDateStr.slice(0, 7) + '-01';
 
   // 5. Query punches and holidays
-  const holidays = await dbAll('SELECT * FROM holidays');
+  const targetOrg = (query && query.orgId) || (employee && employee.org_id) || null;
+  const holidays = await getHolidaysByOrg(targetOrg);
 
   const punchSql = `
     SELECT 
@@ -943,7 +944,7 @@ async function getUserCalculatedAttendance(userId, options = {}) {
       s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
       s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end,
       s.disallow_grace_and_short_leave_same_day, s.ot_min_mins, s.ot_step_mins,
-      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id

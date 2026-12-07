@@ -187,18 +187,31 @@ window.closeReportColumnsMenu = window.closeReportColumnsMenu || function() {
   if (menu) menu.style.display = 'none';
 };
 
+function getLocalYmd(d = new Date()) {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function getLocalYm(d = new Date()) {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
 // State Management
 const state = {
   currentTab: 'tab-dashboard',
   recordsView: 'daily', // 'daily' or 'punches'
   userLogin: {
     fingerprintId: '',
-    month: new Date().toISOString().slice(0, 7),
+    month: getLocalYm(),
     data: null,
     loading: false
   },
   daily: {
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalYmd(),
     statusFilter: 'all',
     page: 1,
     limit: 50,
@@ -209,9 +222,9 @@ const state = {
     type: 'daily', // 'daily' | 'weekly' | 'monthly'
     scope: 'all',  // 'all' | 'single'
     userId: '',
-    date: new Date().toISOString().split('T')[0],
-    weekDate: new Date().toISOString().split('T')[0],
-    month: new Date().toISOString().slice(0, 7),
+    date: getLocalYmd(),
+    weekDate: getLocalYmd(),
+    month: getLocalYm(),
     search: '',
     group: 'all',
     activeOnly: true,
@@ -274,23 +287,209 @@ const state = {
   cloudSyncing: false,
   ws: null
 };
+window.state = state;
+
+function getApiAuthHeaders(extra = {}) {
+  const org = getActiveOrgFilter();
+  if (window.RBAC && typeof window.RBAC.getAuthHeaders === 'function') {
+    const h = window.RBAC.getAuthHeaders(extra);
+    if (org) h['x-organization-id'] = org;
+    return h;
+  }
+  return Object.assign({}, extra, org ? { 'x-organization-id': org } : {});
+}
 
 function getActiveOrgFilter() {
-  if (state.selectedOrgPartition) {
-    return state.selectedOrgPartition;
+  if (window.RBAC && window.RBAC.getUser() && !window.RBAC.isSuperAdmin()) {
+    const uOrg = window.RBAC.getUser()?.orgId;
+    if (uOrg) return String(uOrg).trim().toUpperCase();
+  }
+  if (state.selectedOrgPartition && state.selectedOrgPartition !== 'undefined' && state.selectedOrgPartition !== 'null') {
+    return String(state.selectedOrgPartition).trim().toUpperCase();
   }
   const saved = localStorage.getItem('speedface_cloud_org_id');
-  if (saved) {
-    return saved;
+  if (saved && saved !== 'undefined' && saved !== 'null') {
+    return String(saved).trim().toUpperCase();
   }
   if (state.currentUser && state.currentUser.orgId) {
-    return state.currentUser.orgId;
+    return String(state.currentUser.orgId).trim().toUpperCase();
   }
   return 'DSOFFICE_LUNUGAMWEHERA';
 }
 
+function syncAllPartitionBadges(targetOrgId, orgName = null) {
+  const cleanOrg = String(targetOrgId || getActiveOrgFilter()).trim().toUpperCase();
+  const displayName = orgName || cleanOrg;
+
+  // Update all single-ID badges and label elements across all tabs & modals
+  const badgeIds = [
+    'shiftsOrgPartitionBadge',
+    'shiftsOrgPathSpan',
+    'leaveOrgPartitionBadge',
+    'leaveOrgPathSpan',
+    'settingsOrgIdDisplay',
+    'twoWayOrgIdDisplay',
+    'fbPairedOrgIdText',
+    'displayUserOrgId',
+    'modalLicOrgId',
+    'restoreModalPartitionBadge'
+  ];
+  badgeIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = cleanOrg;
+  });
+
+  document.querySelectorAll('.active-partition-text').forEach(el => {
+    el.textContent = cleanOrg;
+  });
+
+  const heroOrgName = document.getElementById('settingsOrgNameDisplay');
+  if (heroOrgName && displayName) {
+    heroOrgName.textContent = displayName;
+  }
+
+  const settingsInput = document.getElementById('settingFirestoreOrgId');
+  if (settingsInput) {
+    settingsInput.value = cleanOrg;
+  }
+
+  const loginOrgInput = document.getElementById('inputLoginOrgId');
+  if (loginOrgInput && cleanOrg !== 'ALL') {
+    loginOrgInput.value = cleanOrg;
+  }
+}
+
+function resetFrontendPartitionCaches(targetOrgId, orgName = null) {
+  const cleanOrg = String(targetOrgId || getActiveOrgFilter()).trim().toUpperCase();
+  const displayName = orgName || cleanOrg.replace(/_/g, ' ');
+
+  // Reset pagination & registry caches immediately so old partition data never flashes
+  if (state.records) state.records.page = 1;
+  if (state.daily) state.daily.page = 1;
+  if (state.empRegistry) {
+    state.empRegistry.rawList = [];
+    state.empRegistry.filteredList = [];
+    state.empRegistry.currentPage = 1;
+    state.empRegistry.deptFilter = 'all';
+    state.empRegistry.roleFilter = 'all';
+    state.empRegistry.shiftFilter = 'all';
+    state.empRegistry.groupFilter = 'all';
+    if (state.empRegistry.expandedRows && typeof state.empRegistry.expandedRows.clear === 'function') {
+      state.empRegistry.expandedRows.clear();
+    }
+    if (state.empRegistry.selectedUserIds && typeof state.empRegistry.selectedUserIds.clear === 'function') {
+      state.empRegistry.selectedUserIds.clear();
+    }
+  }
+  state.shifts = [];
+  state.holidays = [];
+  state.employeeGroups = [];
+  if (state.report) {
+    state.report.data = null;
+    state.report.userId = '';
+  }
+  if (state.userLogin) {
+    state.userLogin.data = null;
+    const ulRes = document.getElementById('userLoginResultContainer');
+    const ulPlaceholder = document.getElementById('userLoginPlaceholder');
+    if (ulRes) ulRes.style.display = 'none';
+    if (ulPlaceholder) ulPlaceholder.style.display = 'block';
+  }
+  state.org = {
+    org_name: displayName,
+    org_subtitle: '',
+    org_address: '',
+    org_phone: '',
+    org_email: '',
+    org_website: '',
+    org_footer: 'SpeedFace-V5L Automated Biometric Attendance & Payroll System',
+    org_logo: ''
+  };
+
+  // Reset module-level caches if defined
+  if (typeof terminalsCache !== 'undefined') terminalsCache = [];
+  if (typeof orgUsersList !== 'undefined') orgUsersList = [];
+  if (typeof mobileAppUsersList !== 'undefined') mobileAppUsersList = [];
+  if (typeof cachedLicenseStatus !== 'undefined') cachedLicenseStatus = null;
+
+  // Clear cloud adapter in-memory cache when running in Cloud Mode
+  if (window.IS_CLOUD_MODE && typeof window.refreshCloudData === 'function') {
+    window.refreshCloudData().catch(() => {});
+  }
+}
+
+async function loadPartitionSettings() {
+  const org = getActiveOrgFilter();
+  try {
+    const q = (org && org !== 'ALL') ? `?orgId=${encodeURIComponent(org)}` : '';
+    const sRes = await fetch(`/api/settings${q}`, { headers: getApiAuthHeaders() });
+    const sData = await sRes.json();
+    if (sData.success && sData.settings) {
+      const s = sData.settings;
+
+      const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.value = val !== undefined && val !== null ? val : '';
+      };
+      const setText = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val !== undefined && val !== null ? val : '';
+      };
+
+      if (s.device_ip !== undefined) {
+        setVal('settingIp', s.device_ip);
+        setText('devIpVal', s.device_ip);
+        setText('miniDeviceIp', s.device_ip);
+      }
+      if (s.device_port !== undefined) setVal('settingPort', s.device_port);
+      if (s.network_interface) {
+        const ifaceSelect = document.getElementById('settingNetworkInterface');
+        if (ifaceSelect) {
+          const opt = Array.from(ifaceSelect.options).find(o => o.value === s.network_interface);
+          if (opt) ifaceSelect.value = s.network_interface;
+        }
+      }
+      if (s.network_interface_ip !== undefined) setVal('settingNetworkInterfaceIp', s.network_interface_ip);
+      if (typeof updateInterfaceSubnetBadge === 'function') updateInterfaceSubnetBadge();
+
+      if (s.auto_sync_interval !== undefined) setVal('settingInterval', s.auto_sync_interval);
+      const chkAuto = document.getElementById('settingAutoSyncEnabled');
+      if (chkAuto && s.auto_sync_enabled !== undefined) {
+        chkAuto.checked = s.auto_sync_enabled !== 'false';
+      }
+
+      state.org.org_name = s.org_name || '';
+      state.org.org_subtitle = s.org_subtitle || '';
+      state.org.org_address = s.org_address || '';
+      state.org.org_phone = s.org_phone || '';
+      state.org.org_email = s.org_email || '';
+      state.org.org_website = s.org_website || '';
+      state.org.org_footer = s.org_footer || 'SpeedFace-V5L Automated Biometric Attendance & Payroll System';
+      state.org.org_logo = s.org_logo || '';
+
+      setVal('settingOrgNameTab', state.org.org_name);
+      setText('settingsOrgNameDisplay', state.org.org_name || org);
+      setVal('settingOrgSubtitleTab', state.org.org_subtitle);
+      setVal('settingOrgWebsiteTab', state.org.org_website);
+      setVal('settingOrgAddressTab', state.org.org_address);
+      setVal('settingOrgPhoneTab', state.org.org_phone);
+      setVal('settingOrgEmailTab', state.org.org_email);
+      setVal('settingOrgFooterTab', state.org.org_footer);
+
+      if (s.session_idle_timeout_mins !== undefined && typeof setIdleTimeout === 'function') {
+        setIdleTimeout(s.session_idle_timeout_mins, false);
+      }
+
+      if (typeof prepareReportForPrint === 'function') {
+        prepareReportForPrint();
+      }
+    }
+  } catch (err) {
+    console.warn('[PARTITION] Failed loading partition settings:', err.message);
+  }
+}
+
 async function initHeaderOrgPartitionSwitcher() {
-  const select = document.getElementById('headerOrgPartitionSelect');
   const syncBtn = document.getElementById('btnSyncActivePartitionNow');
   const loginSelect = document.getElementById('selectLoginOrgId');
   const loginInput = document.getElementById('inputLoginOrgId');
@@ -312,63 +511,18 @@ async function initHeaderOrgPartitionSwitcher() {
     }
   });
 
-  try {
-    const res = await fetch('/api/partition/list');
-    const data = await res.json();
-    const partitionList = data.partitions || data.organizations || [];
-
-    if (data.success && partitionList.length > 0) {
-      const rawActiveOrg = getActiveOrgFilter();
-      const activeOrg = (rawActiveOrg && rawActiveOrg !== 'undefined' && rawActiveOrg !== 'null')
-        ? rawActiveOrg
-        : (data.activeOrgId || partitionList[0].orgId);
-
-      // Populate topbar select
-      if (select) {
-        let html = '';
-        let matched = false;
-        partitionList.forEach(p => {
-          const isSel = p.orgId === activeOrg;
-          if (isSel) matched = true;
-          const staffCount = p.employeeCount !== undefined ? ` (${p.employeeCount} staff)` : '';
-          html += `<option value="${escapeHtml(p.orgId)}" ${isSel ? 'selected' : ''}>${escapeHtml(p.orgName || p.orgId)}${staffCount}</option>`;
-        });
-        if (partitionList.length > 1) {
-          const isAll = activeOrg === 'ALL';
-          if (isAll) matched = true;
-          html += `<option value="ALL" ${isAll ? 'selected' : ''}>🌐 All Organizations</option>`;
-        }
-        if (!matched && activeOrg) {
-          html = `<option value="${escapeHtml(activeOrg)}" selected>${escapeHtml(activeOrg)}</option>` + html;
-        }
-        select.innerHTML = html;
-        select.value = activeOrg;
-      }
-
-      // Populate login modal select
-      if (loginSelect) {
-        let lHtml = '';
-        partitionList.forEach(p => {
-          const isSel = p.orgId === activeOrg ? 'selected' : '';
-          lHtml += `<option value="${escapeHtml(p.orgId)}" ${isSel}>🏛️ ${escapeHtml(p.orgName || p.orgId)}</option>`;
-        });
-        loginSelect.innerHTML = lHtml;
-        loginSelect.value = activeOrg;
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to load partition list:', err.message);
+  // Sync topbar dropdown through the single PartitionManager controller (no duplicate change listener!)
+  if (window.PartitionManager) {
+    await window.PartitionManager.fetchPartitions();
+    window.PartitionManager.populateDropdowns();
   }
+  syncAllPartitionBadges(getActiveOrgFilter());
 
-  select?.addEventListener('change', async (e) => {
-    const targetOrg = e.target.value;
-    await switchOrganizationPartitionUI(targetOrg);
-  });
-
-  if (syncBtn) {
+  if (syncBtn && !syncBtn.dataset.syncBound) {
+    syncBtn.dataset.syncBound = 'true';
     syncBtn.addEventListener('click', async () => {
       const activeOrg = getActiveOrgFilter();
-      showToast(`Initiating full sync from Cloud for partition "${activeOrg}"...`, 'info', 3000);
+      showToast(`Downloading cloud data for partition "${activeOrg}"...`, 'info', 3000);
       syncBtn.disabled = true;
       const svg = syncBtn.querySelector('svg');
       if (svg) svg.classList.add('spin');
@@ -376,13 +530,17 @@ async function initHeaderOrgPartitionSwitcher() {
       try {
         const res = await fetch('/api/firebase/sync-all', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-organization-id': activeOrg },
-          body: JSON.stringify({ orgId: activeOrg, forceDirection: 'download' })
+          headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ orgId: activeOrg, direction: 'download', forceDirection: 'download', reason: 'TOPBAR_DOWNLOAD' })
         });
         const data = await res.json();
         if (data.success) {
-          showToast(`✅ Synced partition "${activeOrg}": ${data.syncedRecords || 0} records, ${data.syncedEmployees || 0} employees.`, 'success', 5000);
+          showToast(`✅ Downloaded partition "${activeOrg}": ${data.syncedRecords || 0} records, ${data.syncedEmployees || 0} employees.`, 'success', 5000);
           await refreshAllPartitionData();
+          if (window.PartitionManager) {
+            await window.PartitionManager.fetchPartitions();
+            window.PartitionManager.populateDropdowns();
+          }
         } else {
           showToast(`Sync error: ${data.error || 'Failed to sync'}`, 'error', 5000);
         }
@@ -396,125 +554,84 @@ async function initHeaderOrgPartitionSwitcher() {
   }
 }
 
-async function switchOrganizationPartitionUI(targetOrgId, orgName) {
+async function triggerPartitionReload(targetOrgId, orgName = null, switchData = null) {
   if (!targetOrgId) return;
+  const cleanOrgId = String(targetOrgId).trim().toUpperCase();
+  const resolvedName = orgName || switchData?.orgName || cleanOrgId;
 
-  state.selectedOrgPartition = targetOrgId;
-  localStorage.setItem('speedface_cloud_org_id', targetOrgId);
+  state.selectedOrgPartition = cleanOrgId;
+  state.activePartition = cleanOrgId;
+  localStorage.setItem('speedface_cloud_org_id', cleanOrgId);
 
-  if (state.currentUser) {
-    state.currentUser.orgId = targetOrgId;
+  // For super_admin, keep user display orgName updated without clobbering tenant isolation
+  if (state.currentUser && (state.currentUser.role || '').toLowerCase() !== 'super_admin') {
+    state.currentUser.orgId = cleanOrgId;
+    state.currentUser.orgName = resolvedName;
     try {
       localStorage.setItem('speedface_auth_user', JSON.stringify(state.currentUser));
     } catch (e) {}
   }
 
-  // Ensure topbar switcher is visible and contains an option for targetOrgId
-  const switcherContainer = document.getElementById('headerOrgSwitcherContainer');
-  if (switcherContainer) {
-    switcherContainer.style.display = 'inline-flex';
-  }
-  const select = document.getElementById('headerOrgPartitionSelect');
-  if (select) {
-    const hasOption = Array.from(select.options).some(opt => opt.value === targetOrgId);
-    if (!hasOption) {
-      const opt = document.createElement('option');
-      opt.value = targetOrgId;
-      opt.textContent = orgName || targetOrgId;
-      select.insertBefore(opt, select.firstChild);
-    }
-    if (select.value !== targetOrgId) {
-      select.value = targetOrgId;
-    }
+  // 1. Immediately clear all stale caches from the previous partition
+  resetFrontendPartitionCaches(cleanOrgId, resolvedName);
+
+  // 2. Update every partition label, badge, and dropdown across the UI
+  syncAllPartitionBadges(cleanOrgId, resolvedName);
+  if (window.PartitionManager) {
+    window.PartitionManager.setActivePartition(cleanOrgId);
+    window.PartitionManager.populateDropdowns(null, resolvedName);
   }
 
-  // Update all badges and label elements across all tabs
-  const badgeIds = [
-    'shiftsOrgPartitionBadge',
-    'shiftsOrgPathSpan',
-    'leaveOrgPartitionBadge',
-    'leaveOrgPathSpan',
-    'settingsOrgIdDisplay',
-    'twoWayOrgIdDisplay',
-    'fbPairedOrgIdText',
-    'displayUserOrgId',
-    'modalLicOrgId'
-  ];
-  badgeIds.forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = targetOrgId;
-  });
-
-  const settingsInput = document.getElementById('settingFirestoreOrgId');
-  if (settingsInput) {
-    settingsInput.value = targetOrgId;
-  }
-
-  showToast(`Switching partition to "${targetOrgId}"...`, 'info', 2000);
-
-  // Notify backend to update active partition and switch Cloud Firestore listener
-  try {
-    const switchRes = await fetch('/api/partition/switch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orgId: targetOrgId })
-    });
-    const switchData = await switchRes.json();
-    if (switchData.success && switchData.autoSynced) {
-      showToast(`☁️ Auto-synced ${switchData.syncedCount || 0} records for "${targetOrgId}" from Cloud`, 'success', 3500);
-    }
-  } catch (err) {
-    console.warn('Backend partition switch notice failed:', err.message);
-  }
-
-  // Refresh data across the entire system
+  // 3. Reload ALL system domains for the newly active partition
   await refreshAllPartitionData();
-  showToast(`Active partition loaded: "${targetOrgId}"`, 'success', 3000);
 }
+window.triggerPartitionReload = triggerPartitionReload;
+
+async function switchOrganizationPartitionUI(targetOrgId, orgName, options = {}) {
+  if (!targetOrgId) return;
+  if (window.PartitionManager && typeof window.PartitionManager.switchPartition === 'function') {
+    return window.PartitionManager.switchPartition(targetOrgId, {
+      force: Boolean(options.force),
+      orgName: orgName || null
+    });
+  }
+  await triggerPartitionReload(targetOrgId, orgName, null);
+}
+window.switchOrganizationPartitionUI = switchOrganizationPartitionUI;
 
 async function refreshAllPartitionData() {
-  // Always reload dashboard stats, live feed, and license status
+  // Phase 1: Partition settings & global chrome (letterhead, dashboard, live feed, license, terminals, cloud status)
   await Promise.all([
+    loadPartitionSettings().catch(() => {}),
     loadDashboardStats().catch(() => {}),
     loadLiveFeed().catch(() => {}),
-    loadLicenseStatus().catch(() => {})
+    (typeof loadTodayPreview === 'function' ? loadTodayPreview() : Promise.resolve()).catch(() => {}),
+    loadLicenseStatus().catch(() => {}),
+    loadTerminals().catch(() => {}),
+    loadFirebaseStatus().catch(() => {})
   ]);
 
-  // Tab-specific reloads
-  if (state.currentTab === 'tab-records' || !state.currentTab || state.currentTab === 'tab-dashboard') {
-    if (typeof state.records === 'object') state.records.page = 1;
-    if (typeof state.daily === 'object') state.daily.page = 1;
-    await loadRecords().catch(() => {});
-  }
+  // Phase 2: All operational domain stores (so switching to ANY tab immediately shows the new partition's data)
+  await Promise.all([
+    loadEmployees().catch(() => {}),
+    loadEmployeeGroups().catch(() => {}),
+    loadShiftsAndHolidays().catch(() => {}),
+    loadRecords().catch(() => {}),
+    (typeof populateReportEmployeeDropdown === 'function' ? populateReportEmployeeDropdown() : Promise.resolve()).catch(() => {}),
+    (typeof loadLeaveCategories === 'function' ? loadLeaveCategories() : Promise.resolve()).catch(() => {}),
+    (typeof loadLeaveManagement === 'function' ? loadLeaveManagement() : Promise.resolve()).catch(() => {}),
+    (typeof loadLeaveRequests === 'function' ? loadLeaveRequests() : Promise.resolve()).catch(() => {}),
+    (typeof loadLeaveRequestStats === 'function' ? loadLeaveRequestStats() : Promise.resolve()).catch(() => {}),
+    (typeof loadOrganizationUsers === 'function' ? loadOrganizationUsers() : Promise.resolve()).catch(() => {}),
+    (typeof loadMobileAppUsers === 'function' ? loadMobileAppUsers() : Promise.resolve()).catch(() => {}),
+    (typeof loadDataResetSummary === 'function' ? loadDataResetSummary() : Promise.resolve()).catch(() => {}),
+    (window.MaintenanceModule && typeof window.MaintenanceModule.loadStatus === 'function'
+      ? window.MaintenanceModule.loadStatus()
+      : Promise.resolve()).catch(() => {})
+  ]);
 
-  if (state.currentTab === 'tab-reports') {
-    if (typeof populateReportEmployeeDropdown === 'function') {
-      await populateReportEmployeeDropdown().catch(() => {});
-    }
+  if (state.currentTab === 'tab-reports' && typeof loadReportData === 'function') {
     await loadReportData().catch(() => {});
-  }
-
-  if (state.currentTab === 'tab-employees') {
-    if (typeof state.empRegistry === 'object') state.empRegistry.page = 1;
-    await loadEmployees().catch(() => {});
-  }
-
-  if (state.currentTab === 'tab-shifts') {
-    await loadShiftsAndHolidays().catch(() => {});
-    if (typeof updateShiftsOrgPartitionUI === 'function') {
-      await updateShiftsOrgPartitionUI().catch(() => {});
-    }
-  }
-
-  if (state.currentTab === 'tab-leave') {
-    if (typeof loadLeaveManagement === 'function') await loadLeaveManagement().catch(() => {});
-    if (typeof loadLeaveRequests === 'function') await loadLeaveRequests().catch(() => {});
-    if (typeof loadLeaveRequestStats === 'function') await loadLeaveRequestStats().catch(() => {});
-  }
-
-  if (state.currentTab === 'tab-settings') {
-    if (typeof loadOrganizationUsers === 'function') await loadOrganizationUsers().catch(() => {});
-    if (typeof loadFirebaseStatus === 'function') await loadFirebaseStatus().catch(() => {});
   }
 
   if (typeof updateStopSyncButtonsUI === 'function') {
@@ -1073,7 +1190,7 @@ function initRecordsTable() {
   document.getElementById('btnDailyPrevDay')?.addEventListener('click', () => {
     const cur = new Date(state.daily.date + 'T00:00:00');
     cur.setDate(cur.getDate() - 1);
-    const prevStr = cur.toISOString().split('T')[0];
+    const prevStr = getLocalYmd(cur);
     state.daily.date = prevStr;
     if (dailyDateInput) dailyDateInput.value = prevStr;
     state.daily.page = 1;
@@ -1083,7 +1200,7 @@ function initRecordsTable() {
   document.getElementById('btnDailyNextDay')?.addEventListener('click', () => {
     const cur = new Date(state.daily.date + 'T00:00:00');
     cur.setDate(cur.getDate() + 1);
-    const nextStr = cur.toISOString().split('T')[0];
+    const nextStr = getLocalYmd(cur);
     state.daily.date = nextStr;
     if (dailyDateInput) dailyDateInput.value = nextStr;
     state.daily.page = 1;
@@ -1091,7 +1208,7 @@ function initRecordsTable() {
   });
 
   document.getElementById('btnDailyToday')?.addEventListener('click', () => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getLocalYmd(new Date());
     state.daily.date = todayStr;
     if (dailyDateInput) dailyDateInput.value = todayStr;
     state.daily.page = 1;
@@ -1230,7 +1347,7 @@ async function loadDailyRecords() {
 
     const org = getActiveOrgFilter();
     if (org && org !== 'ALL') q.set('orgId', org);
-    const res = await fetch(`/api/records/daily?${q.toString()}`, { headers: { 'x-organization-id': org || '' } });
+    const res = await fetch(`/api/records/daily?${q.toString()}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
 
@@ -1338,7 +1455,7 @@ async function loadPunchRecords() {
   tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4">Loading punch records...</td></tr>`;
 
   try {
-    const res = await fetch(`/api/records?${buildQueryString()}`, { headers: { 'x-organization-id': getActiveOrgFilter() || '' } });
+    const res = await fetch(`/api/records?${buildQueryString()}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
 
@@ -4951,13 +5068,17 @@ async function openAddEmployeeModal() {
   if (userIdInput) {
     userIdInput.value = nextId;
     userIdInput.readOnly = false;
-    userIdInput.style.background = '#ffffff';
+    userIdInput.style.background = '';
   }
 
   document.getElementById('modalServiceId').value = '';
   document.getElementById('modalNic').value = '';
   document.getElementById('modalTitleSelect').value = '';
   document.getElementById('modalName').value = '';
+  const fnEl = document.getElementById('modalFirstName'); if (fnEl) fnEl.value = '';
+  const lnEl = document.getElementById('modalLastName'); if (lnEl) lnEl.value = '';
+  const cardEl = document.getElementById('modalCardNo'); if (cardEl) cardEl.value = '';
+  const ordEl = document.getElementById('modalOrderById'); if (ordEl) ordEl.value = '';
   document.getElementById('modalGender').value = '';
   document.getElementById('modalBirthday').value = '';
   document.getElementById('modalAppointmentDate').value = '';
@@ -4979,11 +5100,28 @@ async function openAddEmployeeModal() {
 
   const orgSelect = document.getElementById('modalOrgId');
   if (orgSelect) {
-    orgSelect.value = getActiveOrgFilter() || '';
-    if (state.currentUser && state.currentUser.role !== 'admin') {
-      orgSelect.value = state.currentUser.orgId;
+    const activeOrg = (getActiveOrgFilter() || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const targetOrg = (activeOrg && activeOrg !== 'ALL') ? activeOrg : 'DSOFFICE_LUNUGAMWEHERA';
+    if (!Array.from(orgSelect.options).some(o => o.value === targetOrg)) {
+      const opt = document.createElement('option');
+      opt.value = targetOrg;
+      opt.textContent = targetOrg;
+      orgSelect.appendChild(opt);
+    }
+    const role = String(state.currentUser?.role || '').toLowerCase();
+    const canChooseOrg = !state.currentUser || role === 'admin' || role === 'super_admin' || (window.RBAC && window.RBAC.isSuperAdmin());
+    if (!canChooseOrg && state.currentUser?.orgId && state.currentUser.orgId !== 'ALL') {
+      const userOrg = String(state.currentUser.orgId).trim().toUpperCase();
+      if (!Array.from(orgSelect.options).some(o => o.value === userOrg)) {
+        const opt = document.createElement('option');
+        opt.value = userOrg;
+        opt.textContent = userOrg;
+        orgSelect.appendChild(opt);
+      }
+      orgSelect.value = userOrg;
       orgSelect.disabled = true;
     } else {
+      orgSelect.value = targetOrg;
       orgSelect.disabled = false;
     }
   }
@@ -5320,7 +5458,11 @@ async function initEmployees() {
   document.getElementById('btnPushAllToDevice')?.addEventListener('click', async () => {
     showToast('Syncing all employee names and roles to SpeedFace terminal...', 'info');
     try {
-      const res = await fetch('/api/employees/sync-all', { method: 'POST' });
+      const res = await fetch('/api/employees/sync-all', {
+        method: 'POST',
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ orgId: getActiveOrgFilter() })
+      });
       const data = await res.json();
       if (data.success) {
         showToast(data.message || `Synced ${data.count} employees to terminal!`, 'success');
@@ -5354,8 +5496,8 @@ async function initEmployees() {
       } else {
         const res = await fetch('/api/firebase/sync-employees', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ forceAll: true })
+          headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ forceAll: true, orgId: getActiveOrgFilter() })
         });
         const data = await res.json();
         if (data.success) {
@@ -5628,8 +5770,8 @@ async function initEmployees() {
       showToast(`Deleting employee ${userId}...`, 'info');
       const res = await fetch(`/api/employees/${userId}`, {
         method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deleteFromDevice, deleteAttendance })
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ deleteFromDevice, deleteAttendance, orgId: getActiveOrgFilter() })
       });
       const data = await res.json();
       if (data.success) {
@@ -5658,7 +5800,8 @@ async function initEmployees() {
       btnSave.style.opacity = '0.7';
     }
     const syncToDevice = document.getElementById('modalSyncDevice')?.checked ?? true;
-    const orgId = document.getElementById('modalOrgId')?.value || getActiveOrgFilter() || '';
+    const rawOrgVal = document.getElementById('modalOrgId')?.value || getActiveOrgFilter() || '';
+    const orgId = (rawOrgVal && rawOrgVal !== 'ALL') ? rawOrgVal : '';
     const userId = document.getElementById('modalUserId').value;
     const leaveCatId = parseInt(document.getElementById('modalLeaveCategoryId')?.value, 10) || 1;
     const payload = {
@@ -5667,6 +5810,10 @@ async function initEmployees() {
       nic: document.getElementById('modalNic').value,
       title: document.getElementById('modalTitleSelect').value,
       name: document.getElementById('modalName').value,
+      first_name: document.getElementById('modalFirstName')?.value ?? '',
+      last_name: document.getElementById('modalLastName')?.value ?? '',
+      card_no: document.getElementById('modalCardNo')?.value ?? '',
+      order_by_id: document.getElementById('modalOrderById')?.value ?? '',
       gender: document.getElementById('modalGender').value,
       birthday: document.getElementById('modalBirthday').value,
       appointment_date: document.getElementById('modalAppointmentDate').value,
@@ -5685,10 +5832,10 @@ async function initEmployees() {
     };
 
     try {
-      showToast(syncToDevice ? 'Updating & syncing with SpeedFace device...' : 'Saving employee...', 'info');
+      showToast(syncToDevice ? 'Updating & syncing with biometric terminal...' : 'Saving employee...', 'info');
       const res = await fetch('/api/employees', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -6102,7 +6249,8 @@ function renderEmployeesTable() {
   pageItems.forEach((emp) => {
     const isExpanded = state.empRegistry.expandedRows.has(emp.user_id);
     const isActive = emp.is_active !== 0;
-    const displayName = [emp.title, emp.name].filter(Boolean).join(' ') || 'Unassigned';
+    const cleanTitle = (emp.title && String(emp.title).trim() !== '-') ? String(emp.title).trim() : '';
+    const displayName = [cleanTitle, emp.name].filter(Boolean).join(' ') || 'Unassigned';
     const age = calculateAge(emp.birthday);
 
     const avatarHtml = emp.photo
@@ -6147,7 +6295,7 @@ function renderEmployeesTable() {
         case 'user_id':
           return `<td data-col="user_id" class="font-mono"><strong>${emp.user_id}</strong></td>`;
         case 'service_id':
-          return `<td data-col="service_id" class="font-mono" style="font-weight:600; NaN`;
+          return `<td data-col="service_id" class="font-mono" style="font-weight:600; color:var(--primary);">${escapeHtml(emp.employee_service_id || '-')}</td>`;
         case 'nic':
           return `<td data-col="nic" class="font-mono text-muted" style="font-size:0.85rem;">${escapeHtml(emp.nic || '-')}</td>`;
         case 'name':
@@ -6444,7 +6592,10 @@ function attachEmployeeRowListeners() {
       btn.style.opacity = '0.5';
 
       try {
-        const res = await fetch(`/api/employees/${userId}/toggle-active`, { method: 'POST' });
+        const res = await fetch(`/api/employees/${userId}/toggle-active`, {
+          method: 'POST',
+          headers: getApiAuthHeaders()
+        });
         const data = await res.json();
         if (data.success) {
           showToast(`User ${userId} (${name || 'Employee'}) marked as ${statusLabel}`, 'success');
@@ -6475,8 +6626,8 @@ function attachEmployeeRowListeners() {
       try {
         const res = await fetch('/api/employees', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user_id: userId, name, role, syncToDevice: true })
+          headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ user_id: userId, name, role, org_id: getActiveOrgFilter(), syncToDevice: true })
         });
         const data = await res.json();
         if (data.success) {
@@ -6587,7 +6738,7 @@ async function loadEmployees() {
   try {
     const org = getActiveOrgFilter();
     const url = (org && org !== 'ALL') ? `/api/employees?status=all&orgId=${encodeURIComponent(org)}` : '/api/employees?status=all';
-    const res = await fetch(url, { headers: { 'x-organization-id': org || '' } });
+    const res = await fetch(url, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
 
@@ -6658,12 +6809,17 @@ async function openEmployeeModal(emp) {
   if (userIdInput) {
     userIdInput.value = emp.user_id;
     userIdInput.readOnly = true;
-    userIdInput.style.background = '#f1f5f9';
+    userIdInput.style.background = '';
   }
   document.getElementById('modalServiceId').value = emp.employee_service_id || '';
   document.getElementById('modalNic').value = emp.nic || '';
-  document.getElementById('modalTitleSelect').value = emp.title || '';
+  const cleanTitle = (emp.title && String(emp.title).trim() !== '-') ? String(emp.title).trim() : '';
+  document.getElementById('modalTitleSelect').value = cleanTitle;
   document.getElementById('modalName').value = emp.name || '';
+  const fnEl = document.getElementById('modalFirstName'); if (fnEl) fnEl.value = emp.first_name || '';
+  const lnEl = document.getElementById('modalLastName'); if (lnEl) lnEl.value = emp.last_name || '';
+  const cardEl = document.getElementById('modalCardNo'); if (cardEl) cardEl.value = (emp.card_no && String(emp.card_no).trim() !== '0') ? emp.card_no : '';
+  const ordEl = document.getElementById('modalOrderById'); if (ordEl) ordEl.value = (emp.order_by_id && String(emp.order_by_id).trim() !== '-') ? emp.order_by_id : '';
   document.getElementById('modalGender').value = emp.gender || '';
   document.getElementById('modalBirthday').value = emp.birthday || '';
   document.getElementById('modalAppointmentDate').value = emp.appointment_date || '';
@@ -6688,11 +6844,28 @@ async function openEmployeeModal(emp) {
 
   const orgSelect = document.getElementById('modalOrgId');
   if (orgSelect) {
-    orgSelect.value = emp.org_id || getActiveOrgFilter();
-    if (state.currentUser && state.currentUser.role !== 'admin') {
-      orgSelect.value = state.currentUser.orgId;
+    const fallbackOrg = getActiveOrgFilter();
+    const rawTarget = (emp.org_id || (fallbackOrg && fallbackOrg !== 'ALL' ? fallbackOrg : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    if (!Array.from(orgSelect.options).some(o => o.value === rawTarget)) {
+      const opt = document.createElement('option');
+      opt.value = rawTarget;
+      opt.textContent = rawTarget;
+      orgSelect.appendChild(opt);
+    }
+    const role = String(state.currentUser?.role || '').toLowerCase();
+    const canChooseOrg = !state.currentUser || role === 'admin' || role === 'super_admin' || (window.RBAC && window.RBAC.isSuperAdmin());
+    if (!canChooseOrg && state.currentUser?.orgId && state.currentUser.orgId !== 'ALL') {
+      const userOrg = String(state.currentUser.orgId).trim().toUpperCase();
+      if (!Array.from(orgSelect.options).some(o => o.value === userOrg)) {
+        const opt = document.createElement('option');
+        opt.value = userOrg;
+        opt.textContent = userOrg;
+        orgSelect.appendChild(opt);
+      }
+      orgSelect.value = userOrg;
       orgSelect.disabled = true;
     } else {
+      orgSelect.value = rawTarget;
       orgSelect.disabled = false;
     }
   }
@@ -6902,14 +7075,15 @@ function renderSidebarTerminals(terminalsList, kpi) {
     const firstDotId = idx === 0 ? 'id="miniDeviceStatusDot"' : '';
     const firstIpId = idx === 0 ? 'id="miniDeviceIp"' : '';
 
+    const detectedModel = (t.model && t.model !== 'Auto-Detect') ? t.model : '';
     let subMeta = escapeHtml(t.ip || '');
-    if (t.location) {
+    if (detectedModel) {
+      subMeta += ` · ${escapeHtml(detectedModel)}`;
+    } else if (t.location) {
       subMeta += ` · ${escapeHtml(t.location)}`;
-    } else if (t.model && t.model !== 'SpeedFace-V5L') {
-      subMeta += ` · ${escapeHtml(t.model)}`;
     }
 
-    const titleAttr = `${escapeHtml(t.name)} (${escapeHtml(t.ip || '')}:${t.port || 4370}) - ${statusText}\nLocation: ${escapeHtml(t.location || 'N/A')}\nClick to view terminal settings`;
+    const titleAttr = `${escapeHtml(t.name)} (${escapeHtml(t.ip || '')}:${t.port || 4370}) - ${statusText}\nModel: ${escapeHtml(detectedModel || 'Auto-Detect')}\nLocation: ${escapeHtml(t.location || 'N/A')}\nClick to view terminal settings`;
 
     return `
       <div class="sidebar-terminal-item ${itemClass}" 
@@ -7001,7 +7175,9 @@ async function loadTerminals() {
   const statAutoSync = document.getElementById('fleetStatAutoSync');
 
   try {
-    const res = await fetch('/api/terminals');
+    const org = getActiveOrgFilter();
+    const orgQ = (org && org !== 'ALL') ? `?orgId=${encodeURIComponent(org)}` : '';
+    const res = await fetch(`/api/terminals${orgQ}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (!data.success) throw new Error(data.error || 'Failed to load terminals');
 
@@ -7080,8 +7256,13 @@ async function loadTerminals() {
             </div>
             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem;">
               <span style="color: #64748b; font-weight: 600;">Hardware Model:</span>
-              <span><strong>${escapeHtml(t.model || 'SpeedFace-V5L')}</strong> ${t.serial_number ? '<span class="font-mono text-muted" style="font-size: 0.72rem;">(' + escapeHtml(t.serial_number) + ')</span>' : ''}</span>
+              <span><strong>${escapeHtml(t.model || 'Auto-Detect')}</strong> ${t.serial_number ? '<span class="font-mono text-muted" style="font-size: 0.72rem;">(' + escapeHtml(t.serial_number) + ')</span>' : ''}</span>
             </div>
+            ${t.firmware ? `
+            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.76rem;">
+              <span style="color: #64748b; font-weight: 600;">Firmware:</span>
+              <span class="font-mono text-muted">${escapeHtml(t.firmware)}</span>
+            </div>` : ''}
             <div class="terminal-metrics-row">
               <div>
                 <div style="color: #64748b; font-size: 0.72rem; text-transform: uppercase; font-weight: 600;">Enrolled Users</div>
@@ -7163,6 +7344,20 @@ async function loadTerminals() {
   }
 }
 
+function setTerminalModelSelectValue(selectEl, modelValue) {
+  if (!selectEl) return;
+  const cleanVal = String(modelValue || '').trim() || 'Auto-Detect';
+  let match = Array.from(selectEl.options).find(opt => opt.value.toLowerCase() === cleanVal.toLowerCase());
+  if (!match) {
+    const opt = document.createElement('option');
+    opt.value = cleanVal;
+    opt.textContent = `${cleanVal} (Auto-Detected)`;
+    selectEl.appendChild(opt);
+    match = opt;
+  }
+  selectEl.value = match.value;
+}
+
 // Modal open/close handlers
 function openAddTerminalModal() {
   const modal = document.getElementById('modalTerminalForm');
@@ -7178,6 +7373,8 @@ function openAddTerminalModal() {
   if (portEl) portEl.value = '4370';
   const commEl = document.getElementById('terminalFormCommKey');
   if (commEl) commEl.value = '0';
+  const modelEl = document.getElementById('terminalFormModel');
+  setTerminalModelSelectValue(modelEl, 'Auto-Detect');
   const enEl = document.getElementById('terminalFormIsEnabled');
   if (enEl) enEl.checked = true;
   const autoEl = document.getElementById('terminalFormAutoSync');
@@ -7221,7 +7418,7 @@ async function openEditTerminalModal(id) {
   const commEl = document.getElementById('terminalFormCommKey');
   if (commEl) commEl.value = t.comm_key || '0';
   const modelEl = document.getElementById('terminalFormModel');
-  if (modelEl) modelEl.value = t.model || 'SpeedFace-V5L';
+  setTerminalModelSelectValue(modelEl, t.model || 'Auto-Detect');
   const locEl = document.getElementById('terminalFormLocation');
   if (locEl) locEl.value = t.location || '';
   const enEl = document.getElementById('terminalFormIsEnabled');
@@ -7255,7 +7452,11 @@ async function testSingleTerminal(id) {
     const res = await fetch(`/api/terminals/${id}/test`, { method: 'POST' });
     const data = await res.json();
     if (data.success && data.online) {
-      showToast(`✓ Connected to ${name} successfully! (IP: ${data.ip || term?.ip})`, 'success', 4000);
+      const idParts = [];
+      if (data.model) idParts.push(`Model: ${data.model}`);
+      if (data.serialNumber) idParts.push(`SN: ${data.serialNumber}`);
+      const idStr = idParts.length > 0 ? ` — ${idParts.join(', ')}` : '';
+      showToast(`✓ Connected to ${name} successfully! (IP: ${data.ip || term?.ip}${idStr})`, 'success', 4500);
     } else {
       showToast(`❌ Connection to ${name} failed: ${data.error || 'Reachable test failed'}`, 'error', 5000);
     }
@@ -7403,7 +7604,7 @@ function initTerminalManagement() {
 
       const res = await fetch(url, {
         method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -7453,11 +7654,19 @@ function initTerminalManagement() {
       const data = await res.json();
 
       if (data.success && data.online) {
+        if (data.model) {
+          const modelEl = document.getElementById('terminalFormModel');
+          setTerminalModelSelectValue(modelEl, data.model);
+        }
+        const detailParts = [`Machine reachable at ${ip}:${port}`];
+        if (data.model) detailParts.push(`Detected Model: ${data.model}`);
+        if (data.serialNumber) detailParts.push(`SN: ${data.serialNumber}`);
+        if (data.firmware) detailParts.push(`FW: ${data.firmware}`);
         if (badge) {
           badge.style.background = '#dcfce7';
           badge.style.color = '#15803d';
           badge.style.border = '1px solid #bbf7d0';
-          badge.textContent = `✓ Connection Successful! Machine reachable at ${ip}:${port}`;
+          badge.textContent = `✓ Connection Successful! ${detailParts.join(' | ')}`;
         }
       } else {
         if (badge) {
@@ -7523,8 +7732,8 @@ async function initDeviceControl() {
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...payload, orgId: getActiveOrgFilter() })
       });
       const data = await res.json();
       if (data.success) {
@@ -7553,8 +7762,8 @@ async function initDeviceControl() {
       showToast('Saving organization details...', 'info');
       const res = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...payload, orgId: getActiveOrgFilter() })
       });
       const data = await res.json();
       if (data.success) {
@@ -7929,84 +8138,8 @@ async function loadDeviceControlData() {
   // 1. Load available network interfaces
   await loadNetworkInterfaces();
 
-  // 2. Load settings
-  try {
-    const sRes = await fetch('/api/settings');
-    const sData = await sRes.json();
-    if (sData.success && sData.settings) {
-      const s = sData.settings;
-      if (s.device_ip) {
-        const elSettingIp = document.getElementById('settingIp');
-        if (elSettingIp) elSettingIp.value = s.device_ip;
-        const elDevIpVal = document.getElementById('devIpVal');
-        if (elDevIpVal) elDevIpVal.textContent = s.device_ip;
-        const elMiniDeviceIp = document.getElementById('miniDeviceIp');
-        if (elMiniDeviceIp) elMiniDeviceIp.textContent = s.device_ip;
-      }
-      if (s.device_port) {
-        const elSettingPort = document.getElementById('settingPort');
-        if (elSettingPort) elSettingPort.value = s.device_port;
-      }
-      if (s.network_interface) {
-        const ifaceSelect = document.getElementById('settingNetworkInterface');
-        if (ifaceSelect) {
-          const opt = Array.from(ifaceSelect.options).find(o => o.value === s.network_interface);
-          if (opt) ifaceSelect.value = s.network_interface;
-        }
-      }
-      if (s.network_interface_ip) {
-        const ifaceIpInput = document.getElementById('settingNetworkInterfaceIp');
-        if (ifaceIpInput) ifaceIpInput.value = s.network_interface_ip;
-      }
-      updateInterfaceSubnetBadge();
-
-      if (s.auto_sync_interval) document.getElementById('settingInterval').value = s.auto_sync_interval;
-      if (s.auto_sync_enabled !== undefined) {
-        document.getElementById('settingAutoSyncEnabled').checked = s.auto_sync_enabled === 'true';
-      }
-
-      // Organization Details (Synced with System Settings & User Management Tab)
-      if (s.org_name) {
-        state.org.org_name = s.org_name;
-        const el = document.getElementById('settingOrgNameTab');
-        if (el) el.value = s.org_name;
-        const heroOrgName = document.getElementById('settingsOrgNameDisplay');
-        if (heroOrgName) heroOrgName.textContent = s.org_name;
-      }
-      if (s.org_subtitle) {
-        state.org.org_subtitle = s.org_subtitle;
-        const el = document.getElementById('settingOrgSubtitleTab');
-        if (el) el.value = s.org_subtitle;
-      }
-      if (s.org_website) {
-        state.org.org_website = s.org_website;
-        const el = document.getElementById('settingOrgWebsiteTab');
-        if (el) el.value = s.org_website;
-      }
-      if (s.org_address) {
-        state.org.org_address = s.org_address;
-        const el = document.getElementById('settingOrgAddressTab');
-        if (el) el.value = s.org_address;
-      }
-      if (s.org_phone) {
-        state.org.org_phone = s.org_phone;
-        const el = document.getElementById('settingOrgPhoneTab');
-        if (el) el.value = s.org_phone;
-      }
-      if (s.org_email) {
-        state.org.org_email = s.org_email;
-        const el = document.getElementById('settingOrgEmailTab');
-        if (el) el.value = s.org_email;
-      }
-      if (s.org_footer) {
-        state.org.org_footer = s.org_footer;
-        const el = document.getElementById('settingOrgFooterTab');
-        if (el) el.value = s.org_footer;
-      }
-
-      prepareReportForPrint();
-    }
-  } catch (err) {}
+  // 2. Load partition-scoped settings
+  await loadPartitionSettings();
 
   // Run connection test to populate live device metrics
   if (!window.IS_CLOUD_MODE) {
@@ -8014,12 +8147,13 @@ async function loadDeviceControlData() {
     loadTimeSyncStatus(false);
   }
   loadSyncLogs();
-  loadTerminals();
 }
 
 async function loadDataResetSummary() {
   try {
-    const res = await fetch('/api/device/data-summary');
+    const org = getActiveOrgFilter();
+    const orgQ = (org && org !== 'ALL') ? `?orgId=${encodeURIComponent(org)}` : '';
+    const res = await fetch(`/api/device/data-summary${orgQ}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (!data.success) return;
 
@@ -9054,7 +9188,10 @@ async function stopAllSync() {
   showToast('Stopping synchronization (Local punches remain 100% safe)...', 'info');
 
   try {
-    const res = await fetch('/api/sync/stop', { method: 'POST' });
+    const res = await fetch('/api/sync/stop', {
+      method: 'POST',
+      headers: typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {}
+    });
     const data = await res.json();
     if (data.success) {
       if (!state.deviceSyncing && !state.cloudSyncing) {
@@ -9118,13 +9255,20 @@ async function stopCloudSync() {
   showToast('Stopping cloud upload (Local punches remain 100% safe)...', 'info');
 
   try {
-    const res = await fetch('/api/firebase/stop-sync', { method: 'POST' });
+    const res = await fetch('/api/firebase/stop-sync', {
+      method: 'POST',
+      headers: typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {}
+    });
     const data = await res.json();
     if (data.success) {
-      if (!state.cloudSyncing) {
-        showToast('Cloud upload is currently idle. Local punches are safely stored in SQLite.', 'info');
+      state.cloudSyncing = false;
+      if (data.syncProgress && typeof updateCloudSyncProgressUI === 'function') {
+        updateCloudSyncProgressUI(data.syncProgress);
+      }
+      if (data.wasSyncing) {
+        showToast('Cloud upload stopped and auto-upload paused. Click "Upload Pending Data Now" anytime to resume.', 'success', 5000);
       } else {
-        showToast('Cloud upload stopped. Local punches are 100% safe in SQLite.', 'success');
+        showToast('Cloud auto-upload paused. Local punches remain 100% safe in SQLite.', 'info', 4500);
       }
     }
     await loadFirebaseStatus();
@@ -9283,17 +9427,26 @@ function debouncedLoadDashboardStats() {
 }
 
 function handleWebSocketMessage(msg) {
+  const activeOrg = getActiveOrgFilter();
+  const isOtherPartition = (evOrg) => {
+    if (!evOrg || !activeOrg || activeOrg === 'ALL') return false;
+    return String(evOrg).trim().toUpperCase() !== String(activeOrg).trim().toUpperCase();
+  };
+
   if (msg.type === 'LIVE_PUNCH') {
     const punch = msg.data;
+    if (isOtherPartition(punch?.org_id || punch?.orgId)) return;
     addLivePunchItem(punch);
     debouncedLoadDashboardStats();
     showToast(`Punch detected: User ${punch.user_id} (${punch.verify_name || 'Face Recognition'})`, 'success');
     if (typeof loadTodayPreview === 'function') setTimeout(loadTodayPreview, 800);
   } else if (msg.type === 'ATTENDANCE_CLOUD_SYNCED') {
+    if (isOtherPartition(msg.data?.orgId)) return;
     if (typeof loadTodayPreview === 'function') loadTodayPreview();
     if (typeof loadLiveFeed === 'function') loadLiveFeed();
     if (typeof loadFirebaseStatus === 'function') loadFirebaseStatus();
   } else if (msg.type === 'NEW_RECORDS_SYNCED') {
+    if (isOtherPartition(msg.data?.orgId)) return;
     showToast(`${msg.data.newCount} new attendance record(s) synced from machine!`, 'info');
     debouncedLoadDashboardStats();
     loadLiveFeed();
@@ -9665,6 +9818,7 @@ async function initShiftsAndHolidays() {
       enable_short_leave: document.getElementById('shiftModalEnableShortLeave').checked ? 1 : 0,
       enable_half_day_calc: document.getElementById('shiftModalEnableHalfDay').checked ? 1 : 0,
       enable_overtime: document.getElementById('shiftModalEnableOt').checked ? 1 : 0,
+      rule_priority: getShiftModalRulePriorityOrder().join(','),
       work_days: workDays,
       is_default: document.getElementById('shiftModalIsDefault').checked ? 1 : 0,
       org_id: getActiveOrgFilter()
@@ -9888,12 +10042,89 @@ async function loadShifts() {
 
     const dayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+    const DEFAULT_SHIFT_RULES = ['morning_grace', 'short_leave', 'half_day', 'overtime'];
+    const parseShiftRuleOrder = (raw) => {
+      const parts = Array.isArray(raw)
+        ? raw
+        : String(raw || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+      const out = [];
+      for (const k of parts) {
+        if (DEFAULT_SHIFT_RULES.includes(k) && !out.includes(k)) out.push(k);
+      }
+      for (const k of DEFAULT_SHIFT_RULES) {
+        if (!out.includes(k)) out.push(k);
+      }
+      return out;
+    };
+
+    const buildRuleMeta = (s) => ({
+      morning_grace: {
+        icon: '⏱️',
+        name: 'Morning Grace Period',
+        enabled: s.enable_morning_grace !== 0,
+        detail: s.enable_morning_grace !== 0
+          ? `+${s.grace_period_mins !== undefined ? s.grace_period_mins : 30}m tolerance • ${s.monthly_grace_days !== undefined ? s.monthly_grace_days : 2} days/month (Morning only)`
+          : 'Disabled ⛔'
+      },
+      short_leave: {
+        icon: '🚪',
+        name: 'Short Leave Rules',
+        enabled: s.enable_short_leave !== 0,
+        detail: s.enable_short_leave !== 0
+          ? `${s.monthly_short_leaves !== undefined ? s.monthly_short_leaves : 2} days/month • M: ${s.morning_short_leave_start || '09:00'}–${s.morning_short_leave_end || '10:00'} | E: ${s.evening_short_leave_start || '14:45'}–${s.evening_short_leave_end || '16:15'}`
+          : 'Disabled ⛔'
+      },
+      half_day: {
+        icon: '🌓',
+        name: 'Half Day & Full Day',
+        enabled: s.enable_half_day_calc !== 0,
+        detail: s.enable_half_day_calc !== 0
+          ? `Half: ${s.half_day_hours || 3.5}h (Late: ${s.late_half_day_hours || 4.0}h) • Full: ${s.full_day_hours || 7.75}h${s.late_cover_end !== 0 ? ' • Late Cover' : ''}`
+          : 'Standard Only ⛔'
+      },
+      overtime: {
+        icon: '⚡',
+        name: 'Overtime (OT)',
+        enabled: s.enable_overtime !== 0,
+        detail: s.enable_overtime !== 0
+          ? `Starts ≥${s.ot_min_mins !== undefined ? s.ot_min_mins : 60}m • +${s.ot_step_mins !== undefined ? s.ot_step_mins : 15}m increments`
+          : 'Disabled ⛔'
+      }
+    });
+
     container.innerHTML = state.shifts.map((s) => {
       const activeDays = (s.work_days || '1,2,3,4,5').split(',').map((d) => parseInt(d.trim(), 10));
-      
+      const ruleOrder = parseShiftRuleOrder(s.rule_priority);
+      const ruleMeta = buildRuleMeta(s);
+
       const daysPills = [1, 2, 3, 4, 5, 6, 0].map((dayIdx) => {
         const isWork = activeDays.includes(dayIdx);
         return `<span class="day-pill ${isWork ? 'workday' : 'offday'}" title="${isWork ? 'Working Day' : 'Weekend Off'}">${dayLabels[dayIdx]}</span>`;
+      }).join('');
+
+      const rulesRowsHtml = ruleOrder.map((ruleKey, idx) => {
+        const meta = ruleMeta[ruleKey];
+        if (!meta) return '';
+        return `
+          <div class="shift-card-rule-row ${meta.enabled ? '' : 'is-disabled'}"
+               draggable="true"
+               data-shift-id="${s.id}"
+               data-rule-key="${ruleKey}">
+            <div class="shift-card-rule-left">
+              <span class="shift-rule-drag-handle" title="Drag to reorder rule priority">⋮⋮</span>
+              <span class="shift-rule-priority-badge">#${idx + 1}</span>
+              <div class="shift-card-rule-text">
+                <span class="shift-card-rule-name">${meta.icon} ${meta.name}</span>
+                <span class="shift-card-rule-detail">${meta.detail}</span>
+              </div>
+            </div>
+            <div class="shift-card-rule-right">
+              <span class="badge ${meta.enabled ? 'badge-in' : 'badge-tag'}" style="font-size: 0.65rem; padding: 2px 6px;">${meta.enabled ? 'ON' : 'OFF'}</span>
+              <button type="button" class="shift-rule-move-btn btn-card-rule-move" data-shift-id="${s.id}" data-rule-key="${ruleKey}" data-move="up" title="Move priority up">▲</button>
+              <button type="button" class="shift-rule-move-btn btn-card-rule-move" data-shift-id="${s.id}" data-rule-key="${ruleKey}" data-move="down" title="Move priority down">▼</button>
+            </div>
+          </div>
+        `;
       }).join('');
 
       return `
@@ -9913,39 +10144,12 @@ async function loadShifts() {
               <span>🕒 ${s.start_time} &mdash; ${s.end_time}</span>
             </div>
 
-            <div class="shift-metrics-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr; gap: 8px;">
-              <div class="shift-metric-item">
-                <span class="shift-metric-label">Morning Grace</span>
-                <span class="shift-metric-val">
-                  ${s.enable_morning_grace !== 0 
-                    ? `+${s.grace_period_mins !== undefined ? s.grace_period_mins : 30}m <span style="font-size:0.72rem;font-weight:normal;color:var(--text-muted);">(${s.monthly_grace_days !== undefined ? s.monthly_grace_days : 2}d/mo)</span>` 
-                    : '<span style="color:var(--text-muted);font-weight:normal;">Disabled ⛔</span>'}
-                </span>
-              </div>
-              <div class="shift-metric-item">
-                <span class="shift-metric-label">Short Leave</span>
-                <span class="shift-metric-val">
-                  ${s.enable_short_leave !== 0 
-                    ? `${s.monthly_short_leaves !== undefined ? s.monthly_short_leaves : 2}d/mo <span style="font-size:0.72rem;font-weight:normal;color:var(--text-muted);">(M:09-10 | E:14:45-16:15)</span>` 
-                    : '<span style="color:var(--text-muted);font-weight:normal;">Disabled ⛔</span>'}
-                </span>
-              </div>
-              <div class="shift-metric-item">
-                <span class="shift-metric-label">Half / Full</span>
-                <span class="shift-metric-val">
-                  ${s.enable_half_day_calc !== 0 
-                    ? `${s.half_day_hours || 3.5}h / ${s.full_day_hours || 7.75}h` 
-                    : '<span style="color:var(--text-muted);font-weight:normal;">Standard ⛔</span>'}
-                </span>
-              </div>
-              <div class="shift-metric-item">
-                <span class="shift-metric-label">Overtime (OT)</span>
-                <span class="shift-metric-val">
-                  ${s.enable_overtime !== 0 
-                    ? `&ge;${s.ot_min_mins !== undefined ? s.ot_min_mins : 60}m <span style="font-size:0.72rem;font-weight:normal;color:var(--text-muted);">(+${s.ot_step_mins !== undefined ? s.ot_step_mins : 15}m step)</span>` 
-                    : '<span style="color:var(--text-muted);font-weight:normal;">Disabled ⛔</span>'}
-                </span>
-              </div>
+            <div class="shift-card-rules-header">
+              <span>Rule Priority Order</span>
+              <span style="font-weight: 500; text-transform: none; font-size: 0.68rem;">Drag ⋮⋮ or ▲▼ to reorder</span>
+            </div>
+            <div class="shift-card-rules-list" data-shift-id="${s.id}">
+              ${rulesRowsHtml}
             </div>
 
             <div style="margin-bottom: 6px;">
@@ -9975,6 +10179,9 @@ async function loadShifts() {
         </div>
       `;
     }).join('');
+
+    // Wire Drag & Drop + Up/Down reordering on every Shift Card's rule list
+    bindShiftCardRuleSorting(container);
 
     // Attach shift listeners
     document.querySelectorAll('.btn-edit-shift').forEach((btn) => {
@@ -10213,6 +10420,10 @@ function openShiftModal(shift = null) {
   document.getElementById('shiftModalEnableHalfDay').checked = isEdit ? (shift.enable_half_day_calc !== 0) : true;
   document.getElementById('shiftModalEnableOt').checked = isEdit ? (shift.enable_overtime !== 0) : true;
 
+  // Apply saved rule priority order inside #shiftModalRulesList and wire drag-and-drop
+  applyShiftModalRuleOrder(isEdit ? shift.rule_priority : 'morning_grace,short_leave,half_day,overtime');
+  initShiftModalRuleDragDrop();
+
   syncShiftModalToggles();
   updateShiftModalHoursHints();
 
@@ -10229,6 +10440,251 @@ function openShiftModal(shift = null) {
 
 function closeShiftModal() {
   document.getElementById('shiftModal').classList.remove('active');
+}
+
+// ==========================================
+// WORKING SHIFT RULE PRIORITY DRAG & DROP HELPERS
+// ==========================================
+const SHIFT_RULE_DEFAULT_ORDER = ['morning_grace', 'short_leave', 'half_day', 'overtime'];
+const SHIFT_RULE_LABELS = {
+  morning_grace: 'Morning Grace',
+  short_leave: 'Short Leave',
+  half_day: 'Half/Full Day',
+  overtime: 'Overtime (OT)'
+};
+
+function normalizeShiftRulePriorityList(raw) {
+  const parts = Array.isArray(raw)
+    ? raw
+    : String(raw || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  const out = [];
+  for (const k of parts) {
+    if (SHIFT_RULE_DEFAULT_ORDER.includes(k) && !out.includes(k)) out.push(k);
+  }
+  for (const k of SHIFT_RULE_DEFAULT_ORDER) {
+    if (!out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+function renumberRuleBadges(containerEl, itemSelector) {
+  if (!containerEl) return;
+  containerEl.querySelectorAll(itemSelector).forEach((item, idx) => {
+    const badge = item.querySelector('.shift-rule-priority-badge');
+    if (badge) badge.textContent = `#${idx + 1}`;
+  });
+}
+
+function getShiftModalRulePriorityOrder() {
+  const list = document.getElementById('shiftModalRulesList');
+  if (!list) return [...SHIFT_RULE_DEFAULT_ORDER];
+  const keys = Array.from(list.querySelectorAll('.shift-rule-item'))
+    .map(el => el.dataset.ruleKey)
+    .filter(Boolean);
+  return normalizeShiftRulePriorityList(keys);
+}
+
+function applyShiftModalRuleOrder(rawPriority) {
+  const list = document.getElementById('shiftModalRulesList');
+  if (!list) return;
+  const order = normalizeShiftRulePriorityList(rawPriority);
+  order.forEach((key) => {
+    const node = list.querySelector(`.shift-rule-item[data-rule-key="${key}"]`);
+    if (node) list.appendChild(node);
+  });
+  renumberRuleBadges(list, '.shift-rule-item');
+}
+
+function initShiftModalRuleDragDrop() {
+  const list = document.getElementById('shiftModalRulesList');
+  if (!list || list.dataset.dndBound === 'true') return;
+  list.dataset.dndBound = 'true';
+
+  let draggedItem = null;
+
+  list.addEventListener('dragstart', (e) => {
+    // Do not hijack dragging when user is selecting text inside form inputs
+    if (e.target && ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'].includes(e.target.tagName)) {
+      e.preventDefault();
+      return;
+    }
+    const item = e.target.closest('.shift-rule-item');
+    if (!item) return;
+    draggedItem = item;
+    item.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', item.dataset.ruleKey || '');
+    }
+  });
+
+  list.addEventListener('dragover', (e) => {
+    if (!draggedItem) return;
+    e.preventDefault();
+    const target = e.target.closest('.shift-rule-item');
+    list.querySelectorAll('.shift-rule-item').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+    if (!target || target === draggedItem) return;
+    const rect = target.getBoundingClientRect();
+    const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+    target.classList.add(isAfter ? 'drag-over-bottom' : 'drag-over-top');
+  });
+
+  list.addEventListener('dragleave', (e) => {
+    const target = e.target.closest('.shift-rule-item');
+    if (target) target.classList.remove('drag-over-top', 'drag-over-bottom');
+  });
+
+  list.addEventListener('drop', (e) => {
+    if (!draggedItem) return;
+    e.preventDefault();
+    const target = e.target.closest('.shift-rule-item');
+    list.querySelectorAll('.shift-rule-item').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+    if (target && target !== draggedItem) {
+      const rect = target.getBoundingClientRect();
+      const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+      if (isAfter) target.after(draggedItem);
+      else target.before(draggedItem);
+      renumberRuleBadges(list, '.shift-rule-item');
+    }
+  });
+
+  list.addEventListener('dragend', () => {
+    if (draggedItem) draggedItem.classList.remove('is-dragging');
+    list.querySelectorAll('.shift-rule-item').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+    draggedItem = null;
+  });
+
+  // Up / Down buttons inside modal
+  list.addEventListener('click', (e) => {
+    const btn = e.target.closest('.shift-rule-move-btn');
+    if (!btn) return;
+    e.preventDefault();
+    const item = btn.closest('.shift-rule-item');
+    if (!item) return;
+    if (btn.dataset.move === 'up' && item.previousElementSibling) {
+      item.previousElementSibling.before(item);
+      renumberRuleBadges(list, '.shift-rule-item');
+    } else if (btn.dataset.move === 'down' && item.nextElementSibling) {
+      item.nextElementSibling.after(item);
+      renumberRuleBadges(list, '.shift-rule-item');
+    }
+  });
+}
+
+async function persistShiftRulePriority(shiftId, orderedKeys) {
+  const cleanOrder = normalizeShiftRulePriorityList(orderedKeys);
+  const rulePriorityStr = cleanOrder.join(',');
+  try {
+    const orgId = getActiveOrgFilter();
+    const res = await fetch(`/api/shifts/${shiftId}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Organization-Id': orgId,
+        ...(typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {})
+      },
+      body: JSON.stringify({ rule_priority: rulePriorityStr, org_id: orgId })
+    });
+    const data = await res.json();
+    if (data.success) {
+      const shiftObj = (state.shifts || []).find(x => String(x.id) === String(shiftId));
+      if (shiftObj) {
+        shiftObj.rule_priority = rulePriorityStr;
+        const editBtn = document.querySelector(`.shift-card .btn-edit-shift[data-shift]`);
+        // Refresh cached data-shift attribute on this card's Edit button
+        const card = document.querySelector(`.shift-card-rules-list[data-shift-id="${shiftId}"]`)?.closest('.shift-card');
+        const btn = card ? card.querySelector('.btn-edit-shift') : editBtn;
+        if (btn && shiftObj) btn.dataset.shift = JSON.stringify(shiftObj);
+      }
+      const readable = cleanOrder.map((k, i) => `${i + 1}. ${SHIFT_RULE_LABELS[k] || k}`).join(' → ');
+      showToast(`Rule priority updated: ${readable}`, 'success', 3500);
+    } else {
+      showToast(data.error || 'Failed to update rule priority', 'error');
+      await loadShifts();
+    }
+  } catch (err) {
+    showToast(`Failed to save rule priority: ${err.message}`, 'error');
+    await loadShifts();
+  }
+}
+
+function bindShiftCardRuleSorting(container) {
+  if (!container) return;
+  container.querySelectorAll('.shift-card-rules-list').forEach((listEl) => {
+    const shiftId = listEl.dataset.shiftId;
+    let draggedRow = null;
+
+    listEl.addEventListener('dragstart', (e) => {
+      const row = e.target.closest('.shift-card-rule-row');
+      if (!row) return;
+      draggedRow = row;
+      row.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', row.dataset.ruleKey || '');
+      }
+    });
+
+    listEl.addEventListener('dragover', (e) => {
+      if (!draggedRow) return;
+      e.preventDefault();
+      const target = e.target.closest('.shift-card-rule-row');
+      listEl.querySelectorAll('.shift-card-rule-row').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+      if (!target || target === draggedRow) return;
+      const rect = target.getBoundingClientRect();
+      const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+      target.classList.add(isAfter ? 'drag-over-bottom' : 'drag-over-top');
+    });
+
+    listEl.addEventListener('dragleave', (e) => {
+      const target = e.target.closest('.shift-card-rule-row');
+      if (target) target.classList.remove('drag-over-top', 'drag-over-bottom');
+    });
+
+    listEl.addEventListener('drop', async (e) => {
+      if (!draggedRow) return;
+      e.preventDefault();
+      const target = e.target.closest('.shift-card-rule-row');
+      listEl.querySelectorAll('.shift-card-rule-row').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+      if (target && target !== draggedRow) {
+        const rect = target.getBoundingClientRect();
+        const isAfter = (e.clientY - rect.top) > (rect.height / 2);
+        if (isAfter) target.after(draggedRow);
+        else target.before(draggedRow);
+        renumberRuleBadges(listEl, '.shift-card-rule-row');
+        const newOrder = Array.from(listEl.querySelectorAll('.shift-card-rule-row')).map(r => r.dataset.ruleKey);
+        await persistShiftRulePriority(shiftId, newOrder);
+      }
+    });
+
+    listEl.addEventListener('dragend', () => {
+      if (draggedRow) draggedRow.classList.remove('is-dragging');
+      listEl.querySelectorAll('.shift-card-rule-row').forEach(el => el.classList.remove('drag-over-top', 'drag-over-bottom'));
+      draggedRow = null;
+    });
+
+    listEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('.btn-card-rule-move');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const row = btn.closest('.shift-card-rule-row');
+      if (!row) return;
+      let moved = false;
+      if (btn.dataset.move === 'up' && row.previousElementSibling) {
+        row.previousElementSibling.before(row);
+        moved = true;
+      } else if (btn.dataset.move === 'down' && row.nextElementSibling) {
+        row.nextElementSibling.after(row);
+        moved = true;
+      }
+      if (moved) {
+        renumberRuleBadges(listEl, '.shift-card-rule-row');
+        const newOrder = Array.from(listEl.querySelectorAll('.shift-card-rule-row')).map(r => r.dataset.ruleKey);
+        await persistShiftRulePriority(shiftId, newOrder);
+      }
+    });
+  });
 }
 
 let uploadedHolidaysCache = [];
@@ -10592,13 +11048,15 @@ async function confirmEmployeesImport() {
   }
 
   try {
+    const activeOrg = getActiveOrgFilter();
     const res = await fetch('/api/employees/upload', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         employees: uploadedEmployeesCache,
         replaceExisting: isReplace,
-        syncToDevice: syncToDevice
+        syncToDevice: syncToDevice,
+        org_id: (activeOrg && activeOrg !== 'ALL') ? activeOrg : undefined
       })
     });
     const data = await res.json();
@@ -11661,9 +12119,54 @@ function initFirebaseSync() {
     autoTag.style.border = '1px solid #bbf7d0';
   }
 
-  // 1. Config Form Submit - Auto-Pair with Cloud
+  // 1. Config Form Submit - Auto-Pair with Cloud & Save Adjustable Sync Date Range
   const configForm = document.getElementById('firestoreConfigForm');
   const btnSave = document.getElementById('btnSaveFirestoreConfig');
+  const rangeModeSelect = document.getElementById('settingFirestoreRangeMode');
+  const daysBackWrap = document.getElementById('settingFirestoreDaysBackWrap');
+  const daysBackInput = document.getElementById('settingFirestoreDaysBack');
+  const customDatesWrap = document.getElementById('settingFirestoreCustomDatesWrap');
+  const startDateInput = document.getElementById('settingFirestoreStartDate');
+  const endDateInput = document.getElementById('settingFirestoreEndDate');
+  const latestOnTimeChk = document.getElementById('settingFirestoreLatestOnTime');
+
+  function syncFirestoreRangeInputsVisibility() {
+    const mode = rangeModeSelect ? rangeModeSelect.value : 'rolling';
+    if (daysBackWrap) daysBackWrap.style.display = (mode === 'rolling') ? 'block' : 'none';
+    if (customDatesWrap) customDatesWrap.style.display = (mode === 'custom') ? 'grid' : 'none';
+    if (latestOnTimeChk && mode === 'latest') {
+      latestOnTimeChk.checked = true;
+    }
+  }
+  window.syncFirestoreRangeInputsVisibility = syncFirestoreRangeInputsVisibility;
+
+  rangeModeSelect?.addEventListener('change', syncFirestoreRangeInputsVisibility);
+
+  document.querySelectorAll('.btn-fb-range-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.preset;
+      const todayStr = typeof getLocalYmd === 'function' ? getLocalYmd() : new Date().toISOString().slice(0, 10);
+      if (preset === 'latest') {
+        if (rangeModeSelect) rangeModeSelect.value = 'latest';
+        if (latestOnTimeChk) latestOnTimeChk.checked = true;
+      } else if (preset === '7d' || preset === '14d' || preset === '30d') {
+        if (rangeModeSelect) rangeModeSelect.value = 'rolling';
+        if (daysBackInput) daysBackInput.value = preset.replace('d', '');
+      } else if (preset === 'this-month') {
+        if (rangeModeSelect) rangeModeSelect.value = 'custom';
+        if (startDateInput) startDateInput.value = `${todayStr.slice(0, 7)}-01`;
+        if (endDateInput) endDateInput.value = '';
+      } else if (preset === 'custom') {
+        if (rangeModeSelect) rangeModeSelect.value = 'custom';
+        if (startDateInput && !startDateInput.value) startDateInput.value = `${todayStr.slice(0, 7)}-01`;
+        if (endDateInput && !endDateInput.value) endDateInput.value = todayStr;
+      }
+      syncFirestoreRangeInputsVisibility();
+    });
+  });
+
+  syncFirestoreRangeInputsVisibility();
+
   configForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const orgName = orgNameInput?.value.trim() || '';
@@ -11672,22 +12175,42 @@ function initFirebaseSync() {
     const intervalSeconds = document.getElementById('settingFirestoreInterval')?.value || '60';
     const autoSync = document.getElementById('settingFirestoreAutoSync')?.checked;
     const enabled = document.getElementById('settingFirestoreEnabled')?.checked;
+    const syncRangeMode = rangeModeSelect?.value || 'rolling';
+    const syncDaysBack = parseInt(daysBackInput?.value, 10) || 7;
+    const syncStartDate = startDateInput?.value || '';
+    const syncEndDate = endDateInput?.value || '';
+    const syncLatestOnTime = latestOnTimeChk ? latestOnTimeChk.checked : true;
 
     const origSaveText = btnSave ? btnSave.innerHTML : '';
     if (btnSave) {
       btnSave.disabled = true;
-      btnSave.innerHTML = `<span class="spin" style="width:12px;height:12px;border:2px solid #fff;border-top-color:transparent;border-radius:50%;display:inline-block;margin-right:6px;"></span> Pairing with Cloud...`;
+      btnSave.innerHTML = `<span class="spin" style="width:12px;height:12px;border:2px solid #fff;border-top-color:transparent;border-radius:50%;display:inline-block;margin-right:6px;"></span> Saving...`;
     }
 
     try {
       const res = await fetch('/api/firebase/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orgId, orgName, intervalSeconds, autoSync, enabled })
+        headers: {
+          'Content-Type': 'application/json',
+          ...(typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {})
+        },
+        body: JSON.stringify({
+          orgId,
+          orgName,
+          intervalSeconds,
+          autoSync,
+          enabled,
+          syncRangeMode,
+          syncDaysBack,
+          syncStartDate,
+          syncEndDate,
+          syncLatestOnTime
+        })
       });
       const data = await res.json();
       if (data.success) {
-        showToast(`🏛️ Successfully paired with Cloud Organization: "${data.orgName}" (Partition: organizations/${data.orgId})!`, 'success', 5000);
+        const rangeLabel = data.status?.syncDateRange?.label || syncRangeMode;
+        showToast(`🏛️ Saved Cloud Sync settings for "${data.orgName}" — Window: ${rangeLabel}`, 'success', 5000);
         updateFirebaseStatusUI(data.status);
       } else {
         showToast(data.error || 'Failed to pair with cloud', 'error');
@@ -11992,11 +12515,16 @@ function initFirebaseSync() {
     try {
       const res = await fetch('/api/firebase/sync-all', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: true, daysBack: 30 })
+        headers: {
+          'Content-Type': 'application/json',
+          ...(typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {})
+        },
+        body: JSON.stringify({ force: true })
       });
       const data = await res.json();
-      if (data.success) {
+      if (data.stopped) {
+        showToast('Master Cloud Sync stopped by user. Local punches remain 100% safe.', 'info', 5000);
+      } else if (data.success) {
         showToast(`✓ Master Cloud Sync complete: ${data.totalItemsDownloaded || 0} cloud items checked, ${data.totalItemsUploaded || 0} local items pushed!`, 'success', 6000);
       } else {
         showToast(data.error || data.message || 'Master Cloud Sync could not complete', 'error');
@@ -12315,7 +12843,9 @@ function initFirebaseSync() {
 
 async function loadFirebaseStatus() {
   try {
-    const res = await fetch('/api/firebase/status');
+    const org = getActiveOrgFilter();
+    const orgQ = (org && org !== 'ALL') ? `?orgId=${encodeURIComponent(org)}` : '';
+    const res = await fetch(`/api/firebase/status${orgQ}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (data.success && data.status) {
       updateFirebaseStatusUI(data.status);
@@ -13021,15 +13551,56 @@ function updateFirebaseStatusUI(status) {
   }
 
   if (pendingKpi) {
+    const rangeLabel = status.syncDateRange?.label || 'Configured Range';
+    const outOfRange = Number(stats.outOfRangePending || 0);
     if ((stats.pendingAttendance || 0) > 0) {
       pendingKpi.style.borderColor = '#f59e0b';
       pendingKpi.style.background = '#fffbeb';
-      if (pendingSubtext) pendingSubtext.textContent = 'Waiting to upload (offline queue safe)';
+      if (pendingSubtext) {
+        pendingSubtext.textContent = outOfRange > 0
+          ? `${rangeLabel} (${outOfRange.toLocaleString()} older local-only)`
+          : `Queued in ${rangeLabel}`;
+      }
     } else {
       pendingKpi.style.borderColor = '#bfdbfe';
       pendingKpi.style.background = '#eff6ff';
-      if (pendingSubtext) pendingSubtext.textContent = 'All local punches backed up!';
+      if (pendingSubtext) {
+        pendingSubtext.textContent = outOfRange > 0
+          ? `Synced for ${rangeLabel} (${outOfRange.toLocaleString()} older local-only)`
+          : `All punches backed up (${rangeLabel})`;
+      }
     }
+  }
+
+  // Sync Date Range Controls & Badge
+  const rangeBadge = document.getElementById('fbActiveRangeBadge');
+  const rangeModeEl = document.getElementById('settingFirestoreRangeMode');
+  const daysBackEl = document.getElementById('settingFirestoreDaysBack');
+  const startDateEl = document.getElementById('settingFirestoreStartDate');
+  const endDateEl = document.getElementById('settingFirestoreEndDate');
+  const latestOnTimeEl = document.getElementById('settingFirestoreLatestOnTime');
+
+  if (rangeBadge && status.syncDateRange?.label) {
+    const inRangeCnt = Number(stats.inRangeTotal || 0).toLocaleString();
+    rangeBadge.textContent = `${status.syncDateRange.label} • ${inRangeCnt} recs`;
+  }
+  if (rangeModeEl && document.activeElement !== rangeModeEl && status.syncRangeMode) {
+    rangeModeEl.value = status.syncRangeMode;
+  }
+  if (daysBackEl && document.activeElement !== daysBackEl && status.syncDaysBack !== undefined) {
+    daysBackEl.value = status.syncDaysBack;
+  }
+  if (startDateEl && document.activeElement !== startDateEl && status.syncStartDate !== undefined) {
+    startDateEl.value = status.syncStartDate || '';
+  }
+  if (endDateEl && document.activeElement !== endDateEl && status.syncEndDate !== undefined) {
+    endDateEl.value = status.syncEndDate || '';
+  }
+  if (latestOnTimeEl && document.activeElement !== latestOnTimeEl && status.syncLatestOnTime !== undefined) {
+    latestOnTimeEl.checked = Boolean(status.syncLatestOnTime);
+  }
+  if (typeof window.syncFirestoreRangeInputsVisibility === 'function') {
+    window.syncFirestoreRangeInputsVisibility();
   }
 
   if (statLastSync) {
@@ -13153,7 +13724,11 @@ window.handleUserLoginSubmit = async function() {
   }
 
   try {
-    const res = await fetch(`/api/user-login/timesheet?fingerprintId=${encodeURIComponent(fingerprintId)}&month=${encodeURIComponent(month)}`);
+    const org = getActiveOrgFilter();
+    const orgQ = (org && org !== 'ALL') ? `&orgId=${encodeURIComponent(org)}` : '';
+    const res = await fetch(`/api/user-login/timesheet?fingerprintId=${encodeURIComponent(fingerprintId)}&month=${encodeURIComponent(month)}${orgQ}`, {
+      headers: getApiAuthHeaders()
+    });
     const data = await res.json();
 
     if (!res.ok || !data.success) {
@@ -13496,12 +14071,15 @@ window.systemLogout = function (e, reason) {
   }
   state.currentUser = null;
   state.authToken = null;
+  state.selectedOrgPartition = null;
+  state.activePartition = null;
   try {
     localStorage.removeItem('speedface_auth_user');
     localStorage.removeItem('speedface_auth_token');
     sessionStorage.removeItem('speedface_auth_user');
     sessionStorage.removeItem('speedface_auth_token');
   } catch (err) {}
+  resetFrontendPartitionCaches(getActiveOrgFilter());
 
   applyRolePermissions(null);
   lockSystem();
@@ -13605,8 +14183,8 @@ function setIdleTimeout(mins, save = false) {
   if (save) {
     return fetch('/api/settings', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_idle_timeout_mins: String(parsed) })
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ session_idle_timeout_mins: String(parsed), orgId: getActiveOrgFilter() })
     }).then(r => r.json()).catch(err => ({ success: false, error: err.message }));
   }
   return Promise.resolve({ success: true, timeoutMins: parsed });
@@ -13615,7 +14193,9 @@ window.setIdleTimeout = setIdleTimeout;
 
 async function loadIdleTimeoutSettings() {
   try {
-    const res = await fetch('/api/settings');
+    const org = getActiveOrgFilter();
+    const orgQ = (org && org !== 'ALL') ? `?orgId=${encodeURIComponent(org)}` : '';
+    const res = await fetch(`/api/settings${orgQ}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (data.success && data.settings && data.settings.session_idle_timeout_mins !== undefined) {
       setIdleTimeout(data.settings.session_idle_timeout_mins, false);
@@ -13978,29 +14558,29 @@ function initSystemAuth() {
       const data = await res.json();
 
       if (data.success && data.user) {
+        const cleanOrgId = String(data.user.orgId || orgId).trim().toUpperCase();
+        data.user.orgId = cleanOrgId;
         state.currentUser = data.user;
         state.authToken = data.token;
+        state.selectedOrgPartition = cleanOrgId;
+        state.activePartition = cleanOrgId;
         try {
           localStorage.setItem('speedface_auth_user', JSON.stringify(data.user));
-          localStorage.setItem('speedface_cloud_org_id', data.user.orgId);
+          localStorage.setItem('speedface_cloud_org_id', cleanOrgId);
           if (data.token) localStorage.setItem('speedface_auth_token', data.token);
-        if (window.RBAC) {
-          window.RBAC.setSession(data.token, data.user);
-        }
-        if (window.PartitionManager) {
-          window.PartitionManager.setActivePartition(data.user.orgId);
-          window.PartitionManager.populateDropdowns();
-        }
+          if (window.RBAC) {
+            window.RBAC.setSession(data.token, data.user);
+          }
+          if (window.PartitionManager) {
+            window.PartitionManager.setActivePartition(cleanOrgId);
+            window.PartitionManager.populateDropdowns(null, data.user.orgName || cleanOrgId);
+          }
         } catch (e) {}
 
         unlockSystem();
         applyRolePermissions(data.user);
-        await switchOrganizationPartitionUI(data.user.orgId, data.user.orgName);
-        showToast(`Welcome back, ${data.user.displayName}! Signed in with ${data.user.role.toUpperCase()} role under partition "${data.user.orgId}".`, 'success', 5000);
-
-        if (state.currentTab === 'tab-settings') {
-          loadOrganizationUsers();
-        }
+        await switchOrganizationPartitionUI(cleanOrgId, data.user.orgName, { force: true });
+        showToast(`Welcome back, ${data.user.displayName}! Signed in with ${data.user.role.toUpperCase()} role under partition "${data.user.orgName || cleanOrgId}".`, 'success', 5000);
       } else {
         if (alertBox) {
           alertBox.style.display = 'block';
@@ -14112,11 +14692,13 @@ function applyRolePermissions(user) {
   }
 
   const roleColors = {
+    super_admin: { bg: '#7c3aed', text: '#fff' },
     admin: { bg: '#0284c7', text: '#fff' },
     manager: { bg: '#059669', text: '#fff' },
-    staff: { bg: '#7c3aed', text: '#fff' }
+    staff: { bg: '#64748b', text: '#fff' }
   };
   const color = roleColors[role] || roleColors.staff;
+  const isAdminRole = (role === 'admin' || role === 'super_admin');
 
   if (headerRole) {
     headerRole.textContent = role.toUpperCase();
@@ -14155,7 +14737,7 @@ function applyRolePermissions(user) {
   if (addUserOrgId) addUserOrgId.textContent = curOrgId;
 
   // 2. Adjust Tab Navigation based on Role
-  if (role === 'admin') {
+  if (isAdminRole) {
     if (navDevice) { navDevice.style.display = 'flex'; navDevice.title = 'Device Control (Admin)'; }
     if (navApi) { navApi.style.display = 'flex'; navApi.title = 'API Service'; }
     if (navShifts) { navShifts.style.display = 'flex'; }
@@ -14195,10 +14777,14 @@ function applyRolePermissions(user) {
   }
 
   // 3. Prevent non-admins from staying on restricted tabs
-  if (role !== 'admin' && ['tab-device', 'tab-api', 'tab-settings'].includes(state.currentTab)) {
+  if (!isAdminRole && ['tab-device', 'tab-api', 'tab-settings'].includes(state.currentTab)) {
     switchTab('tab-dashboard');
   } else if (role === 'staff' && ['tab-shifts', 'tab-employees'].includes(state.currentTab)) {
     switchTab('tab-dashboard');
+  }
+
+  if (window.RBAC && typeof window.RBAC.applyUIPermissions === 'function') {
+    window.RBAC.applyUIPermissions();
   }
 }
 
@@ -14229,10 +14815,10 @@ async function initSettingsTab() {
 async function loadOrganizationUsers() {
   const tbody = document.getElementById('tbodyOrgUsers');
   const badgeCount = document.getElementById('badgeTotalUsersCount');
-  const curOrg = state.currentUser?.orgId || localStorage.getItem('speedface_cloud_org_id') || 'DSOFFICE_LUNUGAMWEHERA';
+  const curOrg = getActiveOrgFilter();
 
   try {
-    const res = await fetch(`/api/auth/users?orgId=${encodeURIComponent(curOrg)}`);
+    const res = await fetch(`/api/auth/users?orgId=${encodeURIComponent(curOrg)}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
     if (data.success && Array.isArray(data.users)) {
       orgUsersList = data.users;
@@ -14580,7 +15166,7 @@ let mobileAppEmployeesCache = [];
 let isMobileAppUsersPanelInitialized = false;
 
 function getActiveMobileOrgId() {
-  return state.currentUser?.orgId || localStorage.getItem('speedface_cloud_org_id') || 'DSOFFICE_LUNUGAMWEHERA';
+  return getActiveOrgFilter();
 }
 
 function initMobileAppUsersPanel() {
@@ -15030,8 +15616,8 @@ function initOrgSettingsTabForm() {
       showToast('Saving organization letterhead details...', 'info');
       const res = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...payload, orgId: getActiveOrgFilter() })
       });
       const data = await res.json();
       if (data.success) {

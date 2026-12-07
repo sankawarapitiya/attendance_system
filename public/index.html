@@ -10,7 +10,45 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css?v=3.6.0">
+  <link rel="stylesheet" href="css/style.css?v=3.7.3">
+  <script>
+    // Instant Dark Mode bootstrap (prevents white flash on load)
+    (function() {
+      try {
+        var saved = localStorage.getItem('sf_theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var initial = (saved === 'dark' || saved === 'light') ? saved : (prefersDark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', initial);
+      } catch (e) {}
+    })();
+
+    window.applyTheme = function(theme) {
+      var next = (theme === 'dark') ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('sf_theme', next); } catch (e) {}
+      var btn = document.getElementById('btnToggleDarkMode');
+      if (btn) {
+        var iconSun = btn.querySelector('.theme-icon-sun');
+        var iconMoon = btn.querySelector('.theme-icon-moon');
+        var label = btn.querySelector('.theme-toggle-label');
+        if (iconSun) iconSun.style.display = (next === 'dark') ? 'inline-block' : 'none';
+        if (iconMoon) iconMoon.style.display = (next === 'dark') ? 'none' : 'inline-block';
+        if (label) label.textContent = (next === 'dark') ? 'Light' : 'Dark';
+        btn.setAttribute('aria-pressed', next === 'dark' ? 'true' : 'false');
+        btn.title = next === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode';
+      }
+    };
+
+    window.toggleTheme = function() {
+      var current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      window.applyTheme(current === 'dark' ? 'light' : 'dark');
+    };
+
+    document.addEventListener('DOMContentLoaded', function() {
+      var current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      window.applyTheme(current);
+    });
+  </script>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>">
   <script>
     // Immediate global handlers to ensure zero ReferenceError on early clicks
@@ -328,6 +366,25 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <!-- Dark / Light Mode Toggle -->
+          <button type="button" class="theme-toggle-btn" id="btnToggleDarkMode" onclick="window.toggleTheme()" aria-label="Toggle Dark Mode" aria-pressed="false" title="Switch to Dark Mode">
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;display:none;">
+              <circle cx="12" cy="12" r="5"></circle>
+              <line x1="12" y1="1" x2="12" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="23"></line>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+              <line x1="1" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="12" x2="23" y2="12"></line>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+            </svg>
+            <span class="theme-toggle-label">Dark</span>
+          </button>
+
           <!-- Multi-Organization Partition Switcher -->
           <div class="header-org-switcher" id="headerOrgSwitcherContainer" title="Active Organization Cloud Partition" style="display: inline-flex; align-items: center; gap: 7px; background: #fff; border: 1.5px solid #0284c7; border-radius: 8px; padding: 4px 10px; box-shadow: 0 1px 3px rgba(2,132,199,0.12);">
             <span style="font-size: 0.95rem;">🏛️</span>
@@ -1167,7 +1224,8 @@
                   <select id="filterEmpStatusType">
                     <option value="all">All Statuses</option>
                     <option value="Permanent">Permanent</option>
-                    <option value="Temperory">Temporary</option>
+                    <option value="Temporary">Temporary</option>
+                    <option value="Probation">Probation</option>
                     <option value="Contract">Contract</option>
                     <option value="Trainee">Trainee</option>
                   </select>
@@ -6742,6 +6800,58 @@
                     <label for="settingFirestoreEnabled" style="font-weight: 600;">Enable Cloud Firestore Sync Engine</label>
                   </div>
 
+                  <!-- Adjustable Attendance Cloud Sync Date Range & Live On-Time Option -->
+                  <div id="fbSyncDateRangeBox" style="margin: 14px 0; padding: 14px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;">
+                      <label for="settingFirestoreRangeMode" style="margin: 0; font-weight: 700; font-size: 0.88rem; color: #0f172a; display: flex; align-items: center; gap: 6px;">
+                        📅 Attendance Cloud Sync Date Range
+                      </label>
+                      <span id="fbActiveRangeBadge" class="badge" style="background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-size: 0.72rem; font-weight: 700; padding: 3px 8px;">Last 7 Days</span>
+                    </div>
+
+                    <div style="display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 10px;">
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="latest" style="font-size: 0.72rem; padding: 2px 8px;">⚡ Latest On Time</button>
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="7d" style="font-size: 0.72rem; padding: 2px 8px;">Last 7 Days</button>
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="14d" style="font-size: 0.72rem; padding: 2px 8px;">Last 14 Days</button>
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="30d" style="font-size: 0.72rem; padding: 2px 8px;">Last 30 Days</button>
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="this-month" style="font-size: 0.72rem; padding: 2px 8px;">This Month</button>
+                      <button type="button" class="btn btn-xs btn-outline btn-fb-range-preset" data-preset="custom" style="font-size: 0.72rem; padding: 2px 8px;">Custom</button>
+                    </div>
+
+                    <div class="form-group" style="margin-bottom: 10px;">
+                      <select id="settingFirestoreRangeMode" class="form-control" style="font-size: 0.84rem;">
+                        <option value="latest">⚡ Latest Records Only (Sync On Time / Today)</option>
+                        <option value="rolling" selected>📅 Rolling Window (Last N Days + Live Today)</option>
+                        <option value="custom">🗓️ Custom Date Range (From → To)</option>
+                        <option value="all">🗄️ All Historical Records (Entire Log)</option>
+                      </select>
+                    </div>
+
+                    <div id="settingFirestoreDaysBackWrap" class="form-group" style="margin-bottom: 10px;">
+                      <label for="settingFirestoreDaysBack" style="font-size: 0.78rem; font-weight: 600; color: #334155;">Rolling Sync Window (Days)</label>
+                      <input type="number" id="settingFirestoreDaysBack" class="form-control" value="7" min="1" max="365" style="font-size: 0.84rem;">
+                      <small class="form-hint">Only attendance records from the last N days are synced to Cloud Firestore. Older logs stay safely in local SQLite.</small>
+                    </div>
+
+                    <div id="settingFirestoreCustomDatesWrap" style="display: none; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px;">
+                      <div class="form-group" style="margin-bottom: 0;">
+                        <label for="settingFirestoreStartDate" style="font-size: 0.78rem; font-weight: 600; color: #334155;">From Date</label>
+                        <input type="date" id="settingFirestoreStartDate" class="form-control" style="font-size: 0.82rem; padding: 5px 8px;">
+                      </div>
+                      <div class="form-group" style="margin-bottom: 0;">
+                        <label for="settingFirestoreEndDate" style="font-size: 0.78rem; font-weight: 600; color: #334155;">To Date (optional)</label>
+                        <input type="date" id="settingFirestoreEndDate" class="form-control" style="font-size: 0.82rem; padding: 5px 8px;">
+                      </div>
+                    </div>
+
+                    <div class="form-check" style="margin-bottom: 0; padding-top: 4px; border-top: 1px dashed #cbd5e1;">
+                      <input type="checkbox" id="settingFirestoreLatestOnTime" checked>
+                      <label for="settingFirestoreLatestOnTime" style="font-size: 0.82rem; font-weight: 600; color: #0f766e;">
+                        ⚡ Always Sync Latest Records On Time (Live Push today's new punches immediately)
+                      </label>
+                    </div>
+                  </div>
+
                   <div style="display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap;">
                     <button type="submit" class="btn btn-primary btn-sm" id="btnSaveFirestoreConfig">
                       🔗 Save &amp; Pair with Cloud
@@ -7699,7 +7809,7 @@ Loading application logs...
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
             <div class="form-group">
               <label>FingerPrint ID (Device ID)</label>
-              <input type="text" id="modalUserId" class="form-control font-mono font-bold" readonly style="background: #f1f5f9;">
+              <input type="text" id="modalUserId" class="form-control font-mono font-bold" readonly>
             </div>
             <div class="form-group">
               <label>Employee Service ID</label>
@@ -7729,6 +7839,28 @@ Loading application logs...
           <div class="form-group">
             <label>Full Employee Name</label>
             <input type="text" id="modalName" class="form-control" placeholder="e.g. I.L. WILRAMANAYAKA" required>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label>First Name</label>
+              <input type="text" id="modalFirstName" class="form-control" placeholder="Optional first name">
+            </div>
+            <div class="form-group">
+              <label>Last Name</label>
+              <input type="text" id="modalLastName" class="form-control" placeholder="Optional last name">
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label>RFID / Badge Card No</label>
+              <input type="text" id="modalCardNo" class="form-control font-mono" placeholder="e.g. 12345678">
+            </div>
+            <div class="form-group">
+              <label>Order Rank</label>
+              <input type="text" id="modalOrderById" class="form-control font-mono" placeholder="e.g. 1, 2, 3">
+            </div>
           </div>
 
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
@@ -7824,8 +7956,8 @@ Loading application logs...
 
           <div class="form-group form-check" style="margin-top: 8px; background: #f0fdf4; padding: 12px; border-radius: 8px; border: 1px solid #bbf7d0;">
             <input type="checkbox" id="modalSyncDevice" checked>
-            <label for="modalSyncDevice" style="font-weight: 600; color: #166534; cursor: pointer;">
-              Sync Name & Role with SpeedFace terminal (192.168.10.15) immediately
+            <label for="modalSyncDevice" id="modalSyncDeviceLabel" style="font-weight: 600; color: #166534; cursor: pointer;">
+              Sync Name &amp; Role with active biometric terminal immediately
             </label>
           </div>
         </div>
@@ -8050,143 +8182,173 @@ Loading application logs...
             </div>
           </div>
 
-          <!-- Morning Grace Period Card (Stacked) -->
-          <div style="background: var(--bg-hover, #f8fafc); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px;">
-                ⏱️ Morning Grace Period Rules
-              </span>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0;">
-                <input type="checkbox" id="shiftModalEnableGrace" checked>
-                <span>Enable Grace Period</span>
-              </label>
-            </div>
-            <div id="shiftModalGraceBody" style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; transition: opacity 0.2s ease;">
-              <div class="form-group" style="margin-bottom: 0;">
-                <label>Arrival Grace (Minutes)</label>
-                <input type="number" id="shiftModalGrace" class="form-control" min="0" max="120" value="30" required>
-                <span class="text-xs text-muted">Morning arrival tolerance beyond start time</span>
-              </div>
-              <div class="form-group" style="margin-bottom: 0;">
-                <label>Max Grace Days / Month</label>
-                <input type="number" id="shiftModalMonthlyGrace" class="form-control" min="0" max="31" value="2" required>
-                <span class="text-xs text-muted">Allowed per calendar month</span>
-              </div>
-            </div>
+          <!-- Draggable Rule Evaluation Priority List -->
+          <div class="shift-rules-priority-header">
+            <span>📋 Rule Evaluation Priority Order (Drag &amp; drop or use ▲ ▼ — #1 runs first)</span>
           </div>
-
-          <!-- Short Leave Card (Stacked) -->
-          <div style="background: var(--bg-hover, #f8fafc); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px;">
-                🚪 Short Leave Conditions &amp; Rules
-              </span>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0;">
-                <input type="checkbox" id="shiftModalEnableShortLeave" checked>
-                <span>Enable Short Leave</span>
-              </label>
-            </div>
-            <div id="shiftModalShortLeaveBody" style="transition: opacity 0.2s ease;">
-              <div style="display: grid; grid-template-columns: 1fr 1.4fr 1.4fr; gap: 14px; margin-bottom: 10px;">
+          <div id="shiftModalRulesList" class="shift-rules-sortable">
+            <!-- Morning Grace Period Card (Draggable) -->
+            <div class="shift-rule-item" draggable="true" data-rule-key="morning_grace">
+              <div class="shift-rule-item-header">
+                <div class="shift-rule-item-title-wrap">
+                  <span class="shift-rule-drag-handle" title="Drag to change priority">⋮⋮</span>
+                  <span class="shift-rule-priority-badge">#1</span>
+                  <span class="shift-rule-item-title">⏱️ Morning Grace Period Rules</span>
+                </div>
+                <div class="shift-rule-item-controls">
+                  <button type="button" class="shift-rule-move-btn" data-move="up" title="Move priority up">▲</button>
+                  <button type="button" class="shift-rule-move-btn" data-move="down" title="Move priority down">▼</button>
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0; margin-left: 6px;">
+                    <input type="checkbox" id="shiftModalEnableGrace" checked>
+                    <span>Enable Grace Period</span>
+                  </label>
+                </div>
+              </div>
+              <div id="shiftModalGraceBody" style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; transition: opacity 0.2s ease;">
                 <div class="form-group" style="margin-bottom: 0;">
-                  <label>Max Days / Month</label>
-                  <input type="number" id="shiftModalMonthlyShortLeaves" class="form-control" min="0" max="31" value="2" required>
+                  <label>Arrival Grace (Minutes)</label>
+                  <input type="number" id="shiftModalGrace" class="form-control" min="0" max="120" value="30" required>
+                  <span class="text-xs text-muted">Morning arrival tolerance beyond start time</span>
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label>Max Grace Days / Month</label>
+                  <input type="number" id="shiftModalMonthlyGrace" class="form-control" min="0" max="31" value="2" required>
                   <span class="text-xs text-muted">Allowed per calendar month</span>
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>Morning Short Leave Window</label>
-                  <div style="display: flex; align-items: center; gap: 6px;">
-                    <input type="time" id="shiftModalMShortStart" class="form-control" value="09:00" style="padding: 6px 8px; font-size: 0.85rem;">
-                    <span class="text-muted font-bold">&ndash;</span>
-                    <input type="time" id="shiftModalMShortEnd" class="form-control" value="10:00" style="padding: 6px 8px; font-size: 0.85rem;">
+              </div>
+            </div>
+
+            <!-- Short Leave Card (Draggable) -->
+            <div class="shift-rule-item" draggable="true" data-rule-key="short_leave">
+              <div class="shift-rule-item-header">
+                <div class="shift-rule-item-title-wrap">
+                  <span class="shift-rule-drag-handle" title="Drag to change priority">⋮⋮</span>
+                  <span class="shift-rule-priority-badge">#2</span>
+                  <span class="shift-rule-item-title">🚪 Short Leave Conditions &amp; Rules</span>
+                </div>
+                <div class="shift-rule-item-controls">
+                  <button type="button" class="shift-rule-move-btn" data-move="up" title="Move priority up">▲</button>
+                  <button type="button" class="shift-rule-move-btn" data-move="down" title="Move priority down">▼</button>
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0; margin-left: 6px;">
+                    <input type="checkbox" id="shiftModalEnableShortLeave" checked>
+                    <span>Enable Short Leave</span>
+                  </label>
+                </div>
+              </div>
+              <div id="shiftModalShortLeaveBody" style="transition: opacity 0.2s ease;">
+                <div style="display: grid; grid-template-columns: 1fr 1.4fr 1.4fr; gap: 14px; margin-bottom: 10px;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Max Days / Month</label>
+                    <input type="number" id="shiftModalMonthlyShortLeaves" class="form-control" min="0" max="31" value="2" required>
+                    <span class="text-xs text-muted">Allowed per calendar month</span>
                   </div>
-                  <span class="text-xs text-muted">Full Day if leaves &ge; 16:15 (after 10:00 covers 4h)</span>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>Evening Short Leave Window</label>
-                  <div style="display: flex; align-items: center; gap: 6px;">
-                    <input type="time" id="shiftModalEShortStart" class="form-control" value="14:45" style="padding: 6px 8px; font-size: 0.85rem;">
-                    <span class="text-muted font-bold">&ndash;</span>
-                    <input type="time" id="shiftModalEShortEnd" class="form-control" value="16:15" style="padding: 6px 8px; font-size: 0.85rem;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Morning Short Leave Window</label>
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                      <input type="time" id="shiftModalMShortStart" class="form-control" value="09:00" style="padding: 6px 8px; font-size: 0.85rem;">
+                      <span class="text-muted font-bold">&ndash;</span>
+                      <input type="time" id="shiftModalMShortEnd" class="form-control" value="10:00" style="padding: 6px 8px; font-size: 0.85rem;">
+                    </div>
+                    <span class="text-xs text-muted">Full Day if leaves &ge; 16:15 (after 10:00 covers 4h)</span>
                   </div>
-                  <span class="text-xs text-muted">Full Day if arrived on time &le; 08:30</span>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Evening Short Leave Window</label>
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                      <input type="time" id="shiftModalEShortStart" class="form-control" value="14:45" style="padding: 6px 8px; font-size: 0.85rem;">
+                      <span class="text-muted font-bold">&ndash;</span>
+                      <input type="time" id="shiftModalEShortEnd" class="form-control" value="16:15" style="padding: 6px 8px; font-size: 0.85rem;">
+                    </div>
+                    <span class="text-xs text-muted">Checked before Half Day on evening early sign-off</span>
+                  </div>
+                </div>
+                <div class="form-check" style="margin-top: 8px;">
+                  <input type="checkbox" id="shiftModalDisallowGraceAndShortLeave" checked>
+                  <label for="shiftModalDisallowGraceAndShortLeave" style="cursor: pointer; font-size: 0.84rem; color: var(--text-main);">
+                    <strong>Strict Daily Rule:</strong> Only <strong>Morning Short Leave OR Evening Short Leave</strong> per day (never both). Also mutually exclusive with Morning Grace Period.
+                  </label>
                 </div>
               </div>
-              <div class="form-check" style="margin-top: 8px;">
-                <input type="checkbox" id="shiftModalDisallowGraceAndShortLeave" checked>
-                <label for="shiftModalDisallowGraceAndShortLeave" style="cursor: pointer; font-size: 0.84rem; color: var(--text-main);">
-                  <strong>Strict Daily Rule:</strong> Only <strong>Morning Short Leave OR Evening Short Leave</strong> per day (never both). Also mutually exclusive with Morning Grace Period.
-                </label>
-              </div>
             </div>
-          </div>
 
-          <!-- Half Day & Full Day Calculation Rules -->
-          <div style="background: var(--bg-hover, #f8fafc); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px;">
-                🌓 Half Day &amp; Full Day Calculation Rules
-              </span>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0;">
-                <input type="checkbox" id="shiftModalEnableHalfDay" checked>
-                <span>Enable Half Day &amp; Covering</span>
-              </label>
-            </div>
-            <div id="shiftModalHalfDayBody" style="transition: opacity 0.2s ease;">
-              <div class="form-row" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; margin-bottom: 10px;">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>On-Time Half Day (Hrs)</label>
-                  <input type="number" id="shiftModalHalfDay" class="form-control" step="any" min="0.1" max="12" value="3.5" placeholder="e.g. 3.5" required>
-                  <span class="text-xs text-muted" id="halfDayHint">3.5 hrs (Leaves at 12:00)</span>
+            <!-- Half Day & Full Day Calculation Rules (Draggable) -->
+            <div class="shift-rule-item" draggable="true" data-rule-key="half_day">
+              <div class="shift-rule-item-header">
+                <div class="shift-rule-item-title-wrap">
+                  <span class="shift-rule-drag-handle" title="Drag to change priority">⋮⋮</span>
+                  <span class="shift-rule-priority-badge">#3</span>
+                  <span class="shift-rule-item-title">🌓 Half Day &amp; Full Day Calculation Rules</span>
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>Late Half Day Base (Hrs)</label>
-                  <input type="number" id="shiftModalLateHalfDay" class="form-control" step="any" min="0.1" max="12" value="4.0" placeholder="e.g. 4.0" required>
-                  <span class="text-xs text-muted" id="lateHalfDayHint">4.0 hrs (12:30 + Late)</span>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>Full Day Required (Hrs)</label>
-                  <input type="number" id="shiftModalFullDay" class="form-control" step="any" min="0.1" max="24" value="7.75" placeholder="e.g. 7.75" required>
-                  <span class="text-xs text-muted" id="fullDayHint">7.75 hrs (Leaves at 16:15)</span>
+                <div class="shift-rule-item-controls">
+                  <button type="button" class="shift-rule-move-btn" data-move="up" title="Move priority up">▲</button>
+                  <button type="button" class="shift-rule-move-btn" data-move="down" title="Move priority down">▼</button>
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0; margin-left: 6px;">
+                    <input type="checkbox" id="shiftModalEnableHalfDay" checked>
+                    <span>Enable Half Day &amp; Covering</span>
+                  </label>
                 </div>
               </div>
+              <div id="shiftModalHalfDayBody" style="transition: opacity 0.2s ease;">
+                <div class="form-row" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; margin-bottom: 10px;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>On-Time Half Day (Hrs)</label>
+                    <input type="number" id="shiftModalHalfDay" class="form-control" step="any" min="0.1" max="12" value="3.5" placeholder="e.g. 3.5" required>
+                    <span class="text-xs text-muted" id="halfDayHint">3.5 hrs (Leaves at 12:00)</span>
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Late Half Day Base (Hrs)</label>
+                    <input type="number" id="shiftModalLateHalfDay" class="form-control" step="any" min="0.1" max="12" value="4.0" placeholder="e.g. 4.0" required>
+                    <span class="text-xs text-muted" id="lateHalfDayHint">4.0 hrs (12:30 + Late)</span>
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Full Day Required (Hrs)</label>
+                    <input type="number" id="shiftModalFullDay" class="form-control" step="any" min="0.1" max="24" value="7.75" placeholder="e.g. 7.75" required>
+                    <span class="text-xs text-muted" id="fullDayHint">7.75 hrs (Leaves at 16:15)</span>
+                  </div>
+                </div>
 
-              <div class="form-check" style="margin-top: 8px;">
-                <input type="checkbox" id="shiftModalLateCover" checked>
-                <label for="shiftModalLateCover" style="cursor: pointer; font-size: 0.84rem; color: var(--text-main);">
-                  <strong>Require Late Covering:</strong> If arrived late, extend departure time by late minutes (e.g. 12:30 + Late &amp; 16:15 + Late).
-                </label>
+                <div class="form-check" style="margin-top: 8px;">
+                  <input type="checkbox" id="shiftModalLateCover" checked>
+                  <label for="shiftModalLateCover" style="cursor: pointer; font-size: 0.84rem; color: var(--text-main);">
+                    <strong>Require Late Covering:</strong> If arrived late, extend departure time by late minutes (e.g. 12:30 + Late &amp; 16:15 + Late).
+                  </label>
+                </div>
               </div>
             </div>
-          </div>
 
-          <!-- Overtime (OT) Calculation Rules (Stacked) -->
-          <div style="background: var(--bg-hover, #f8fafc); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px;">
-                ⚡ Overtime (OT) Calculation Rules
-              </span>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0;">
-                <input type="checkbox" id="shiftModalEnableOt" checked>
-                <span>Enable Overtime (OT)</span>
-              </label>
-            </div>
-            <div id="shiftModalOtBody" style="transition: opacity 0.2s ease;">
-              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 8px;">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>Min Qualifying Extra Time (Mins)</label>
-                  <input type="number" id="shiftModalOtMinMins" class="form-control" min="0" max="300" value="60" required>
-                  <span class="text-xs text-muted">Starts after 1st hour (60m) beyond covered day</span>
+            <!-- Overtime (OT) Calculation Rules (Draggable) -->
+            <div class="shift-rule-item" draggable="true" data-rule-key="overtime">
+              <div class="shift-rule-item-header">
+                <div class="shift-rule-item-title-wrap">
+                  <span class="shift-rule-drag-handle" title="Drag to change priority">⋮⋮</span>
+                  <span class="shift-rule-priority-badge">#4</span>
+                  <span class="shift-rule-item-title">⚡ Overtime (OT) Calculation Rules</span>
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label>OT Increment Step (Mins)</label>
-                  <input type="number" id="shiftModalOtStepMins" class="form-control" min="1" max="60" value="15" required>
-                  <span class="text-xs text-muted">Adds every 15 mins (1.0H, 1.25H, 1.5H, 1.75H, 2.0H...)</span>
+                <div class="shift-rule-item-controls">
+                  <button type="button" class="shift-rule-move-btn" data-move="up" title="Move priority up">▲</button>
+                  <button type="button" class="shift-rule-move-btn" data-move="down" title="Move priority down">▼</button>
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--text-main); margin-bottom: 0; margin-left: 6px;">
+                    <input type="checkbox" id="shiftModalEnableOt" checked>
+                    <span>Enable Overtime (OT)</span>
+                  </label>
                 </div>
               </div>
-              <span class="text-xs text-muted" style="display: block; line-height: 1.3;">
-                🔒 <strong>Policy Rule:</strong> Short Leave Days &amp; Half Days are <strong>NOT allowed</strong> for OT calculation.
-              </span>
+              <div id="shiftModalOtBody" style="transition: opacity 0.2s ease;">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 8px;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>Min Qualifying Extra Time (Mins)</label>
+                    <input type="number" id="shiftModalOtMinMins" class="form-control" min="0" max="300" value="60" required>
+                    <span class="text-xs text-muted">Starts after 1st hour (60m) beyond covered day</span>
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label>OT Increment Step (Mins)</label>
+                    <input type="number" id="shiftModalOtStepMins" class="form-control" min="1" max="60" value="15" required>
+                    <span class="text-xs text-muted">Adds every 15 mins (1.0H, 1.25H, 1.5H, 1.75H, 2.0H...)</span>
+                  </div>
+                </div>
+                <span class="text-xs text-muted" style="display: block; line-height: 1.3;">
+                  🔒 <strong>Policy Rule:</strong> Short Leave Days &amp; Half Days are <strong>NOT allowed</strong> for OT calculation.
+                </span>
+              </div>
             </div>
           </div>
 
@@ -9807,8 +9969,16 @@ Loading application logs...
             <div class="form-group" style="margin-bottom: 0;">
               <label for="terminalFormModel" style="font-weight: 700; margin-bottom: 4px; display: block;">Device Model</label>
               <select id="terminalFormModel" class="form-control">
+                <option value="Auto-Detect">🔍 Auto-Detect from Device</option>
                 <option value="SpeedFace-V5L">SpeedFace-V5L (Facial &amp; RFID)</option>
                 <option value="SpeedFace-V4L">SpeedFace-V4L</option>
+                <option value="MB460">ZKTeco MB460</option>
+                <option value="MB360">ZKTeco MB360</option>
+                <option value="MB20">ZKTeco MB20</option>
+                <option value="uFace800">ZKTeco uFace800</option>
+                <option value="K40">ZKTeco K40</option>
+                <option value="F18">ZKTeco F18</option>
+                <option value="iClock680">ZKTeco iClock680</option>
                 <option value="ProFace X">ProFace X</option>
                 <option value="SenseFace 7">SenseFace 7</option>
                 <option value="Horus TL1">Horus TL1 / TL2</option>
@@ -9977,11 +10147,11 @@ Loading application logs...
 
   <div class="toast-container" id="toastContainer"></div>
 
-<script src="js/modules/rbac.js?v=4.0.0"></script>
-  <script src="js/modules/partition.js?v=4.0.0"></script>
-  <script src="js/modules/maintenance.js?v=4.0.0"></script>
-  <script src="js/cloudAdapter.js?v=2.9.8"></script>
-  <script src="js/app.js?v=3.9.0"></script>
+<script src="js/modules/rbac.js?v=4.1.0"></script>
+  <script src="js/modules/partition.js?v=4.1.0"></script>
+  <script src="js/modules/maintenance.js?v=4.1.0"></script>
+  <script src="js/cloudAdapter.js?v=3.0.0"></script>
+  <script src="js/app.js?v=4.1.6"></script>
 
   <!-- Modal: Cloud Disaster Recovery & Database Restore -->
   <div class="modal" id="modalCloudRestore">
