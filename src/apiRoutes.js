@@ -2,6 +2,7 @@ const express = require('express');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
+const aiLeaveModel = require('./aiLeaveModel');
 const { 
   dbAll, 
   dbGet, 
@@ -5592,7 +5593,7 @@ router.post('/leave/requests/:id/action', async (req, res) => {
     // Fallback to body role
     if (!callerRole && req.body.role) callerRole = req.body.role.toLowerCase();
 
-    if (callerRole !== 'admin' && callerRole !== 'manager') {
+    if (callerRole !== 'super_admin' && callerRole !== 'admin' && callerRole !== 'manager') {
       return res.status(403).json({
         success: false,
         error: 'Permission denied: Only Administrators and Managers can approve or reject leave requests.'
@@ -5620,6 +5621,12 @@ router.post('/leave/requests/:id/action', async (req, res) => {
 
     if (updated) {
       const reqYear = parseInt((updated.start_date || '').substring(0, 4), 10) || new Date().getFullYear();
+      // Online AI training: immediately learn from this approval/rejection decision
+      try {
+        aiLeaveModel.learnFromDecision(orgId, updated, targetStatus);
+      } catch (aiErr) {
+        console.warn('[AI] Online learning notice:', aiErr.message);
+      }
       firebaseService.saveLeaveRequestToCloud(updated).catch(e => {
         console.warn('[FIREBASE] Background save leave request action notice:', e.message);
       });
@@ -5631,8 +5638,69 @@ router.post('/leave/requests/:id/action', async (req, res) => {
     res.json({
       success: true,
       message: `Leave request #${id} ${targetStatus.toLowerCase()} successfully by ${reviewerDisplayName}.`,
-      request: updated
+      request: updated,
+      aiModel: aiLeaveModel.getModel(orgId)
     });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// AI LEAVE APPROVAL ASSISTANT (Local Self-Learning ML Model)
+// -----------------------------------------------------------------------------
+router.get('/ai/leave-model/status', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    let model = aiLeaveModel.getModel(orgId);
+    if (model.samplesTrained === 0) {
+      const history = await dbAll(
+        `SELECT * FROM leave_requests WHERE UPPER(org_id) = UPPER(?) OR org_id IS NULL ORDER BY id ASC`,
+        [orgId]
+      );
+      if (history && history.length > 0) {
+        model = aiLeaveModel.trainFromHistory(orgId, history);
+      }
+    }
+    res.json({ success: true, model });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/ai/leave-model/train', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    const history = await dbAll(
+      `SELECT * FROM leave_requests WHERE UPPER(org_id) = UPPER(?) OR org_id IS NULL ORDER BY id ASC`,
+      [orgId]
+    );
+    const model = aiLeaveModel.trainFromHistory(orgId, history || []);
+    res.json({
+      success: true,
+      message: `AI Leave Model trained on ${model.samplesTrained} historical decisions (${model.accuracy}% accuracy).`,
+      model
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/ai/leave-model/predict', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    let model = aiLeaveModel.getModel(orgId);
+    if (model.samplesTrained === 0) {
+      const history = await dbAll(
+        `SELECT * FROM leave_requests WHERE UPPER(org_id) = UPPER(?) OR org_id IS NULL ORDER BY id ASC`,
+        [orgId]
+      );
+      if (history && history.length > 0) {
+        aiLeaveModel.trainFromHistory(orgId, history);
+      }
+    }
+    const prediction = aiLeaveModel.predictLeaveDecision(orgId, req.body.request || req.body, req.body.context || {});
+    res.json({ success: true, prediction });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
