@@ -343,7 +343,7 @@
       <div id="licenseAlertBanner" style="display:none; background:#fef2f2; border-bottom:1px solid #fca5a5; color:#991b1b; padding:10px 20px; font-weight:600; font-size:0.88rem; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:9998;">
         <div style="display:flex; align-items:center; gap:8px;">
           <span style="font-size:1.15rem;">⚠️</span>
-          <span id="licenseAlertMessage">System license has expired. Please upload a valid license file to activate the system.</span>
+          <span id="licenseAlertMessage">System license has expired. Please contact sankawarapitiya@gmail.com or upload a valid license file to unlock the system.</span>
         </div>
         <button type="button" class="btn btn-sm btn-danger" id="btnActivateFromBanner" style="font-size:0.75rem; padding:4px 12px; font-weight:700; background:#dc2626; color:#fff; border:none; border-radius:6px; cursor:pointer;">
           Upload License File
@@ -849,10 +849,11 @@
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 <span style="font-size: 0.8rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase;">Report Type:</span>
                 <div class="btn-group" role="group">
-                  <button class="btn btn-sm btn-primary" id="btnReportTypeDaily" title="Daily Attendance Overview">☀️ Daily</button>
-                  <button class="btn btn-sm btn-outline" id="btnReportTypeDailyLeaves" title="Daily Attendance enriched with Leave Requests & Status in Daily Status / Remarks">📋 Daily Status / Remarks</button>
-                  <button class="btn btn-sm btn-outline" id="btnReportTypeWeekly" title="Weekly Timesheet & Summaries">📅 Weekly</button>
-                  <button class="btn btn-sm btn-outline" id="btnReportTypeMonthly" title="Monthly Payroll & Attendance">📆 Monthly</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="btnReportTypeDaily" title="Daily Attendance Overview">☀️ Daily</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeDailyLeaves" title="Daily Attendance enriched with Leave Requests & Status in Daily Status / Remarks">📋 Daily Status / Remarks</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeWeekly" title="Weekly Timesheet & Summaries">📅 Weekly</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeMonthly" title="Monthly Payroll & Attendance">📆 Monthly</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeMultiMonth" title="Select multiple months (contiguous or custom) for combined attendance reports">🗓️ Multi-Month</button>
                 </div>
               </div>
 
@@ -894,10 +895,44 @@
                 <!-- Monthly Period Controls -->
                 <div id="ctrlPeriodMonthly" style="display: none; align-items: center; gap: 6px;">
                   <span style="font-size: 0.82rem; font-weight: 600; color: var(--text-main);">Month:</span>
-                  <button class="btn btn-sm btn-outline" id="btnReportPrevMonth">◀</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportPrevMonth">◀</button>
                   <input type="month" id="inputReportMonth" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-weight: 600; font-family: monospace; font-size: 0.88rem; background: #fff;">
-                  <button class="btn btn-sm btn-outline" id="btnReportNextMonth">▶</button>
-                  <button class="btn btn-sm btn-outline" id="btnReportCurrentMonth">Current Month</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportNextMonth">▶</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportCurrentMonth">Current Month</button>
+                </div>
+
+                <!-- Multi-Month Period Controls -->
+                <div id="ctrlPeriodMultiMonth" class="multi-month-panel" style="display: none;">
+                  <div class="multi-month-toolbar">
+                    <div class="multi-month-year-nav">
+                      <label for="selectMultiMonthYear" style="font-size: 0.82rem; font-weight: 700; color: var(--text-main);">Year:</label>
+                      <button type="button" class="btn btn-sm btn-outline" id="btnMultiMonthPrevYear" title="Previous Year">◀</button>
+                      <select id="selectMultiMonthYear" name="multiMonthYear" class="multi-month-year-select"></select>
+                      <button type="button" class="btn btn-sm btn-outline" id="btnMultiMonthNextYear" title="Next Year">▶</button>
+                    </div>
+
+                    <div class="multi-month-presets" role="group" aria-label="Quick month presets">
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="q1" title="Select Jan – Mar">Q1</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="q2" title="Select Apr – Jun">Q2</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="q3" title="Select Jul – Sep">Q3</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="q4" title="Select Oct – Dec">Q4</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="last3" title="Select last 3 months">Last 3M</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="last6" title="Select last 6 months">Last 6M</button>
+                      <button type="button" class="btn btn-sm btn-outline" data-mm-preset="year" title="Select all 12 months of displayed year">Full Year</button>
+                      <button type="button" class="btn btn-sm btn-outline" id="btnMultiMonthClear" title="Clear selection">Clear</button>
+                    </div>
+
+                    <button type="button" class="btn btn-sm btn-primary" id="btnApplyMultiMonthReport" style="font-weight: 700; padding: 6px 14px;">
+                      ▶ Load Report
+                    </button>
+                  </div>
+
+                  <fieldset class="multi-month-fieldset">
+                    <legend class="multi-month-legend">Select Months (<span id="multiMonthCountLabel" aria-live="polite">1 selected</span>)</legend>
+                    <div id="multiMonthCheckboxGrid" class="multi-month-grid"></div>
+                  </fieldset>
+
+                  <div id="multiMonthSelectedPills" class="multi-month-pills" aria-live="polite"></div>
                 </div>
               </div>
 
@@ -1054,6 +1089,9 @@
             </table>
             <div id="matrixScrollSentinel" class="report-scroll-sentinel" style="display: none;"></div>
           </div>
+
+          <!-- Dedicated Paginated Print Container for Multi-Month Reports (New Month = New Page, Repeating Full Header on Every Page Break) -->
+          <div id="multiMonthPrintView" class="multi-month-print-view" aria-hidden="true"></div>
 
           <!-- Printable Sign-off Footer (Visible in Print or PDF) -->
           <div id="printReportFooter" class="print-only-footer">
@@ -6453,6 +6491,9 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 14px; height: 14px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span>Backup License (.lic)</span>
               </a>
+              <button type="button" class="btn btn-sm btn-outline" id="btnSyncLicenseCloud" style="display: inline-flex; align-items: center; gap: 5px; font-size: 0.8rem; font-weight: 600; padding: 6px 12px;" title="Two-way sync license between Cloud Partition and Local Database">
+                ☁️ Sync Cloud License
+              </button>
               <button type="button" class="btn btn-sm btn-outline" id="btnRefreshLicenseStatus" style="height: 32px; padding: 0 10px;" title="Refresh license status">
                 🔄
               </button>
@@ -10220,6 +10261,96 @@ Loading application logs...
     </div>
   </div>
 
+
+  <!-- Full-System License Expiration Lock Screen (Non-dismissible until valid license activated) -->
+  <dialog id="licenseExpiredLockDialog" class="license-lock-dialog" closedby="none" aria-labelledby="licenseLockTitle">
+    <div class="license-lock-header">
+      <div class="license-lock-icon" aria-hidden="true">🔒</div>
+      <div style="flex: 1; min-width: 0;">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <h1 id="licenseLockTitle" style="margin: 0; font-size: 1.2rem; font-weight: 800;">System Locked — License Expired</h1>
+          <span id="licenseLockStatusBadge" class="license-lock-status-pill">EXPIRED</span>
+        </div>
+        <p id="licenseLockMessage" style="margin: 6px 0 0 0; font-size: 0.86rem; line-height: 1.45;">
+          Your Attendance Management System license has expired. Access is temporarily locked until a valid renewal license is activated.
+        </p>
+      </div>
+    </div>
+
+    <div class="license-lock-body">
+      <!-- Expired License Details -->
+      <div class="license-lock-meta-grid">
+        <div class="license-lock-meta-item">
+          <span class="license-lock-meta-label">Organization</span>
+          <strong id="licenseLockOrgId" class="font-mono">DSOFFICE_LUNUGAMWEHERA</strong>
+        </div>
+        <div class="license-lock-meta-item">
+          <span class="license-lock-meta-label">License ID</span>
+          <strong id="licenseLockKeyId" class="font-mono">--</strong>
+        </div>
+        <div class="license-lock-meta-item">
+          <span class="license-lock-meta-label">Plan</span>
+          <strong id="licenseLockPlan">--</strong>
+        </div>
+        <div class="license-lock-meta-item">
+          <span class="license-lock-meta-label">Expired On</span>
+          <strong id="licenseLockValidUntil" style="color: #dc2626;">--</strong>
+        </div>
+      </div>
+
+      <!-- Renewal Contact Details -->
+      <div class="license-lock-contact-card">
+        <div class="license-lock-contact-title">📧 Contact Support for License Renewal</div>
+        <p style="margin: 4px 0 10px 0; font-size: 0.82rem; opacity: 0.9;">
+          Please contact our licensing administrator with your Organization ID and License ID to receive a renewed <code>.lic</code> file:
+        </p>
+        <div class="license-lock-contact-row">
+          <a id="licenseLockEmailLink" href="mailto:sankawarapitiya@gmail.com?subject=Attendance%20System%20License%20Renewal" class="license-lock-email-link">
+            sankawarapitiya@gmail.com
+          </a>
+          <button type="button" class="btn btn-sm btn-outline" id="btnCopyLicenseSupportEmail" style="padding: 4px 10px; font-size: 0.78rem; font-weight: 700;">
+            📋 Copy Email
+          </button>
+        </div>
+      </div>
+
+      <!-- Inline Activation Form -->
+      <form id="licenseLockActivateForm" class="license-lock-activate-form">
+        <div style="font-size: 0.84rem; font-weight: 700; margin-bottom: 8px;">🔑 Activate New License to Unlock System</div>
+
+        <div class="form-group" style="margin-bottom: 10px;">
+          <label for="licenseLockFileInput" style="font-size: 0.78rem; font-weight: 600; display: block; margin-bottom: 4px;">
+            Upload License File (<code>.lic</code> / <code>.txt</code>)
+          </label>
+          <input type="file" id="licenseLockFileInput" class="form-control" accept=".lic,.txt,.json" style="font-size: 0.82rem; padding: 6px;">
+        </div>
+
+        <div class="form-group" style="margin-bottom: 10px;">
+          <label for="licenseLockKeyInput" style="font-size: 0.78rem; font-weight: 600; display: block; margin-bottom: 4px;">
+            Or Paste Signed License Key
+          </label>
+          <textarea id="licenseLockKeyInput" class="form-control font-mono" rows="4" autofocus placeholder="-----BEGIN SPEEDFACE LICENSE-----&#10;...&#10;-----END SPEEDFACE LICENSE-----" style="font-size: 0.76rem; resize: vertical;"></textarea>
+        </div>
+
+        <div id="licenseLockAlert" style="display: none; padding: 9px 12px; border-radius: 8px; font-size: 0.82rem; font-weight: 600; margin-bottom: 10px;"></div>
+
+        <div class="license-lock-actions">
+          <button type="button" class="btn btn-sm btn-outline" id="btnAdminLoginFromLock" style="padding: 8px 12px; font-weight: 700;" title="Administrators can log in without an active license to manage or renew licenses">
+            🔑 Admin Login
+          </button>
+          <button type="button" class="btn btn-sm btn-outline" id="btnSyncLicenseFromLock" style="padding: 8px 12px; font-weight: 600;" title="Sync license from Cloud Firestore partition">
+            ☁️ Sync from Cloud
+          </button>
+          <button type="button" class="btn btn-sm btn-outline" id="btnRecheckLicenseLock" style="padding: 8px 12px; font-weight: 600;">
+            🔄 Re-check
+          </button>
+          <button type="submit" class="btn btn-sm btn-primary" id="btnUnlockActivateLicense" style="padding: 8px 18px; font-weight: 700; background: #16a34a; border-color: #16a34a; color: #fff;">
+            🔓 Activate &amp; Unlock System
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
 
 </body>
 </html>

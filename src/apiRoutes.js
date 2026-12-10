@@ -105,11 +105,14 @@ const {
   generateDailyReport,
   generateWeeklyReport,
   generateMonthlyReport,
+  generateMultiMonthReport,
   getUserCalculatedAttendance
 } = require('./reportService');
 const { parseHolidaysInput } = require('./holidayParser');
 const { parseEmployeesInput } = require('./employeeParser');
 const {
+  SUPPORT_CONTACT_EMAIL,
+  invalidateLicenseCache,
   generateLicense,
   verifyLicense,
   getStoredLicenseStatus,
@@ -133,6 +136,63 @@ const maintenanceService = require('./maintenanceService');
 // Apply RBAC session parser and Tenant Boundary Enforcer globally on API routes
 router.use(optionalAuth);
 router.use(enforceTenantBoundary);
+
+// License Expiration Lock Gatekeeper: blocks application API calls when license is expired/invalid.
+// Health checks, authentication, license status/activation/sync, and logged-in admins bypass the lock
+// so administrators can always log in without a license to manage/sync/activate licenses.
+const LICENSE_EXEMPT_EXACT = new Set([
+  '/health',
+  '/status',
+  '/license/status',
+  '/license/activate',
+  '/license/sync',
+  '/license/download',
+  '/partition/list',
+  '/auth/login',
+  '/auth/logout',
+  '/auth/me',
+  '/auth/check-session',
+  '/auth/sync-users-from-cloud'
+]);
+
+async function enforceActiveLicense(req, res, next) {
+  const cleanPath = String(req.path || '').replace(/\/+$/, '') || '/';
+  if (LICENSE_EXEMPT_EXACT.has(cleanPath)) {
+    return next();
+  }
+  // Allow authenticated admin / super_admin users to log in and use the system without an active license
+  const userRole = String(req.user?.role || '').toLowerCase();
+  if (userRole === 'admin' || userRole === 'super_admin') {
+    return next();
+  }
+
+  try {
+    const reqOrg = getRequestedOrgId(req);
+    const lic = await getStoredLicenseStatus(reqOrg);
+    if (!lic || !lic.valid) {
+      return res.status(402).json({
+        success: false,
+        licenseExpired: true,
+        code: 'LICENSE_EXPIRED',
+        status: lic?.status || 'EXPIRED',
+        error: lic?.error || `System license has expired. Please contact ${SUPPORT_CONTACT_EMAIL} to renew your license.`,
+        contactEmail: lic?.contactEmail || SUPPORT_CONTACT_EMAIL,
+        license: lic || { valid: false, status: 'EXPIRED', contactEmail: SUPPORT_CONTACT_EMAIL }
+      });
+    }
+    return next();
+  } catch (err) {
+    return res.status(402).json({
+      success: false,
+      licenseExpired: true,
+      code: 'LICENSE_EXPIRED',
+      error: `License verification failed. Please contact ${SUPPORT_CONTACT_EMAIL}.`,
+      contactEmail: SUPPORT_CONTACT_EMAIL
+    });
+  }
+}
+
+router.use(enforceActiveLicense);
 
 function getLocalDateYmd(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -958,7 +1018,7 @@ router.get('/records/daily/export', async (req, res) => {
 // GET /api/reports/data
 router.get('/reports/data', async (req, res) => {
   try {
-    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, search, statusFilter, group } = req.query;
+    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, search, statusFilter, group } = req.query;
     const orgId = req.query.orgId || req.headers['x-organization-id'];
     const activeOnly = (req.query.includeInactive === 'true' || req.query.activeOnly === 'false') ? false : true;
 
@@ -970,8 +1030,10 @@ router.get('/reports/data', async (req, res) => {
       result = await generateWeeklyReport(startDate, endDate, { userId, search, scope, activeOnly, orgId, group });
     } else if (type === 'monthly') {
       result = await generateMonthlyReport(month, { userId, search, scope, activeOnly, orgId, group });
+    } else if (type === 'multi_month') {
+      result = await generateMultiMonthReport(months || month, { userId, search, scope, activeOnly, orgId, group });
     } else {
-      return res.status(400).json({ success: false, error: 'Invalid report type. Expected daily, weekly, or monthly.' });
+      return res.status(400).json({ success: false, error: 'Invalid report type. Expected daily, daily_leaves, weekly, monthly, or multi_month.' });
     }
 
     res.json({ success: true, ...result });
@@ -983,7 +1045,7 @@ router.get('/reports/data', async (req, res) => {
 // GET /api/reports/export
 router.get('/reports/export', async (req, res) => {
   try {
-    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, search, statusFilter, group, format = 'xlsx' } = req.query;
+    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, search, statusFilter, group, format = 'xlsx' } = req.query;
     const orgId = req.query.orgId || req.headers['x-organization-id'];
     const activeOnly = (req.query.includeInactive === 'true' || req.query.activeOnly === 'false') ? false : true;
 
@@ -1030,10 +1092,16 @@ router.get('/reports/export', async (req, res) => {
           return res.send(buffer);
         }
       }
-    } else if (type === 'monthly') {
-      const data = await generateMonthlyReport(month, { userId, search, scope, activeOnly });
+    } else if (type === 'monthly' || type === 'multi_month') {
+      const data = type === 'multi_month'
+        ? await generateMultiMonthReport(months || month, { userId, search, scope, activeOnly, orgId, group })
+        : await generateMonthlyReport(month, { userId, search, scope, activeOnly, orgId, group });
+      const fileSlug = type === 'multi_month'
+        ? ((data.months && data.months.length > 1) ? `${data.months[0]}_to_${data.months[data.months.length - 1]}_${data.months.length}m` : (data.months?.[0] || 'MultiMonth'))
+        : data.month;
+      const prefix = type === 'multi_month' ? 'MultiMonth' : 'Monthly';
       if (scope === 'single') {
-        const filename = `Timesheet_ID${userId}_Month_${data.month}`;
+        const filename = `Timesheet_ID${userId}_${prefix}_${fileSlug}`;
         if (format === 'csv') {
           const csvData = generateEmployeeTimesheetCsvString(data.employee, data.timesheet, data.totals, data.periodLabel);
           res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1046,7 +1114,7 @@ router.get('/reports/export', async (req, res) => {
           return res.send(buffer);
         }
       } else if (scope === 'monthly_book') {
-        const filename = `Monthly_Timesheets_All_Staff_Book_${data.month}`;
+        const filename = `${prefix}_Timesheets_All_Staff_Book_${fileSlug}`;
         if (format === 'csv') {
           const csvData = generateMonthlyBookCsvString(data.users || []);
           res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1059,7 +1127,7 @@ router.get('/reports/export', async (req, res) => {
           return res.send(buffer);
         }
       } else if (scope === 'monthly_matrix') {
-        const filename = `Monthly_Attendance_Matrix_${data.month}`;
+        const filename = `${prefix}_Attendance_Matrix_${fileSlug}`;
         if (format === 'csv') {
           const csvData = generateMonthlyMatrixCsvString(data);
           res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1072,7 +1140,7 @@ router.get('/reports/export', async (req, res) => {
           return res.send(buffer);
         }
       } else {
-        const filename = `Monthly_Report_All_Users_${data.month}`;
+        const filename = `${prefix}_Report_All_Users_${fileSlug}`;
         if (format === 'csv') {
           const csvData = generateMonthlyAllUsersCsvString(data.records);
           res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -3685,12 +3753,53 @@ router.post('/settings', async (req, res) => {
 // System Licensing & Activation Routes
 // -------------------------------------------------------------
 
-// GET /license/status - Get current license status and remaining days
+// GET /license/status - Get current license status and remaining days (auto-syncs from cloud partition when expired or ?sync=1)
+const lastAutoLicenseCloudSync = new Map();
 router.get('/license/status', async (req, res) => {
   try {
     const orgId = req.query.orgId || req.headers['x-organization-id'];
-    const status = await getStoredLicenseStatus(orgId);
-    res.json({ success: true, license: status });
+    const forceSync = req.query.sync === '1' || req.query.sync === 'true';
+    let status = await getStoredLicenseStatus(orgId, true);
+
+    const cacheKey = String(orgId || status?.orgId || 'DEFAULT').trim().toUpperCase();
+    const lastTried = lastAutoLicenseCloudSync.get(cacheKey) || 0;
+    const shouldTryCloudSync = forceSync || (!status?.valid && (Date.now() - lastTried > 15000));
+
+    let syncResult = null;
+    if (shouldTryCloudSync) {
+      lastAutoLicenseCloudSync.set(cacheKey, Date.now());
+      try {
+        syncResult = await Promise.race([
+          firebaseService.syncPartitionLicense({ orgId: orgId || status?.orgId, direction: 'two_way' }),
+          new Promise((resolve) => setTimeout(() => resolve({ success: false, timedOut: true }), 4000))
+        ]);
+        if (syncResult && syncResult.downloaded > 0) {
+          status = await getStoredLicenseStatus(orgId, true);
+        }
+      } catch (syncErr) {
+        syncResult = { success: false, error: syncErr.message };
+      }
+    }
+
+    res.json({ success: true, license: status, cloudSync: syncResult });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /license/sync - Explicitly two-way synchronize license between Cloud Partition and Local SQLite
+router.post('/license/sync', async (req, res) => {
+  try {
+    const orgId = req.body?.orgId || req.query?.orgId || req.headers['x-organization-id'];
+    const direction = req.body?.direction || 'two_way';
+    const syncResult = await firebaseService.syncPartitionLicense({ orgId, direction });
+    const status = await getStoredLicenseStatus(orgId, true);
+    res.json({
+      success: Boolean(syncResult && syncResult.success),
+      message: syncResult?.message || (syncResult?.error ? `Cloud sync failed: ${syncResult.error}` : 'License sync completed.'),
+      sync: syncResult,
+      license: status
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3758,7 +3867,7 @@ router.post('/license/activate', async (req, res) => {
       return res.status(400).json({ success: false, error: 'No license key or file data provided.' });
     }
 
-    const result = await activateLicense(content);
+    const result = await activateLicense(content, orgId);
     if (!result.success) {
       return res.status(400).json(result);
     }
@@ -5718,11 +5827,19 @@ router.post('/partition/create', async (req, res) => {
     const cleanName = String(orgName || cleanId.replace(/_/g, ' ')).trim();
 
     await savePartition({ org_id: cleanId, org_name: cleanName, license_key: licenseKey || null });
+    let cloudLicenseSaved = false;
     if (licenseKey) {
       await savePartitionLicense(cleanId, licenseKey);
+      invalidateLicenseCache();
+      try {
+        const cloudRes = await firebaseService.savePartitionLicenseToCloud(cleanId, licenseKey);
+        cloudLicenseSaved = Boolean(cloudRes && cloudRes.success);
+      } catch (cloudErr) {
+        logger.warn('PARTITION', `Cloud license mirror deferred for ${cleanId}: ${cloudErr.message}`);
+      }
     }
 
-    res.json({ success: true, orgId: cleanId, orgName: cleanName });
+    res.json({ success: true, orgId: cleanId, orgName: cleanName, cloudLicenseSaved });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

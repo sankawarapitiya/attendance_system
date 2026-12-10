@@ -3217,6 +3217,11 @@ select.form-control {
   body.print-single-emp-active .employee-monthly-page.print-selected-page {
     display: block !important;
     visibility: visible !important;
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  body.print-single-emp-active .employee-monthly-page.print-last-selected-page {
     page-break-after: auto !important;
     break-after: auto !important;
   }
@@ -7189,5 +7194,640 @@ dialog.mobile-user-dialog::backdrop {
     color: #000000 !important;
     border-color: #cbd5e1 !important;
     box-shadow: none !important;
+  }
+}
+
+/* ========================================================
+   Full-System License Expiration Lock Dialog
+   ======================================================== */
+body.system-license-locked .app-container,
+body.system-license-locked .sidebar,
+body.system-license-locked .main-content {
+  filter: blur(5px) grayscale(35%);
+  pointer-events: none;
+  user-select: none;
+}
+
+dialog.license-lock-dialog {
+  width: min(600px, calc(100vw - 28px));
+  max-height: calc(100vh - 36px);
+  padding: 0;
+  border: 2px solid #dc2626;
+  border-radius: 14px;
+  box-shadow: 0 30px 60px -12px rgba(15, 23, 42, 0.55);
+  background: #ffffff;
+  color: #0f172a;
+  margin: auto;
+  overflow: hidden;
+}
+
+dialog.license-lock-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.license-lock-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.license-lock-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.82);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.license-lock-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 20px 22px;
+  background: linear-gradient(135deg, #991b1b 0%, #dc2626 100%);
+  color: #ffffff;
+}
+
+.license-lock-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.5rem;
+  flex-shrink: 0;
+}
+
+.license-lock-status-pill {
+  background: #ffffff;
+  color: #b91c1c;
+  font-size: 0.7rem;
+  font-weight: 800;
+  padding: 2px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.license-lock-body {
+  padding: 18px 22px 22px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.license-lock-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.license-lock-meta-item {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.84rem;
+}
+
+.license-lock-meta-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #64748b;
+  letter-spacing: 0.03em;
+}
+
+.license-lock-contact-card {
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 10px;
+  padding: 12px 14px;
+  color: #1e3a8a;
+}
+
+.license-lock-contact-title {
+  font-size: 0.88rem;
+  font-weight: 800;
+  color: #1d4ed8;
+}
+
+.license-lock-contact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #ffffff;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.license-lock-email-link {
+  font-family: monospace;
+  font-size: 0.92rem;
+  font-weight: 800;
+  color: #1d4ed8;
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.license-lock-email-link:hover {
+  text-decoration: underline;
+}
+
+.license-lock-activate-form {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 14px;
+}
+
+.license-lock-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+[data-theme="dark"] dialog.license-lock-dialog {
+  background: #0f172a;
+  color: #f8fafc;
+  border-color: #ef4444;
+}
+
+[data-theme="dark"] .license-lock-meta-item,
+[data-theme="dark"] .license-lock-activate-form {
+  background: #1e293b;
+  border-color: #334155;
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .license-lock-meta-label {
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .license-lock-contact-card {
+  background: rgba(30, 58, 138, 0.3);
+  border-color: #3b82f6;
+  color: #dbeafe;
+}
+
+[data-theme="dark"] .license-lock-contact-title {
+  color: #93c5fd;
+}
+
+[data-theme="dark"] .license-lock-contact-row {
+  background: #0f172a;
+  border-color: #1d4ed8;
+}
+
+[data-theme="dark"] .license-lock-email-link {
+  color: #60a5fa;
+}
+
+/* ============================================================================
+   MULTI-MONTH REPORT SELECTOR (Light + Dark Mode, Accessible Checkboxes)
+   ============================================================================ */
+.multi-month-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  color-scheme: light;
+}
+
+.multi-month-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.multi-month-year-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.multi-month-year-select {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-weight: 700;
+  font-family: monospace;
+  font-size: 0.88rem;
+  background: #ffffff;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.multi-month-presets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.multi-month-presets .btn {
+  padding: 4px 8px;
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+.multi-month-fieldset {
+  margin: 0;
+  padding: 8px 10px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.multi-month-legend {
+  padding: 0 6px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #475569;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.multi-month-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(84px, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 900px) {
+  .multi-month-grid {
+    grid-template-columns: repeat(4, minmax(74px, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .multi-month-grid {
+    grid-template-columns: repeat(3, minmax(70px, 1fr));
+  }
+}
+
+.multi-month-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.multi-month-item:hover {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.multi-month-item.is-selected {
+  border-color: #1d4ed8;
+  background: #dbeafe;
+  color: #1e3a8a;
+  font-weight: 700;
+}
+
+.multi-month-item input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #1d4ed8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.multi-month-item input[type="checkbox"]:focus-visible,
+.multi-month-year-select:focus-visible,
+.multi-month-pill-remove:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+
+/* Progressive enhancement fallback when accent-color is unsupported */
+@supports not (accent-color: #1d4ed8) {
+  .multi-month-item {
+    position: relative;
+    padding-inline-start: 28px;
+  }
+
+  .multi-month-item input[type="checkbox"] {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
+  }
+
+  .multi-month-item input[type="checkbox"] + span::before {
+    content: "";
+    position: absolute;
+    left: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 14px;
+    height: 14px;
+    border: 2px solid #64748b;
+    border-radius: 3px;
+    background: #ffffff;
+    box-sizing: border-box;
+  }
+
+  .multi-month-item input[type="checkbox"]:checked + span::before {
+    background: #1d4ed8;
+    border-color: #1d4ed8;
+  }
+
+  .multi-month-item input[type="checkbox"]:checked + span::after {
+    content: "✓";
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #ffffff;
+    font-size: 0.72rem;
+    font-weight: 800;
+  }
+
+  .multi-month-item input[type="checkbox"]:focus-visible + span::before {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+  }
+}
+
+.multi-month-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.multi-month-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #e0e7ff;
+  border: 1px solid #a5b4fc;
+  color: #1e3a8a;
+  font-size: 0.75rem;
+  font-weight: 700;
+  font-family: monospace;
+}
+
+.multi-month-pill-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(30, 58, 138, 0.14);
+  color: #1e3a8a;
+  font-size: 0.78rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.multi-month-pill-remove:hover {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.matrix-day-month-tag {
+  display: block;
+  font-size: 0.62rem;
+  font-weight: 800;
+  color: #1d4ed8;
+  line-height: 1;
+  margin-bottom: 1px;
+  text-transform: uppercase;
+}
+
+[data-theme="dark"] .multi-month-panel {
+  background: #0f172a;
+  border-color: #334155;
+  color-scheme: dark;
+}
+
+[data-theme="dark"] .multi-month-year-select {
+  background: #1e293b;
+  border-color: #475569;
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .multi-month-fieldset {
+  background: #1e293b;
+  border-color: #334155;
+}
+
+[data-theme="dark"] .multi-month-legend {
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .multi-month-item {
+  background: #0f172a;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .multi-month-item:hover {
+  border-color: #60a5fa;
+  background: #1e293b;
+}
+
+[data-theme="dark"] .multi-month-item.is-selected {
+  background: rgba(37, 99, 235, 0.3);
+  border-color: #60a5fa;
+  color: #dbeafe;
+}
+
+[data-theme="dark"] .multi-month-item input[type="checkbox"] {
+  accent-color: #60a5fa;
+}
+
+[data-theme="dark"] .multi-month-pill {
+  background: rgba(37, 99, 235, 0.25);
+  border-color: #3b82f6;
+  color: #dbeafe;
+}
+
+[data-theme="dark"] .multi-month-pill-remove {
+  background: rgba(147, 197, 253, 0.2);
+  color: #dbeafe;
+}
+
+[data-theme="dark"] .matrix-day-month-tag {
+  color: #93c5fd;
+}
+
+/* ============================================================================
+   MULTI-MONTH PAGINATED PRINT LAYOUT
+   - New Month always starts on a new page (break-before: page)
+   - Repeating full report letterhead + month title + column headers on every
+     continuation page via <thead style="display: table-header-group">
+   ============================================================================ */
+.multi-month-print-view {
+  display: none;
+}
+
+@media print {
+  body.multi-month-paginated-print #printReportHeader,
+  body.multi-month-paginated-print #reportEmployeeProfileCard,
+  body.multi-month-paginated-print #reportTableWrap,
+  body.multi-month-paginated-print #reportMatrixWrap,
+  body.multi-month-paginated-print #printReportFooter {
+    display: none !important;
+  }
+
+  body.multi-month-paginated-print #multiMonthPrintView {
+    display: block !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .mm-print-page {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .mm-print-page + .mm-print-page {
+    page-break-before: always !important;
+    break-before: page !important;
+  }
+
+  .mm-print-table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    margin: 0 !important;
+  }
+
+  .mm-print-table thead {
+    display: table-header-group !important;
+  }
+
+  .mm-print-table tr {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .mm-print-table th.mm-print-banner-cell {
+    background: #ffffff !important;
+    border: none !important;
+    padding: 0 0 8px 0 !important;
+    text-align: left !important;
+    text-transform: none !important;
+    white-space: normal !important;
+    font-weight: normal !important;
+  }
+
+  .mm-print-letterhead {
+    padding: 4px 0 6px 0 !important;
+    border-bottom: 2px solid #0f172a !important;
+    margin-bottom: 6px !important;
+  }
+
+  .mm-print-letterhead-top {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: flex-start !important;
+    gap: 14px !important;
+  }
+
+  .mm-print-title-bar {
+    margin-top: 6px !important;
+    padding-top: 5px !important;
+    border-top: 1px dashed #cbd5e1 !important;
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    gap: 10px !important;
+  }
+
+  .mm-print-emp-strip {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    padding: 5px 8px !important;
+    margin-bottom: 4px !important;
+    background: #f8fafc !important;
+    border: 1px solid #cbd5e1 !important;
+    border-radius: 4px !important;
+    font-size: 7.4pt !important;
+    color: #0f172a !important;
+  }
+
+  .mm-print-emp-kpis {
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    flex-wrap: wrap !important;
+    font-size: 7pt !important;
+    font-weight: 700 !important;
+  }
+
+  .mm-print-totals-row td {
+    background: #f1f5f9 !important;
+    font-weight: 800 !important;
+    border-top: 1.5px solid #0f172a !important;
+    color: #0f172a !important;
+  }
+
+  .mm-print-signatures {
+    margin-top: 14px !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .mm-print-footer-note {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    font-size: 6.8pt !important;
+    color: #475569 !important;
+    border-top: 1px solid #cbd5e1 !important;
+    padding-top: 4px !important;
+  }
+
+  /* Matrix inside multi-month paginated print: keep day cells ultra crisp */
+  .mm-print-table.matrix-table th:not(.mm-print-banner-cell),
+  .mm-print-table.matrix-table td {
+    padding: 2px 2px !important;
   }
 }

@@ -857,6 +857,612 @@ async function generateMonthlyReport(yearMonthStr, { userId = null, search = '',
 }
 
 /**
+ * Normalizes a comma-separated string or array of 'YYYY-MM' month keys into a sorted, unique array.
+ */
+function normalizeMonthsList(monthsInput) {
+  let raw = [];
+  if (Array.isArray(monthsInput)) {
+    raw = monthsInput;
+  } else if (typeof monthsInput === 'string' && monthsInput.trim()) {
+    raw = monthsInput.split(',');
+  }
+
+  const validSet = new Set();
+  raw.forEach(item => {
+    const clean = String(item || '').trim().slice(0, 7);
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(clean)) {
+      validSet.add(clean);
+    }
+  });
+
+  if (validSet.size === 0) {
+    const now = new Date();
+    validSet.add(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`);
+  }
+
+  return Array.from(validSet).sort((a, b) => a.localeCompare(b)).slice(0, 24);
+}
+
+/**
+ * Builds a concise human-readable label for a list of sorted 'YYYY-MM' months.
+ */
+function formatMultiMonthLabel(months) {
+  const fullNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const shortNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  if (!months || months.length === 0) return 'Multi-Month Report';
+  if (months.length === 1) {
+    const [y, m] = months[0].split('-').map(n => parseInt(n, 10));
+    return `${fullNames[m - 1]} ${y}`;
+  }
+
+  // Check if selected months form a contiguous range
+  let isContiguous = true;
+  for (let i = 1; i < months.length; i++) {
+    const [py, pm] = months[i - 1].split('-').map(n => parseInt(n, 10));
+    const [cy, cm] = months[i].split('-').map(n => parseInt(n, 10));
+    if ((cy * 12 + cm) - (py * 12 + pm) !== 1) {
+      isContiguous = false;
+      break;
+    }
+  }
+
+  if (isContiguous) {
+    const [sy, sm] = months[0].split('-').map(n => parseInt(n, 10));
+    const [ey, em] = months[months.length - 1].split('-').map(n => parseInt(n, 10));
+    if (sy === ey) {
+      return `${shortNames[sm - 1]} – ${shortNames[em - 1]} ${sy} (${months.length} Months)`;
+    }
+    return `${shortNames[sm - 1]} ${sy} – ${shortNames[em - 1]} ${ey} (${months.length} Months)`;
+  }
+
+  const sameYear = months.every(ym => ym.slice(0, 4) === months[0].slice(0, 4));
+  if (months.length <= 4) {
+    const parts = months.map(ym => {
+      const [y, m] = ym.split('-').map(n => parseInt(n, 10));
+      return sameYear ? shortNames[m - 1] : `${shortNames[m - 1]} ${y}`;
+    });
+    return sameYear ? `${parts.join(', ')} ${months[0].slice(0, 4)} (${months.length} Months)` : `${parts.join(', ')} (${months.length} Months)`;
+  }
+
+  const [sy, sm] = months[0].split('-').map(n => parseInt(n, 10));
+  const [ey, em] = months[months.length - 1].split('-').map(n => parseInt(n, 10));
+  return `${months.length} Selected Months (${shortNames[sm - 1]} ${sy} – ${shortNames[em - 1]} ${ey})`;
+}
+
+/**
+ * Generates Multi-Month Report across any combination of selected calendar months
+ * (contiguous range or non-contiguous picks across one or more years).
+ * Monthly shift allowances (Grace & Short Leaves) remain evaluated independently per calendar month.
+ */
+async function generateMultiMonthReport(monthsInput, { userId = null, search = '', scope = 'all', activeOnly = true, orgId = null, group = null } = {}) {
+  const months = normalizeMonthsList(monthsInput);
+  const periodLabel = formatMultiMonthLabel(months);
+
+  const dateList = [];
+  months.forEach(ym => {
+    const [year, month] = ym.split('-').map(n => parseInt(n, 10));
+    const firstDay = new Date(year, month - 1, 1);
+    const lastDay = new Date(year, month, 0);
+    const cur = new Date(firstDay);
+    while (cur <= lastDay) {
+      dateList.push(toYmd(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+  });
+
+  const sYmd = dateList[0];
+  const eYmd = dateList[dateList.length - 1];
+
+  const holidays = await getHolidaysByOrg(orgId);
+  const allEmployees = await getEnrolledEmployees(userId, search, { activeOnly, orgId, group });
+
+  const monthPlaceholders = months.map(() => '?').join(', ');
+  const conds = [
+    `strftime('%Y-%m', a.punch_time) IN (${monthPlaceholders})`
+  ];
+  const params = [...months];
+
+  if (activeOnly) {
+    conds.push('COALESCE(e.is_active, 1) = 1');
+  }
+  if (userId) {
+    conds.push('a.user_id = ?');
+    params.push(String(userId));
+  }
+  if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+    conds.push(`COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?`);
+    params.push(String(orgId));
+  }
+
+  const dataSql = `
+    SELECT 
+      a.id, a.user_sn, a.user_id, a.punch_time, 
+      a.verify_mode, a.verify_name, a.punch_state, a.punch_state_name,
+      a.work_code, a.temperature, a.mask_status, a.device_ip, a.source,
+      e.name as employee_name, e.department, e.role, e.photo as employee_photo, e.shift_id,
+      s.name as shift_name, s.start_time as shift_start, s.end_time as shift_end,
+      s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
+      s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
+      s.ot_min_mins, s.ot_step_mins,
+      s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
+      s.work_days, s.color as shift_color
+    FROM attendance_records a
+    LEFT JOIN employees e ON a.user_id = e.user_id
+    LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
+    WHERE ${conds.join(' AND ')}
+    ORDER BY a.punch_time ASC
+  `;
+
+  const records = await dbAll(dataSql, params);
+  const leaveConds = ['lr.start_date <= ?', 'lr.end_date >= ?'];
+  const leaveParams = [eYmd, sYmd];
+  if (userId) {
+    leaveConds.push('lr.user_id = ?');
+    leaveParams.push(String(userId));
+  }
+  if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+    leaveConds.push("COALESCE(lr.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?");
+    leaveParams.push(String(orgId));
+  }
+  const leaveSql = `
+    SELECT lr.*, lt.name as leave_type_name, lt.code as leave_type_code,
+           lt.color as leave_type_color, lt.is_duty_leave, lt.is_compensatory_leave,
+           lt.is_paid
+    FROM leave_requests lr
+    LEFT JOIN leave_types lt ON lr.leave_type_id = lt.id
+    WHERE ${leaveConds.join(' AND ')}
+  `;
+  const leaveRequests = await dbAll(leaveSql, leaveParams);
+  const dailyRows = computeDailyAttendanceSummary(records, holidays, allEmployees, dateList, leaveRequests);
+
+  const monthsKey = months.join(',');
+
+  if (scope === 'single' && userId) {
+    const userRows = dailyRows.filter(r => String(r.user_id) === String(userId));
+    userRows.sort((a, b) => a.date.localeCompare(b.date));
+
+    const emp = allEmployees.find(e => String(e.user_id) === String(userId)) || {
+      user_id: userId,
+      employee_name: userRows[0]?.employee_name || 'Unassigned',
+      department: userRows[0]?.department || 'General',
+      shift_name: userRows[0]?.shift_name || 'General Shift'
+    };
+
+    let totalWorkedMins = 0;
+    let totalOtHours = 0;
+    let daysPresent = 0;
+    let daysAbsent = 0;
+    let scheduledWorkDays = 0;
+    let halfDays = 0;
+    let graceUsed = 0;
+    let shortLeaveUsed = 0;
+
+    userRows.forEach(r => {
+      totalWorkedMins += r.worked_minutes || 0;
+      totalOtHours += r.ot_hours || 0;
+      if (r.punch_count > 0) {
+        daysPresent++;
+      } else if (r.daily_status === 'Absent') {
+        daysAbsent++;
+      }
+      if (r.day_type === 'WEEKDAY') scheduledWorkDays++;
+      if (r.daily_status && r.daily_status.includes('Half Day')) halfDays++;
+      if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) graceUsed++;
+      if (r.daily_status && r.daily_status.includes('Short Leave')) shortLeaveUsed++;
+    });
+
+    const hours = Math.floor(totalWorkedMins / 60);
+    const mins = totalWorkedMins % 60;
+    const attPct = scheduledWorkDays > 0 ? ((daysPresent / scheduledWorkDays) * 100).toFixed(1) + '%' : '0%';
+
+    return {
+      type: 'multi_month',
+      scope: 'single',
+      month: monthsKey,
+      months,
+      monthCount: months.length,
+      startDate: sYmd,
+      endDate: eYmd,
+      periodLabel,
+      employee: emp,
+      totals: {
+        monthDays: dateList.length,
+        scheduledWorkDays,
+        daysPresent,
+        daysAbsent,
+        halfDays,
+        graceUsed,
+        shortLeaveUsed,
+        totalWorkedMins,
+        totalWorkedFormatted: `${hours}h ${mins}m`,
+        totalOtHours: Number(totalOtHours.toFixed(2)),
+        attendance_pct: attPct
+      },
+      timesheet: userRows
+    };
+  }
+
+  if (scope === 'monthly_book') {
+    const userTimesheets = {};
+    dailyRows.forEach(r => {
+      const uid = String(r.user_id);
+      if (!userTimesheets[uid]) userTimesheets[uid] = [];
+      userTimesheets[uid].push(r);
+    });
+
+    const todayStr = toYmd(new Date());
+    const userBookList = [];
+    allEmployees.forEach(emp => {
+      const uid = String(emp.user_id);
+      const rows = userTimesheets[uid] || [];
+      rows.sort((a, b) => a.date.localeCompare(b.date));
+
+      let totalWorkedMins = 0;
+      let totalOtHours = 0;
+      let daysPresent = 0;
+      let daysAbsent = 0;
+      let elapsedWorkDays = 0;
+      let totalMonthWorkDays = 0;
+      let halfDays = 0;
+      let graceUsed = 0;
+      let shortLeaveUsed = 0;
+
+      rows.forEach(r => {
+        totalWorkedMins += r.worked_minutes || 0;
+        totalOtHours += r.ot_hours || 0;
+        const isFuture = r.date > todayStr;
+        if (r.punch_count > 0) {
+          daysPresent++;
+        } else if (r.daily_status === 'Absent' || (!isFuture && r.day_type === 'WEEKDAY' && r.punch_count === 0)) {
+          daysAbsent++;
+        }
+        if (r.day_type === 'WEEKDAY') {
+          totalMonthWorkDays++;
+          if (!isFuture) elapsedWorkDays++;
+        }
+        if (r.daily_status && r.daily_status.includes('Half Day')) halfDays++;
+        if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) graceUsed++;
+        if (r.daily_status && r.daily_status.includes('Short Leave')) shortLeaveUsed++;
+      });
+
+      const hours = Math.floor(totalWorkedMins / 60);
+      const mins = totalWorkedMins % 60;
+      const baseWorkDays = elapsedWorkDays > 0 ? elapsedWorkDays : totalMonthWorkDays;
+      const attPct = baseWorkDays > 0 ? ((daysPresent / baseWorkDays) * 100).toFixed(1) + '%' : '0%';
+
+      userBookList.push({
+        employee: emp,
+        totals: {
+          monthDays: dateList.length,
+          scheduledWorkDays: totalMonthWorkDays,
+          elapsedWorkDays,
+          daysPresent,
+          daysAbsent,
+          halfDays,
+          graceUsed,
+          shortLeaveUsed,
+          totalWorkedMins,
+          totalWorkedFormatted: `${hours}h ${mins}m`,
+          totalOtHours: Number(totalOtHours.toFixed(2)),
+          attendance_pct: attPct
+        },
+        timesheet: rows
+      });
+    });
+
+    userBookList.sort((a, b) => {
+      const idA = parseInt(a.employee.user_id, 10);
+      const idB = parseInt(b.employee.user_id, 10);
+      if (!isNaN(idA) && !isNaN(idB)) return idA - idB;
+      return a.employee.user_id.localeCompare(b.employee.user_id);
+    });
+
+    return {
+      type: 'multi_month',
+      scope: 'monthly_book',
+      month: monthsKey,
+      months,
+      monthCount: months.length,
+      startDate: sYmd,
+      endDate: eYmd,
+      periodLabel,
+      totalEnrolled: allEmployees.length,
+      totalUsers: userBookList.length,
+      users: userBookList
+    };
+  }
+
+  if (scope === 'monthly_matrix') {
+    const userTimesheets = {};
+    dailyRows.forEach(r => {
+      const uid = String(r.user_id);
+      if (!userTimesheets[uid]) userTimesheets[uid] = {};
+      userTimesheets[uid][r.date] = r;
+    });
+
+    const matrixRecords = [];
+    allEmployees.forEach(emp => {
+      const uid = String(emp.user_id);
+      const dayMap = userTimesheets[uid] || {};
+
+      let totalWorkedMins = 0;
+      let totalOtHours = 0;
+      let daysPresent = 0;
+      let daysAbsent = 0;
+      let scheduledWorkDays = 0;
+      let halfDays = 0;
+      let graceUsed = 0;
+      let shortLeaveUsed = 0;
+
+      const days = {};
+      dateList.forEach(dStr => {
+        const r = dayMap[dStr];
+        if (r) {
+          totalWorkedMins += r.worked_minutes || 0;
+          totalOtHours += r.ot_hours || 0;
+          if (r.punch_count > 0) {
+            daysPresent++;
+          } else if (r.daily_status === 'Absent') {
+            daysAbsent++;
+          }
+          if (r.day_type === 'WEEKDAY') scheduledWorkDays++;
+          if (r.daily_status && r.daily_status.includes('Half Day')) halfDays++;
+          if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) graceUsed++;
+          if (r.daily_status && r.daily_status.includes('Short Leave')) shortLeaveUsed++;
+
+          days[dStr] = {
+            date: dStr,
+            day_name: r.day_name || '',
+            day_type: r.day_type || 'WEEKDAY',
+            check_in_time: (r.punch_count > 0 && r.check_in_time && r.check_in_time !== '-') ? r.check_in_time : '-',
+            check_in_badge: r.check_in_badge || 'badge-on-time',
+            check_in_label: r.check_in_label || 'On Time',
+            check_out_time: (r.punch_count > 0 && r.check_out_time && r.check_out_time !== '-') ? r.check_out_time : '-',
+            check_out_badge: r.check_out_badge || 'badge-on-time',
+            check_out_label: r.check_out_label || 'Full Day',
+            punch_count: r.punch_count || 0,
+            worked_minutes: r.worked_minutes || 0,
+            worked_formatted: r.worked_formatted !== '-' ? r.worked_formatted : '-',
+            ot_hours: r.ot_hours || 0,
+            daily_status: r.daily_status || (r.punch_count === 0 ? 'Absent' : 'Present'),
+            daily_badge: r.daily_badge || 'badge-on-time'
+          };
+        } else {
+          days[dStr] = {
+            date: dStr,
+            day_name: '',
+            day_type: 'WEEKDAY',
+            check_in_time: '-',
+            check_in_badge: 'badge-absent',
+            check_in_label: 'Absent',
+            check_out_time: '-',
+            check_out_badge: 'badge-tag',
+            check_out_label: '-',
+            punch_count: 0,
+            worked_minutes: 0,
+            worked_formatted: '-',
+            ot_hours: 0,
+            daily_status: 'Absent',
+            daily_badge: 'badge-absent'
+          };
+        }
+      });
+
+      const hours = Math.floor(totalWorkedMins / 60);
+      const mins = totalWorkedMins % 60;
+      const attPct = scheduledWorkDays > 0 ? ((daysPresent / scheduledWorkDays) * 100).toFixed(1) + '%' : '0%';
+
+      matrixRecords.push({
+        employee: emp,
+        days,
+        totals: {
+          monthDays: dateList.length,
+          scheduledWorkDays,
+          daysPresent,
+          daysAbsent,
+          halfDays,
+          graceUsed,
+          shortLeaveUsed,
+          totalWorkedMins,
+          totalWorkedFormatted: `${hours}h ${mins}m`,
+          totalOtHours: Number(totalOtHours.toFixed(2)),
+          attendance_pct: attPct
+        }
+      });
+    });
+
+    matrixRecords.sort((a, b) => {
+      const idA = parseInt(a.employee.user_id, 10);
+      const idB = parseInt(b.employee.user_id, 10);
+      if (!isNaN(idA) && !isNaN(idB)) return idA - idB;
+      return a.employee.user_id.localeCompare(b.employee.user_id);
+    });
+
+    return {
+      type: 'multi_month',
+      scope: 'monthly_matrix',
+      month: monthsKey,
+      months,
+      monthCount: months.length,
+      startDate: sYmd,
+      endDate: eYmd,
+      periodLabel,
+      dateList,
+      totalEnrolled: allEmployees.length,
+      totalUsers: matrixRecords.length,
+      records: matrixRecords
+    };
+  }
+
+  // Company-wide Multi-Month All Users Summary
+  const userMap = {};
+  allEmployees.forEach(emp => {
+    userMap[String(emp.user_id)] = {
+      user_id: String(emp.user_id),
+      employee_name: emp.employee_name || '',
+      department: emp.department || 'General',
+      shift_name: emp.shift_name || 'General Shift',
+      month_working_days: 0,
+      days_present: 0,
+      days_absent: 0,
+      half_days: 0,
+      grace_used: 0,
+      short_leave_used: 0,
+      total_worked_mins: 0,
+      total_ot_hours: 0
+    };
+  });
+
+  dailyRows.forEach(r => {
+    const uid = String(r.user_id);
+    if (!userMap[uid]) {
+      userMap[uid] = {
+        user_id: uid,
+        employee_name: r.employee_name || '',
+        department: r.department || 'General',
+        shift_name: r.shift_name || 'General Shift',
+        month_working_days: 0,
+        days_present: 0,
+        days_absent: 0,
+        half_days: 0,
+        grace_used: 0,
+        short_leave_used: 0,
+        total_worked_mins: 0,
+        total_ot_hours: 0
+      };
+    }
+    const item = userMap[uid];
+    if (r.day_type === 'WEEKDAY') item.month_working_days++;
+    if (r.punch_count > 0) {
+      item.days_present++;
+      item.total_worked_mins += r.worked_minutes || 0;
+      item.total_ot_hours += r.ot_hours || 0;
+      if (r.daily_status && r.daily_status.includes('Half Day')) item.half_days++;
+      if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) item.grace_used++;
+      if (r.daily_status && r.daily_status.includes('Short Leave')) item.short_leave_used++;
+    } else if (r.daily_status === 'Absent') {
+      item.days_absent++;
+    }
+  });
+
+  const summaryList = Object.values(userMap).map(u => {
+    const h = Math.floor(u.total_worked_mins / 60);
+    const m = u.total_worked_mins % 60;
+    const attPct = u.month_working_days > 0 ? ((u.days_present / u.month_working_days) * 100).toFixed(1) + '%' : '0%';
+    return {
+      ...u,
+      total_worked_formatted: `${h}h ${m}m`,
+      total_ot_hours: Number(u.total_ot_hours.toFixed(2)),
+      attendance_pct: attPct
+    };
+  });
+
+  summaryList.sort((a, b) => {
+    const idA = parseInt(a.user_id, 10);
+    const idB = parseInt(b.user_id, 10);
+    if (!isNaN(idA) && !isNaN(idB)) return idA - idB;
+    return a.user_id.localeCompare(b.user_id);
+  });
+
+  // Also build per-month summary breakdowns (in-memory, zero extra DB queries) for multi-month paginated printing
+  const fullMonthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const monthlyBreakdowns = months.map(ym => {
+    const [yNum, mNum] = ym.split('-').map(n => parseInt(n, 10));
+    const mTitle = `${fullMonthNames[mNum - 1] || ym} ${yNum}`;
+    const mUserMap = {};
+    allEmployees.forEach(emp => {
+      mUserMap[String(emp.user_id)] = {
+        user_id: String(emp.user_id),
+        employee_name: emp.employee_name || '',
+        department: emp.department || 'General',
+        shift_name: emp.shift_name || 'General Shift',
+        month_working_days: 0,
+        days_present: 0,
+        days_absent: 0,
+        half_days: 0,
+        grace_used: 0,
+        short_leave_used: 0,
+        total_worked_mins: 0,
+        total_ot_hours: 0
+      };
+    });
+
+    dailyRows.forEach(r => {
+      if (!r.date || !r.date.startsWith(ym)) return;
+      const uid = String(r.user_id);
+      if (!mUserMap[uid]) {
+        mUserMap[uid] = {
+          user_id: uid,
+          employee_name: r.employee_name || '',
+          department: r.department || 'General',
+          shift_name: r.shift_name || 'General Shift',
+          month_working_days: 0,
+          days_present: 0,
+          days_absent: 0,
+          half_days: 0,
+          grace_used: 0,
+          short_leave_used: 0,
+          total_worked_mins: 0,
+          total_ot_hours: 0
+        };
+      }
+      const item = mUserMap[uid];
+      if (r.day_type === 'WEEKDAY') item.month_working_days++;
+      if (r.punch_count > 0) {
+        item.days_present++;
+        item.total_worked_mins += r.worked_minutes || 0;
+        item.total_ot_hours += r.ot_hours || 0;
+        if (r.daily_status && r.daily_status.includes('Half Day')) item.half_days++;
+        if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) item.grace_used++;
+        if (r.daily_status && r.daily_status.includes('Short Leave')) item.short_leave_used++;
+      } else if (r.daily_status === 'Absent') {
+        item.days_absent++;
+      }
+    });
+
+    const mRecords = Object.values(mUserMap).map(u => {
+      const h = Math.floor(u.total_worked_mins / 60);
+      const m = u.total_worked_mins % 60;
+      const attPct = u.month_working_days > 0 ? ((u.days_present / u.month_working_days) * 100).toFixed(1) + '%' : '0%';
+      return {
+        ...u,
+        total_worked_formatted: `${h}h ${m}m`,
+        total_ot_hours: Number(u.total_ot_hours.toFixed(2)),
+        attendance_pct: attPct
+      };
+    });
+
+    mRecords.sort((a, b) => {
+      const idA = parseInt(a.user_id, 10);
+      const idB = parseInt(b.user_id, 10);
+      if (!isNaN(idA) && !isNaN(idB)) return idA - idB;
+      return a.user_id.localeCompare(b.user_id);
+    });
+
+    return {
+      month: ym,
+      periodLabel: mTitle,
+      records: mRecords
+    };
+  });
+
+  return {
+    type: 'multi_month',
+    scope: 'all',
+    month: monthsKey,
+    months,
+    monthCount: months.length,
+    startDate: sYmd,
+    endDate: eYmd,
+    periodLabel,
+    totalEnrolled: allEmployees.length,
+    records: summaryList,
+    monthlyBreakdowns
+  };
+}
+
+/**
  * Calculates full attendance details for a specific user ID across a month or custom date range.
  * Integrates shiftEngine rules: Grace periods (max 2/month), short leaves (max 2/month),
  * half-day hours, full-day hours, overtime hours, punctuality badges and daily statuses.
@@ -1147,5 +1753,6 @@ module.exports = {
   generateDailyReport,
   generateWeeklyReport,
   generateMonthlyReport,
+  generateMultiMonthReport,
   getUserCalculatedAttendance
 };

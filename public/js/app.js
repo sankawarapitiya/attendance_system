@@ -219,12 +219,14 @@ const state = {
     totalPages: 1
   },
   report: {
-    type: 'daily', // 'daily' | 'weekly' | 'monthly'
-    scope: 'all',  // 'all' | 'single'
+    type: 'daily', // 'daily' | 'daily_leaves' | 'weekly' | 'monthly' | 'multi_month'
+    scope: 'all',  // 'all' | 'single' | 'monthly_matrix' | 'monthly_book'
     userId: '',
     date: getLocalYmd(),
     weekDate: getLocalYmd(),
     month: getLocalYm(),
+    months: [getLocalYm()],
+    multiMonthYear: new Date().getFullYear(),
     search: '',
     group: 'all',
     activeOnly: true,
@@ -1675,7 +1677,7 @@ function applyAllPrintOptions() {
   let signaturesCss = '';
   if (!opts.showSignatures) {
     signaturesCss = `
-      .print-only-footer, .emp-page-footer, .print-signatures { display: none !important; }
+      .print-only-footer, .emp-page-footer, .print-signatures, .mm-print-signatures { display: none !important; }
     `;
   } else {
     const s1 = opts.sig1Title || 'Prepared By';
@@ -1742,11 +1744,11 @@ function applyAllPrintOptions() {
   let repeatHeadersCss = '';
   if (opts.repeatHeaders === false) {
     repeatHeadersCss = `
-      .data-table thead, .matrix-table thead, .emp-book-table thead { display: table-row-group !important; }
+      .data-table thead, .matrix-table thead, .emp-book-table thead, .mm-print-table thead { display: table-row-group !important; }
     `;
   } else {
     repeatHeadersCss = `
-      .data-table thead, .matrix-table thead, .emp-book-table thead { display: table-header-group !important; }
+      .data-table thead, .matrix-table thead, .emp-book-table thead, .mm-print-table thead { display: table-header-group !important; }
     `;
   }
 
@@ -1848,26 +1850,33 @@ function applyMonthlyBookPrintScope() {
   const pages = document.querySelectorAll('.employee-monthly-page');
 
   if (selectedVal && selectedVal !== 'all') {
-    // Single employee selected in Jump to Employee dropdown -> print ONLY that selected employee
+    // Single employee selected in Jump to Employee dropdown -> print ONLY that selected employee (all of their month pages)
     document.body.classList.add('print-single-emp-active');
+    const matchedPages = [];
     pages.forEach(p => {
+      p.classList.remove('print-last-selected-page');
       const match = (p.id === selectedVal) ||
                     (p.dataset.userId && (`emp-page-${p.dataset.userId}` === selectedVal || p.dataset.userId === selectedVal));
       if (match) {
         p.classList.add('print-selected-page');
         p.classList.remove('print-hidden');
         p.style.display = '';
+        matchedPages.push(p);
       } else {
         p.classList.remove('print-selected-page');
         p.classList.add('print-hidden');
         p.style.display = 'none';
       }
     });
+    if (matchedPages.length > 0) {
+      matchedPages[matchedPages.length - 1].classList.add('print-last-selected-page');
+    }
   } else {
     // "View All Staff" selected -> print all employee pages
     document.body.classList.remove('print-single-emp-active');
     pages.forEach(p => {
       p.classList.remove('print-selected-page');
+      p.classList.remove('print-last-selected-page');
       p.classList.remove('print-hidden');
       p.style.display = '';
     });
@@ -1891,6 +1900,465 @@ function renderAllRemainingTableRows() {
 }
 window.renderAllRemainingTableRows = renderAllRemainingTableRows;
 
+function formatYmFullTitle(ym) {
+  const fullNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const parts = String(ym || '').split('-');
+  const y = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  if (!y || !m || m < 1 || m > 12) return String(ym || 'Month');
+  return `${fullNames[m - 1]} ${y}`;
+}
+
+function computeTimesheetRowsTotals(rows) {
+  const todayStr = new Date().toISOString().split('T')[0];
+  let totalWorkedMins = 0;
+  let totalOtHours = 0;
+  let daysPresent = 0;
+  let daysAbsent = 0;
+  let elapsedWorkDays = 0;
+  let scheduledWorkDays = 0;
+  let halfDays = 0;
+  let graceUsed = 0;
+  let shortLeaveUsed = 0;
+  let totalPunches = 0;
+
+  (rows || []).forEach(r => {
+    totalWorkedMins += r.worked_minutes || 0;
+    totalOtHours += r.ot_hours || 0;
+    totalPunches += r.punch_count || 0;
+    const isFuture = r.date > todayStr;
+    if (r.punch_count > 0) {
+      daysPresent++;
+    } else if (r.daily_status === 'Absent' || (!isFuture && r.day_type === 'WEEKDAY' && r.punch_count === 0)) {
+      daysAbsent++;
+    }
+    if (r.day_type === 'WEEKDAY') {
+      scheduledWorkDays++;
+      if (!isFuture) elapsedWorkDays++;
+    }
+    if (r.daily_status && r.daily_status.includes('Half Day')) halfDays++;
+    if (r.check_in_status === 'ON_TIME_GRACE' || (r.daily_status && r.daily_status.includes('Grace'))) graceUsed++;
+    if (r.daily_status && r.daily_status.includes('Short Leave')) shortLeaveUsed++;
+  });
+
+  const hours = Math.floor(totalWorkedMins / 60);
+  const mins = totalWorkedMins % 60;
+  const baseWorkDays = elapsedWorkDays > 0 ? elapsedWorkDays : scheduledWorkDays;
+  const attPct = baseWorkDays > 0 ? ((daysPresent / baseWorkDays) * 100).toFixed(1) + '%' : '0%';
+
+  return {
+    monthDays: (rows || []).length,
+    scheduledWorkDays,
+    elapsedWorkDays,
+    daysPresent,
+    daysAbsent,
+    halfDays,
+    graceUsed,
+    shortLeaveUsed,
+    totalPunches,
+    totalWorkedMins,
+    totalWorkedFormatted: `${hours}h ${mins}m`,
+    totalOtHours: Number(totalOtHours.toFixed(2)),
+    attendance_pct: attPct
+  };
+}
+
+function buildMultiMonthPrintBannerHtml({ badgeLabel, mainTitle, subtitle, periodLabel, genTimestamp, extraStripHtml = '' }) {
+  const org = state.org || {};
+  return `
+    <div class="mm-print-letterhead">
+      <div class="mm-print-letterhead-top">
+        <div class="print-org-info">
+          <h1 class="print-org-name">${escapeHtml(org.org_name || 'Organization Attendance Report')}</h1>
+          ${org.org_subtitle ? `<div class="print-org-sub">${escapeHtml(org.org_subtitle)}</div>` : ''}
+          <div class="print-org-details">
+            ${escapeHtml(org.org_address || '')}
+            ${org.org_phone ? ` &bull; Tel: ${escapeHtml(org.org_phone)}` : ''}
+            ${org.org_email ? ` &bull; Email: ${escapeHtml(org.org_email)}` : ''}
+            ${org.org_website ? ` &bull; Web: ${escapeHtml(org.org_website)}` : ''}
+          </div>
+        </div>
+        <div class="print-meta-box">
+          <div class="print-meta-badge">${escapeHtml(badgeLabel)}</div>
+          <div style="font-weight: 700; margin-bottom: 2px;">Period: ${escapeHtml(periodLabel)}</div>
+          <div>Generated: ${escapeHtml(genTimestamp)}</div>
+          <div>System: SpeedFace-V5L Terminal</div>
+        </div>
+      </div>
+      <div class="mm-print-title-bar">
+        <h2 class="print-report-title">${escapeHtml(mainTitle)}</h2>
+        <div class="print-report-desc">${escapeHtml(subtitle)}</div>
+      </div>
+    </div>
+    ${extraStripHtml}
+  `;
+}
+
+function buildMultiMonthPrintSignaturesHtml(sectionNote) {
+  const org = state.org || {};
+  const opts = state.printOptions || DEFAULT_PRINT_OPTIONS;
+  return `
+    <div class="mm-print-signatures">
+      <div class="print-signatures">
+        <div class="print-sig-block">
+          <div class="print-sig-line"></div>
+          <div class="print-sig-title">${escapeHtml(opts.sig1Title || 'Prepared By')}</div>
+          <div class="print-sig-sub">${escapeHtml(opts.sig1Sub || 'HR / Attendance Officer')}</div>
+        </div>
+        <div class="print-sig-block">
+          <div class="print-sig-line"></div>
+          <div class="print-sig-title">${escapeHtml(opts.sig2Title || 'Checked & Verified By')}</div>
+          <div class="print-sig-sub">${escapeHtml(opts.sig2Sub || 'Head of Department')}</div>
+        </div>
+        <div class="print-sig-block">
+          <div class="print-sig-line"></div>
+          <div class="print-sig-title">${escapeHtml(opts.sig3Title || 'Authorized Approval')}</div>
+          <div class="print-sig-sub">${escapeHtml(opts.sig3Sub || 'Director / General Manager')}</div>
+        </div>
+      </div>
+      <div class="mm-print-footer-note">
+        <span>${escapeHtml(org.org_footer || 'SpeedFace-V5L Automated Biometric Attendance & Payroll System')}</span>
+        <span>${escapeHtml(sectionNote || 'Official Record • Confidential')}</span>
+      </div>
+    </div>
+  `;
+}
+
+function clearMultiMonthPrintView() {
+  document.body.classList.remove('multi-month-paginated-print');
+  const container = document.getElementById('multiMonthPrintView');
+  if (container) container.innerHTML = '';
+}
+window.clearMultiMonthPrintView = clearMultiMonthPrintView;
+
+/**
+ * Builds paginated Multi-Month print sections inside #multiMonthPrintView:
+ * - Every new calendar month starts on a brand-new printed page (break-before: page).
+ * - Full Organization Letterhead + Month Period + Table Column Headers are placed inside
+ *   <thead> (display: table-header-group), so whenever a month spans multiple pages,
+ *   every continuation page automatically breaks with the full header.
+ */
+function buildMultiMonthPrintView() {
+  const container = document.getElementById('multiMonthPrintView');
+  const repType = state.report?.type;
+  const repScope = state.report?.scope;
+  const data = state.report?.data;
+
+  if (!container || repType !== 'multi_month' || !data || repScope === 'monthly_book') {
+    clearMultiMonthPrintView();
+    return false;
+  }
+
+  const genTimestamp = new Date().toLocaleString();
+  const sectionsHtml = [];
+
+  if (repScope === 'single') {
+    // Group individual employee timesheet rows by calendar month (YYYY-MM)
+    const emp = data.employee || {};
+    const fullName = [emp.title, emp.employee_name].filter(Boolean).join(' ') || `User ID ${state.report.userId}`;
+    const byMonth = new Map();
+    (data.timesheet || []).forEach(r => {
+      const ym = String(r.date || '').slice(0, 7);
+      if (!ym) return;
+      if (!byMonth.has(ym)) byMonth.set(ym, []);
+      byMonth.get(ym).push(r);
+    });
+    const monthKeys = Array.from(byMonth.keys()).sort((a, b) => a.localeCompare(b));
+
+    monthKeys.forEach((ym, mIdx) => {
+      const rows = byMonth.get(ym) || [];
+      const mTitle = formatYmFullTitle(ym);
+      const mTot = computeTimesheetRowsTotals(rows);
+
+      const empStripHtml = `
+        <div class="mm-print-emp-strip">
+          <div>
+            <strong>${escapeHtml(fullName)}</strong>
+            <span class="font-mono" style="margin-left: 6px;">(ID: ${escapeHtml(emp.user_id || state.report.userId)})</span>
+            &bull; Dept: <strong>${escapeHtml(emp.department || 'General')}</strong>
+            &bull; Shift: <strong>${escapeHtml(emp.shift_name || 'General Shift')}</strong>
+          </div>
+          <div class="mm-print-emp-kpis">
+            <span>Work: ${mTot.scheduledWorkDays}d</span>
+            <span style="color:#15803d;">Pres: ${mTot.daysPresent}d</span>
+            <span style="color:#b91c1c;">Abs: ${mTot.daysAbsent}d</span>
+            <span>HD: ${mTot.halfDays}</span>
+            <span>Grace: ${mTot.graceUsed}</span>
+            <span>SL: ${mTot.shortLeaveUsed}</span>
+            <span style="color:#1e3a8a;">Worked: ${mTot.totalWorkedFormatted}</span>
+            <span style="color:#7e22ce;">OT: +${mTot.totalOtHours}H</span>
+            <span style="color:#0369a1;">Rate: ${mTot.attendance_pct}</span>
+          </div>
+        </div>
+      `;
+
+      const bannerHtml = buildMultiMonthPrintBannerHtml({
+        badgeLabel: `Month ${mIdx + 1} of ${monthKeys.length}`,
+        mainTitle: 'MULTI-MONTH EMPLOYEE TIMESHEET',
+        subtitle: `${fullName} • ${mTitle} (Selection: ${data.periodLabel || ym})`,
+        periodLabel: mTitle,
+        genTimestamp,
+        extraStripHtml: empStripHtml
+      });
+
+      const colStates = state.report?.columns?.monthly_single || {};
+      const prefixKeys = ['col-idx', 'col-date', 'col-day', 'col-shift', 'col-checkin', 'col-checkout'];
+      const visiblePrefixSpan = Math.max(1, prefixKeys.filter(k => colStates[k] !== false).length);
+      const bodyRowsHtml = rows.map((r, idx) => renderMonthlySingleRow(r, idx)).join('');
+      const totalsRowHtml = `
+        <tr class="mm-print-totals-row">
+          <td colspan="${visiblePrefixSpan}" style="text-align: right; padding-right: 8px;">${escapeHtml(mTitle.toUpperCase())} TOTALS:</td>
+          <td class="font-mono text-center" data-col="col-punches">${mTot.totalPunches}</td>
+          <td class="font-mono" data-col="col-worked">${mTot.totalWorkedFormatted}</td>
+          <td class="font-mono" data-col="col-ot">${mTot.totalOtHours > 0 ? `+${mTot.totalOtHours}H` : '0H'}</td>
+          <td data-col="col-status">Present: ${mTot.daysPresent}d &bull; Absent: ${mTot.daysAbsent}d &bull; Rate: ${mTot.attendance_pct}</td>
+        </tr>
+      `;
+
+      sectionsHtml.push(`
+        <section class="mm-print-page" data-month="${ym}">
+          <table class="data-table mm-print-table">
+            <thead>
+              <tr class="mm-print-banner-row">
+                <th colspan="10" class="mm-print-banner-cell">${bannerHtml}</th>
+              </tr>
+              <tr class="mm-print-cols-row">
+                <th data-col="col-idx">#</th>
+                <th data-col="col-date">Date</th>
+                <th data-col="col-day">Day</th>
+                <th data-col="col-shift">Shift</th>
+                <th data-col="col-checkin">Check-In (First Punch)</th>
+                <th data-col="col-checkout">Check-Out (Last Punch)</th>
+                <th data-col="col-punches">Punches</th>
+                <th data-col="col-worked">Worked Duration</th>
+                <th data-col="col-ot">OT (Hours)</th>
+                <th data-col="col-status">Daily Status / Remarks</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${bodyRowsHtml}
+              ${totalsRowHtml}
+            </tbody>
+          </table>
+          ${buildMultiMonthPrintSignaturesHtml(`${mTitle} • Month ${mIdx + 1} of ${monthKeys.length} • Multi-Month Timesheet`)}
+        </section>
+      `);
+    });
+  } else if (repScope === 'monthly_matrix') {
+    // Split All Days Matrix cleanly by calendar month so each month fits landscape width & starts on a new page
+    const allDates = data.dateList || [];
+    const records = data.records || [];
+    const layout = getMatrixLayout();
+    const datesByMonth = new Map();
+    allDates.forEach(dStr => {
+      const ym = String(dStr || '').slice(0, 7);
+      if (!ym) return;
+      if (!datesByMonth.has(ym)) datesByMonth.set(ym, []);
+      datesByMonth.get(ym).push(dStr);
+    });
+    const monthKeys = Array.from(datesByMonth.keys()).sort((a, b) => a.localeCompare(b));
+    const dayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+
+    monthKeys.forEach((ym, mIdx) => {
+      const mDates = datesByMonth.get(ym) || [];
+      const mTitle = formatYmFullTitle(ym);
+      const colSpanTotal = layout === 'proposed' ? mDates.length : (5 + mDates.length + 9);
+
+      const bannerHtml = buildMultiMonthPrintBannerHtml({
+        badgeLabel: `Matrix • Month ${mIdx + 1}/${monthKeys.length}`,
+        mainTitle: 'MULTI-MONTH ATTENDANCE MATRIX REGISTER',
+        subtitle: `${mTitle} • Active Staff: ${records.length} • Full Selection: ${data.periodLabel || ym}`,
+        periodLabel: mTitle,
+        genTimestamp
+      });
+
+      const dayHeadersHtml = mDates.map(dStr => {
+        const dObj = new Date(dStr + 'T00:00:00');
+        const dName = dayNames[dObj.getDay()] || '';
+        const isWeekend = (dObj.getDay() === 0 || dObj.getDay() === 6);
+        const dayNum = dStr.slice(8);
+        return `
+          <th class="matrix-day-th ${isWeekend ? 'matrix-day-weekend-th' : ''}">
+            <span class="matrix-day-num">${dayNum}</span>
+            <span class="matrix-day-name">${dName}</span>
+          </th>
+        `;
+      }).join('');
+
+      const colsRowHtml = layout === 'proposed'
+        ? `<tr class="mm-print-cols-row">${dayHeadersHtml}</tr>`
+        : `
+          <tr class="mm-print-cols-row">
+            <th class="matrix-col-idx" data-col="col-idx">#</th>
+            <th class="matrix-col-uid" data-col="col-uid">User ID</th>
+            <th class="matrix-col-name" data-col="col-emp">Employee Name</th>
+            <th class="matrix-col-dept" data-col="col-dept" style="text-align: left;">Department</th>
+            <th class="matrix-col-shift" data-col="col-shift" style="text-align: left;">Shift</th>
+            ${dayHeadersHtml}
+            <th class="matrix-tot-th matrix-tot-workdays" data-col="col-totals">Work</th>
+            <th class="matrix-tot-th matrix-tot-pres" data-col="col-totals" style="color:#15803d;">Pres</th>
+            <th class="matrix-tot-th matrix-tot-abs" data-col="col-totals" style="color:#b91c1c;">Abs</th>
+            <th class="matrix-tot-th matrix-tot-hd" data-col="col-totals" style="color:#c2410c;">HD</th>
+            <th class="matrix-tot-th matrix-tot-grace" data-col="col-totals" style="color:#a16207;">Grace</th>
+            <th class="matrix-tot-th matrix-tot-sl" data-col="col-totals" style="color:#0369a1;">SL</th>
+            <th class="matrix-tot-th matrix-tot-worked" data-col="col-totals" style="color:#1d4ed8;">Worked</th>
+            <th class="matrix-tot-th matrix-tot-ot" data-col="col-totals" style="color:#7e22ce;">OT</th>
+            <th class="matrix-tot-th matrix-tot-att" data-col="col-totals" style="color:#0284c7;">Att %</th>
+          </tr>
+        `;
+
+      const monthRowsHtml = records.map((rec, empIdx) => {
+        const days = rec.days || {};
+        // Recompute per-month totals accurately for this month's days
+        let totalWorkedMins = 0, totalOtHours = 0, daysPresent = 0, daysAbsent = 0, scheduledWorkDays = 0, halfDays = 0, graceUsed = 0, shortLeaveUsed = 0;
+        mDates.forEach(dStr => {
+          const d = days[dStr];
+          if (!d) return;
+          totalWorkedMins += d.worked_minutes || 0;
+          totalOtHours += d.ot_hours || 0;
+          if (d.punch_count > 0) daysPresent++;
+          else if (d.daily_status === 'Absent') daysAbsent++;
+          if (d.day_type === 'WEEKDAY') scheduledWorkDays++;
+          if (d.daily_status && d.daily_status.includes('Half Day')) halfDays++;
+          if (d.daily_status && d.daily_status.includes('Grace')) graceUsed++;
+          if (d.daily_status && d.daily_status.includes('Short Leave')) shortLeaveUsed++;
+        });
+        const h = Math.floor(totalWorkedMins / 60);
+        const m = totalWorkedMins % 60;
+        const attPct = scheduledWorkDays > 0 ? ((daysPresent / scheduledWorkDays) * 100).toFixed(1) + '%' : '0%';
+        const monthRec = {
+          employee: rec.employee,
+          days,
+          totals: {
+            monthDays: mDates.length,
+            scheduledWorkDays,
+            daysPresent,
+            daysAbsent,
+            halfDays,
+            graceUsed,
+            shortLeaveUsed,
+            totalWorkedMins,
+            totalWorkedFormatted: `${h}h ${m}m`,
+            totalOtHours: Number(totalOtHours.toFixed(2)),
+            attendance_pct: attPct
+          }
+        };
+        return layout === 'proposed'
+          ? renderMatrixProposedEmployeeRows(monthRec, empIdx, mDates)
+          : renderMatrixStandardEmployeeRow(monthRec, empIdx, mDates);
+      }).join('');
+
+      sectionsHtml.push(`
+        <section class="mm-print-page" data-month="${ym}">
+          <table class="data-table matrix-table mm-print-table ${layout === 'proposed' ? 'matrix-layout-proposed' : ''}">
+            <thead>
+              <tr class="mm-print-banner-row">
+                <th colspan="${colSpanTotal}" class="mm-print-banner-cell">${bannerHtml}</th>
+              </tr>
+              ${colsRowHtml}
+            </thead>
+            <tbody>
+              ${monthRowsHtml}
+            </tbody>
+          </table>
+          ${buildMultiMonthPrintSignaturesHtml(`${mTitle} • Matrix Month ${mIdx + 1} of ${monthKeys.length}`)}
+        </section>
+      `);
+    });
+  } else {
+    // Scope === 'all' (All Users Summary):
+    // Render each selected month on its own new page (with repeating full header on every page break),
+    // followed by the Combined Multi-Month Summary on a new page when >1 month is selected.
+    const breakdowns = Array.isArray(data.monthlyBreakdowns) && data.monthlyBreakdowns.length > 0
+      ? data.monthlyBreakdowns
+      : [{ month: data.month || 'SUMMARY', periodLabel: data.periodLabel || 'Multi-Month Summary', records: data.records || [] }];
+
+    const actFilter = state.report.activeOnly ? 'Active Personnel Only' : 'All Personnel (Active & Inactive)';
+    const grpFilter = (state.report?.group && state.report.group !== 'all')
+      ? (state.report.group === 'unassigned' ? ' • Group: Unassigned' : ` • Group: ${state.report.group}`)
+      : '';
+
+    const allSections = breakdowns.map((b, idx) => ({
+      key: b.month,
+      badge: breakdowns.length > 1 ? `Month ${idx + 1} of ${breakdowns.length}` : 'Monthly Summary',
+      title: 'MONTHLY ATTENDANCE & PAYROLL SUMMARY',
+      periodLabel: b.periodLabel || formatYmFullTitle(b.month),
+      workDaysHeader: 'Month Work Days',
+      graceHeader: 'Grace (X/2)',
+      slHeader: 'Short Leaves (Y/2)',
+      records: b.records || [],
+      footerNote: `${b.periodLabel || b.month} • Month ${idx + 1} of ${breakdowns.length}`
+    }));
+
+    if (breakdowns.length > 1) {
+      allSections.push({
+        key: 'COMBINED',
+        badge: `Combined (${breakdowns.length} Months)`,
+        title: 'COMBINED MULTI-MONTH ATTENDANCE & PAYROLL SUMMARY',
+        periodLabel: data.periodLabel || `${breakdowns.length} Selected Months`,
+        workDaysHeader: 'Total Work Days',
+        graceHeader: 'Grace Used',
+        slHeader: 'Short Leaves',
+        records: data.records || [],
+        footerNote: `Combined Summary • ${data.periodLabel || `${breakdowns.length} Months`}`
+      });
+    }
+
+    allSections.forEach(sec => {
+      const bannerHtml = buildMultiMonthPrintBannerHtml({
+        badgeLabel: sec.badge,
+        mainTitle: sec.title,
+        subtitle: `Roster Scope: ${actFilter}${grpFilter} • Total Staff: ${sec.records.length} • Period: ${sec.periodLabel}`,
+        periodLabel: sec.periodLabel,
+        genTimestamp
+      });
+      const rowsHtml = sec.records.map((r, idx) => renderMonthlyAllUsersRow(r, idx)).join('');
+      sectionsHtml.push(`
+        <section class="mm-print-page" data-month="${escapeHtml(sec.key)}">
+          <table class="data-table mm-print-table">
+            <thead>
+              <tr class="mm-print-banner-row">
+                <th colspan="14" class="mm-print-banner-cell">${bannerHtml}</th>
+              </tr>
+              <tr class="mm-print-cols-row">
+                <th data-col="col-idx">#</th>
+                <th data-col="col-uid">User ID</th>
+                <th data-col="col-emp">Employee Name</th>
+                <th data-col="col-dept">Department</th>
+                <th data-col="col-shift">Shift</th>
+                <th data-col="col-workdays">${sec.workDaysHeader}</th>
+                <th data-col="col-present">Days Present</th>
+                <th data-col="col-absent">Days Absent</th>
+                <th data-col="col-half">Half Days</th>
+                <th data-col="col-grace">${sec.graceHeader}</th>
+                <th data-col="col-shortleave">${sec.slHeader}</th>
+                <th data-col="col-worked">Total Worked Time</th>
+                <th data-col="col-ot">Total OT (Hours)</th>
+                <th data-col="col-rate">Attendance %</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml}
+            </tbody>
+          </table>
+          ${buildMultiMonthPrintSignaturesHtml(sec.footerNote)}
+        </section>
+      `);
+    });
+  }
+
+  if (sectionsHtml.length === 0) {
+    clearMultiMonthPrintView();
+    return false;
+  }
+
+  container.innerHTML = sectionsHtml.join('');
+  document.body.classList.add('multi-month-paginated-print');
+  if (typeof applyReportColumnStyles === 'function') applyReportColumnStyles();
+  return true;
+}
+window.buildMultiMonthPrintView = buildMultiMonthPrintView;
+
 let isPrintDialogOpen = false;
 
 function triggerPrintDialog() {
@@ -1903,13 +2371,18 @@ function triggerPrintDialog() {
   try {
     const scope = state.report?.scope;
     if (scope === 'monthly_book') {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingBookPages === 'function') renderAllRemainingBookPages();
       if (typeof applyMonthlyBookPrintScope === 'function') applyMonthlyBookPrintScope();
+    } else if (state.report?.type === 'multi_month') {
+      buildMultiMonthPrintView();
     } else if (scope === 'monthly_matrix' || scope === 'matrix') {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingMatrixRows === 'function') {
         renderAllRemainingMatrixRows();
       }
     } else {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingTableRows === 'function') {
         renderAllRemainingTableRows();
       }
@@ -2099,9 +2572,10 @@ function initPrintOptions() {
     window.print();
   });
 
-  // After print: restore any hidden elements in monthly book
+  // After print: restore any hidden elements and clear multi-month print view
   window.addEventListener('afterprint', () => {
     isPrintDialogOpen = false;
+    clearMultiMonthPrintView();
     document.querySelectorAll('.employee-monthly-page').forEach(p => p.style.display = '');
   });
 }
@@ -2147,17 +2621,24 @@ function prepareReportForPrint() {
     periodLabel = repData.periodLabel || `${repData.startDate || state.report.weekDate} to ${repData.endDate || state.report.weekDate}`;
     badgeLabel = 'Weekly Summary';
     mainTitle = repScope === 'single' ? 'WEEKLY EMPLOYEE TIMESHEET' : 'WEEKLY COMPANY ATTENDANCE SUMMARY';
-  } else if (repType === 'monthly') {
-    periodLabel = repData.periodLabel || state.report.month;
-    badgeLabel = 'Monthly Payroll';
+  } else if (repType === 'monthly' || repType === 'multi_month') {
+    const isMulti = repType === 'multi_month';
+    periodLabel = repData.periodLabel || (isMulti ? (state.report.months || []).join(', ') : state.report.month);
+    badgeLabel = isMulti ? 'Multi-Month Report' : 'Monthly Payroll';
     if (repScope === 'monthly_book') {
-      badgeLabel = 'Monthly Book';
-      mainTitle = 'MONTHLY EMPLOYEE ATTENDANCE BOOK (1 PAGE PER USER)';
+      badgeLabel = isMulti ? 'Multi-Month Book' : 'Monthly Book';
+      mainTitle = isMulti
+        ? 'MULTI-MONTH EMPLOYEE ATTENDANCE BOOK (1 PAGE PER USER)'
+        : 'MONTHLY EMPLOYEE ATTENDANCE BOOK (1 PAGE PER USER)';
     } else if (repScope === 'monthly_matrix') {
-      badgeLabel = 'Monthly Matrix';
-      mainTitle = 'MONTHLY ATTENDANCE REGISTER & MATRIX (ALL DAYS)';
+      badgeLabel = isMulti ? 'Multi-Month Matrix' : 'Monthly Matrix';
+      mainTitle = isMulti
+        ? 'MULTI-MONTH ATTENDANCE REGISTER & MATRIX (ALL DAYS)'
+        : 'MONTHLY ATTENDANCE REGISTER & MATRIX (ALL DAYS)';
     } else {
-      mainTitle = repScope === 'single' ? 'MONTHLY EMPLOYEE TIMESHEET' : 'MONTHLY ATTENDANCE & PAYROLL SUMMARY';
+      mainTitle = repScope === 'single'
+        ? (isMulti ? 'MULTI-MONTH EMPLOYEE TIMESHEET' : 'MONTHLY EMPLOYEE TIMESHEET')
+        : (isMulti ? 'MULTI-MONTH ATTENDANCE & PAYROLL SUMMARY' : 'MONTHLY ATTENDANCE & PAYROLL SUMMARY');
     }
   }
 
@@ -2232,35 +2713,44 @@ async function initReports() {
   const btnDailyLeaves = document.getElementById('btnReportTypeDailyLeaves');
   const btnWeekly = document.getElementById('btnReportTypeWeekly');
   const btnMonthly = document.getElementById('btnReportTypeMonthly');
+  const btnMultiMonth = document.getElementById('btnReportTypeMultiMonth');
 
   function updateTypeUI(activeType) {
     state.report.type = activeType;
-    [btnDaily, btnDailyLeaves, btnWeekly, btnMonthly].forEach(b => {
+    [btnDaily, btnDailyLeaves, btnWeekly, btnMonthly, btnMultiMonth].forEach(b => {
       if (b) b.className = 'btn btn-sm btn-outline';
     });
     if (activeType === 'daily' && btnDaily) btnDaily.className = 'btn btn-sm btn-primary';
     if (activeType === 'daily_leaves' && btnDailyLeaves) btnDailyLeaves.className = 'btn btn-sm btn-primary';
     if (activeType === 'weekly' && btnWeekly) btnWeekly.className = 'btn btn-sm btn-primary';
     if (activeType === 'monthly' && btnMonthly) btnMonthly.className = 'btn btn-sm btn-primary';
+    if (activeType === 'multi_month' && btnMultiMonth) btnMultiMonth.className = 'btn btn-sm btn-primary';
 
     const pDaily = document.getElementById('ctrlPeriodDaily');
     const pWeekly = document.getElementById('ctrlPeriodWeekly');
     const pMonthly = document.getElementById('ctrlPeriodMonthly');
+    const pMultiMonth = document.getElementById('ctrlPeriodMultiMonth');
     const pLeaves = document.getElementById('ctrlLeaveFilter');
 
     const isDailyMode = (activeType === 'daily' || activeType === 'daily_leaves');
+    const isMonthLike = (activeType === 'monthly' || activeType === 'multi_month');
     if (pDaily) pDaily.style.display = isDailyMode ? 'flex' : 'none';
     if (pWeekly) pWeekly.style.display = activeType === 'weekly' ? 'flex' : 'none';
     if (pMonthly) pMonthly.style.display = activeType === 'monthly' ? 'flex' : 'none';
+    if (pMultiMonth) pMultiMonth.style.display = activeType === 'multi_month' ? 'flex' : 'none';
     if (pLeaves) pLeaves.style.display = isDailyMode ? 'flex' : 'none';
 
     const btnScopeMatrix = document.getElementById('btnReportScopeMatrix');
     const btnScopeMonthlyBook = document.getElementById('btnReportScopeMonthlyBook');
     if (btnScopeMatrix) btnScopeMatrix.style.display = isDailyMode ? 'none' : 'inline-block';
-    if (btnScopeMonthlyBook) btnScopeMonthlyBook.style.display = (activeType === 'monthly') ? 'inline-block' : 'none';
+    if (btnScopeMonthlyBook) btnScopeMonthlyBook.style.display = isMonthLike ? 'inline-block' : 'none';
 
     if (isDailyMode && (state.report.scope === 'monthly_matrix' || state.report.scope === 'monthly_book')) {
       updateScopeUI('all');
+    }
+
+    if (activeType === 'multi_month') {
+      renderMultiMonthPicker();
     }
 
     applyReportColumnStyles();
@@ -2281,6 +2771,13 @@ async function initReports() {
   });
   btnMonthly?.addEventListener('click', () => {
     updateTypeUI('monthly');
+    loadReportData();
+  });
+  btnMultiMonth?.addEventListener('click', () => {
+    if (!Array.isArray(state.report.months) || state.report.months.length === 0) {
+      state.report.months = [state.report.month || getLocalYm()];
+    }
+    updateTypeUI('multi_month');
     loadReportData();
   });
 
@@ -2416,7 +2913,7 @@ async function initReports() {
     loadReportData();
   });
   btnScopeMatrix?.addEventListener('click', () => {
-    if (state.report.type !== 'monthly') {
+    if (state.report.type !== 'monthly' && state.report.type !== 'multi_month') {
       updateTypeUI('monthly');
     }
     const pSize = document.getElementById('selectReportPageSize');
@@ -2429,7 +2926,7 @@ async function initReports() {
     loadReportData();
   });
   btnScopeMonthlyBook?.addEventListener('click', () => {
-    if (state.report.type !== 'monthly') {
+    if (state.report.type !== 'monthly' && state.report.type !== 'multi_month') {
       updateTypeUI('monthly');
     }
     const pSize = document.getElementById('selectReportPageSize');
@@ -2537,6 +3034,147 @@ async function initReports() {
     loadReportData();
   });
 
+  // Multi-Month Picker Controller (supports arbitrary selections across one or more years)
+  const MM_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mmYearSelect = document.getElementById('selectMultiMonthYear');
+  const mmGrid = document.getElementById('multiMonthCheckboxGrid');
+  const mmPills = document.getElementById('multiMonthSelectedPills');
+  const mmCountLbl = document.getElementById('multiMonthCountLabel');
+
+  function populateMultiMonthYearSelect() {
+    if (!mmYearSelect) return;
+    const nowYear = new Date().getFullYear();
+    const activeYear = parseInt(state.report.multiMonthYear, 10) || nowYear;
+    const minY = Math.min(nowYear - 4, activeYear - 1);
+    const maxY = Math.max(nowYear + 2, activeYear + 1);
+    let html = '';
+    for (let y = minY; y <= maxY; y++) {
+      html += `<option value="${y}" ${y === activeYear ? 'selected' : ''}>${y}</option>`;
+    }
+    mmYearSelect.innerHTML = html;
+  }
+
+  function renderMultiMonthPicker() {
+    populateMultiMonthYearSelect();
+    const year = parseInt(state.report.multiMonthYear, 10) || new Date().getFullYear();
+    const selectedSet = new Set(Array.isArray(state.report.months) ? state.report.months : []);
+
+    if (mmGrid) {
+      mmGrid.innerHTML = MM_SHORT_NAMES.map((mName, idx) => {
+        const ym = `${year}-${String(idx + 1).padStart(2, '0')}`;
+        const checked = selectedSet.has(ym);
+        const inputId = `chkMultiMonth_${ym}`;
+        return `
+          <label for="${inputId}" class="multi-month-item ${checked ? 'is-selected' : ''}">
+            <input type="checkbox" id="${inputId}" name="reportMonths" value="${ym}" ${checked ? 'checked' : ''}>
+            <span>${mName} ${year}</span>
+          </label>
+        `;
+      }).join('');
+    }
+
+    const sortedMonths = Array.from(selectedSet).sort((a, b) => a.localeCompare(b));
+    state.report.months = sortedMonths;
+
+    if (mmCountLbl) {
+      mmCountLbl.textContent = sortedMonths.length === 1
+        ? '1 month selected'
+        : `${sortedMonths.length} months selected`;
+    }
+
+    if (mmPills) {
+      if (sortedMonths.length === 0) {
+        mmPills.innerHTML = `<span style="font-size: 0.78rem; color: #dc2626; font-weight: 600;">Select at least 1 month, then click Load Report.</span>`;
+      } else {
+        mmPills.innerHTML = sortedMonths.map(ym => {
+          const [yStr, mStr] = ym.split('-');
+          const mLabel = `${MM_SHORT_NAMES[parseInt(mStr, 10) - 1] || mStr} ${yStr}`;
+          return `
+            <span class="multi-month-pill">
+              ${mLabel}
+              <button type="button" class="multi-month-pill-remove" data-remove-ym="${ym}" aria-label="Remove ${mLabel}" title="Remove ${mLabel}">&times;</button>
+            </span>
+          `;
+        }).join('');
+      }
+    }
+  }
+
+  mmGrid?.addEventListener('change', (e) => {
+    const chk = e.target.closest('input[type="checkbox"][name="reportMonths"]');
+    if (!chk) return;
+    const ym = chk.value;
+    const set = new Set(Array.isArray(state.report.months) ? state.report.months : []);
+    if (chk.checked) set.add(ym);
+    else set.delete(ym);
+    state.report.months = Array.from(set).sort((a, b) => a.localeCompare(b));
+    renderMultiMonthPicker();
+  });
+
+  mmPills?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-remove-ym]');
+    if (!btn) return;
+    const ym = btn.dataset.removeYm;
+    state.report.months = (state.report.months || []).filter(m => m !== ym);
+    renderMultiMonthPicker();
+  });
+
+  mmYearSelect?.addEventListener('change', (e) => {
+    state.report.multiMonthYear = parseInt(e.target.value, 10) || new Date().getFullYear();
+    renderMultiMonthPicker();
+  });
+
+  document.getElementById('btnMultiMonthPrevYear')?.addEventListener('click', () => {
+    state.report.multiMonthYear = (parseInt(state.report.multiMonthYear, 10) || new Date().getFullYear()) - 1;
+    renderMultiMonthPicker();
+  });
+
+  document.getElementById('btnMultiMonthNextYear')?.addEventListener('click', () => {
+    state.report.multiMonthYear = (parseInt(state.report.multiMonthYear, 10) || new Date().getFullYear()) + 1;
+    renderMultiMonthPicker();
+  });
+
+  document.querySelectorAll('[data-mm-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.mmPreset;
+      const y = parseInt(state.report.multiMonthYear, 10) || new Date().getFullYear();
+      let picked = [];
+      if (preset === 'q1') picked = [`${y}-01`, `${y}-02`, `${y}-03`];
+      else if (preset === 'q2') picked = [`${y}-04`, `${y}-05`, `${y}-06`];
+      else if (preset === 'q3') picked = [`${y}-07`, `${y}-08`, `${y}-09`];
+      else if (preset === 'q4') picked = [`${y}-10`, `${y}-11`, `${y}-12`];
+      else if (preset === 'year') {
+        for (let m = 1; m <= 12; m++) picked.push(`${y}-${String(m).padStart(2, '0')}`);
+      } else if (preset === 'last3' || preset === 'last6') {
+        const count = preset === 'last6' ? 6 : 3;
+        const now = new Date();
+        for (let i = count - 1; i >= 0; i--) {
+          const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+          picked.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+        }
+        state.report.multiMonthYear = now.getFullYear();
+      }
+      state.report.months = picked;
+      renderMultiMonthPicker();
+      loadReportData();
+    });
+  });
+
+  document.getElementById('btnMultiMonthClear')?.addEventListener('click', () => {
+    state.report.months = [];
+    renderMultiMonthPicker();
+  });
+
+  document.getElementById('btnApplyMultiMonthReport')?.addEventListener('click', () => {
+    if (!state.report.months || state.report.months.length === 0) {
+      if (typeof showToast === 'function') showToast('Please select at least 1 month first.', 'warning');
+      return;
+    }
+    loadReportData();
+  });
+
+  renderMultiMonthPicker();
+
   // Employee Dropdown
   document.getElementById('selectReportEmployee')?.addEventListener('change', (e) => {
     state.report.userId = e.target.value;
@@ -2586,45 +3224,63 @@ async function initReports() {
 
   // Ensure print layout and classes are active even if user hits Ctrl+P natively
   window.addEventListener('beforeprint', () => {
+    if (state.currentTab === 'tab-records') {
+      clearMultiMonthPrintView();
+      prepareRecordsForPrint();
+      applyAllPrintOptions();
+      return;
+    }
+
     const scope = state.report?.scope;
     if (scope === 'monthly_book') {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingBookPages === 'function') renderAllRemainingBookPages();
       if (typeof applyMonthlyBookPrintScope === 'function') applyMonthlyBookPrintScope();
+    } else if (state.report?.type === 'multi_month') {
+      const mmView = document.getElementById('multiMonthPrintView');
+      if (!document.body.classList.contains('multi-month-paginated-print') || !mmView?.children.length) {
+        buildMultiMonthPrintView();
+      }
     } else if (scope === 'monthly_matrix' || scope === 'matrix') {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingMatrixRows === 'function') {
         renderAllRemainingMatrixRows();
       }
     } else {
+      clearMultiMonthPrintView();
       if (typeof renderAllRemainingTableRows === 'function') {
         renderAllRemainingTableRows();
       }
     }
-    if (state.currentTab === 'tab-records') {
-      prepareRecordsForPrint();
-    } else {
-      prepareReportForPrint();
-    }
+    prepareReportForPrint();
     applyAllPrintOptions();
   });
 
   window.addEventListener('afterprint', () => {
     isPrintDialogOpen = false;
+    clearMultiMonthPrintView();
     document.body.classList.remove('print-single-emp-active');
     if (state.report.scope === 'monthly_book') {
       const jumpSelect = document.getElementById('monthlyBookJumpSelect');
       const selectedVal = jumpSelect ? jumpSelect.value : 'all';
-      const pages = document.querySelectorAll('.employee-monthly-page');
+      const pages = Array.from(document.querySelectorAll('.employee-monthly-page'));
+      const matched = [];
       pages.forEach(p => {
-        p.classList.remove('print-selected-page');
-        p.classList.remove('print-hidden');
+        p.classList.remove('print-selected-page', 'print-last-selected-page', 'print-hidden');
         if (selectedVal === 'all') {
           p.style.display = '';
         } else {
           const match = (p.id === selectedVal) ||
                         (p.dataset.userId && (`emp-page-${p.dataset.userId}` === selectedVal || p.dataset.userId === selectedVal));
           p.style.display = match ? '' : 'none';
+          if (match) matched.push(p);
         }
       });
+      if (selectedVal !== 'all' && matched.length > 0) {
+        document.body.classList.add('print-single-emp-active');
+        matched.forEach(p => p.classList.add('print-selected-page'));
+        matched[matched.length - 1].classList.add('print-last-selected-page');
+      }
     }
   });
 
@@ -2724,6 +3380,11 @@ async function loadReportData() {
       q.set('startDate', state.report.weekDate);
     } else if (state.report.type === 'monthly') {
       q.set('month', state.report.month);
+    } else if (state.report.type === 'multi_month') {
+      const selectedMonths = (Array.isArray(state.report.months) && state.report.months.length > 0)
+        ? state.report.months
+        : [state.report.month || getLocalYm()];
+      q.set('months', selectedMonths.join(','));
     }
 
     if (state.report.group && state.report.group !== 'all') {
@@ -2879,14 +3540,16 @@ function renderReportKPIBanner(data) {
         </div>
       `;
     }
-  } else if (state.report.type === 'monthly') {
+  } else if (state.report.type === 'monthly' || state.report.type === 'multi_month') {
+    const isMulti = state.report.type === 'multi_month';
+    const monthCount = data.monthCount || (Array.isArray(data.months) ? data.months.length : 1);
     if (state.report.scope === 'single') {
       const tot = data.totals || {};
       banner.innerHTML = `
         <div class="report-kpi-card">
           <span class="report-kpi-label">Working Days</span>
           <span class="report-kpi-val">${tot.scheduledWorkDays || 0} Days</span>
-          <span class="report-kpi-sub">${tot.monthDays} calendar days</span>
+          <span class="report-kpi-sub">${tot.monthDays} calendar days${isMulti ? ` (${monthCount} mo)` : ''}</span>
         </div>
         <div class="report-kpi-card" style="border-left: 4px solid #16a34a;">
           <span class="report-kpi-label" style="color: #16a34a;">Days Present</span>
@@ -2901,7 +3564,7 @@ function renderReportKPIBanner(data) {
         <div class="report-kpi-card" style="border-left: 4px solid #ea580c;">
           <span class="report-kpi-label" style="color: #ea580c;">Grace / Short Leave</span>
           <span class="report-kpi-val" style="color: #ea580c;">${tot.graceUsed || 0}G / ${tot.shortLeaveUsed || 0}SL</span>
-          <span class="report-kpi-sub">Monthly allowances</span>
+          <span class="report-kpi-sub">${isMulti ? `Across ${monthCount} month(s)` : 'Monthly allowances'}</span>
         </div>
         <div class="report-kpi-card" style="border-left: 4px solid #1d4ed8;">
           <span class="report-kpi-label" style="color: #1d4ed8;">Total Worked Time</span>
@@ -2925,9 +3588,9 @@ function renderReportKPIBanner(data) {
           <span class="report-kpi-sub">Employees</span>
         </div>
         <div class="report-kpi-card" style="border-left: 4px solid #1d4ed8;">
-          <span class="report-kpi-label" style="color: #1d4ed8;">Reporting Month</span>
-          <span class="report-kpi-val" style="color: #1d4ed8;">${data.periodLabel || data.month}</span>
-          <span class="report-kpi-sub">Full calendar month</span>
+          <span class="report-kpi-label" style="color: #1d4ed8;">${isMulti ? 'Selected Months' : 'Reporting Month'}</span>
+          <span class="report-kpi-val" style="color: #1d4ed8;${isMulti ? ' font-size: 1.02rem;' : ''}">${data.periodLabel || data.month}</span>
+          <span class="report-kpi-sub">${isMulti ? `${monthCount} calendar month${monthCount === 1 ? '' : 's'} combined` : 'Full calendar month'}</span>
         </div>
         <div class="report-kpi-card" style="border-left: 4px solid #16a34a;">
           <span class="report-kpi-label" style="color: #16a34a;">Total Person-Days</span>
@@ -2989,217 +3652,268 @@ function renderReportProfileBanner(data) {
 
 function renderSingleEmployeePageHtml(u, i, data) {
   const org = state.org || {};
-  const monthTitle = data.periodLabel || data.month;
   const genTimestamp = new Date().toLocaleString();
   const emp = u.employee || {};
-  const totals = u.totals || {};
-  const timesheet = u.timesheet || [];
+  const fullTimesheet = u.timesheet || [];
   const fullName = [emp.title, emp.employee_name].filter(Boolean).join(' ') || 'Unassigned';
-
   const todayStr = new Date().toISOString().split('T')[0];
-  let totalPunches = 0;
-  const tableRowsHtml = timesheet.map((r, rowIdx) => {
-    totalPunches += (r.punch_count || 0);
-    const isFuture = r.date > todayStr;
-    const isAbsent = (r.punch_count === 0 || r.check_in_status === 'ABSENT');
-    const isWorkingDay = (r.day_type === 'WEEKDAY');
 
-    // 1. Shift Hours column
-    let shiftHoursHtml = '';
-    if (isWorkingDay) {
-      shiftHoursHtml = `<span class="font-mono" style="color: #0369a1; font-weight: 700; font-size: 0.76rem;">${r.shift_start || '08:30'} &ndash; ${r.shift_end || '16:15'}</span>`;
-    } else if (r.day_type === 'WEEKEND') {
-      shiftHoursHtml = `<span class="badge-weekend emp-book-badge">Weekend Off</span>`;
-    } else {
-      shiftHoursHtml = `<span class="badge-holiday emp-book-badge">${escapeHtml(r.day_name || 'Holiday')}</span>`;
+  // For Multi-Month Book reports, render 1 dedicated A4 page per (Employee × Calendar Month)
+  // so every new month starts on a brand-new printed page with its own org header, KPIs, and totals.
+  const isMultiMonth = data?.type === 'multi_month';
+  let monthGroups = [];
+  if (isMultiMonth) {
+    const byMonth = new Map();
+    fullTimesheet.forEach(r => {
+      const ym = String(r.date || '').slice(0, 7);
+      if (!ym) return;
+      if (!byMonth.has(ym)) byMonth.set(ym, []);
+      byMonth.get(ym).push(r);
+    });
+    const sortedKeys = Array.from(byMonth.keys()).sort((a, b) => a.localeCompare(b));
+    if (sortedKeys.length > 0) {
+      monthGroups = sortedKeys.map((ym, mIdx) => {
+        const mRows = byMonth.get(ym) || [];
+        return {
+          ym,
+          monthTitle: formatYmFullTitle(ym),
+          rows: mRows,
+          totals: computeTimesheetRowsTotals(mRows),
+          badgeLabel: sortedKeys.length > 1
+            ? `Monthly Timesheet • Month ${mIdx + 1}/${sortedKeys.length}`
+            : 'Monthly Timesheet',
+          mIdx,
+          totalMonths: sortedKeys.length
+        };
+      });
     }
+  }
+  if (monthGroups.length === 0) {
+    monthGroups = [{
+      ym: data.month || '',
+      monthTitle: data.periodLabel || data.month,
+      rows: fullTimesheet,
+      totals: u.totals || {},
+      badgeLabel: 'Monthly Timesheet',
+      mIdx: 0,
+      totalMonths: 1
+    }];
+  }
 
-    // 2. Actual Check-In
-    let inHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
-    if (r.punch_count > 0 && r.check_in_time && r.check_in_time !== '-') {
-      inHtml = `<strong class="font-mono" style="color: #15803d; font-size: 0.8rem;">${r.check_in_time}</strong>`;
-    }
+  return monthGroups.map(group => {
+    const timesheet = group.rows;
+    const totals = group.totals || {};
+    const monthTitle = group.monthTitle;
+    const pageId = group.mIdx === 0 ? `emp-page-${emp.user_id}` : `emp-page-${emp.user_id}-${group.ym}`;
+    let totalPunches = 0;
 
-    // 3. Actual Check-Out
-    let outHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
-    if (r.punch_count > 1 && r.check_out_time && r.check_out_time !== '-') {
-      outHtml = `<strong class="font-mono" style="color: #15803d; font-size: 0.8rem;">${r.check_out_time}</strong>`;
-    } else if (r.punch_count === 1) {
-      outHtml = `<span class="badge-tag emp-book-badge" style="background: #fef3c7; color: #92400e; font-size: 0.68rem; font-weight: 700;">Pending Out</span>`;
-    }
+    const tableRowsHtml = timesheet.map((r, rowIdx) => {
+      totalPunches += (r.punch_count || 0);
+      const isFuture = r.date > todayStr;
+      const isAbsent = (r.punch_count === 0 || r.check_in_status === 'ABSENT');
+      const isWorkingDay = (r.day_type === 'WEEKDAY');
 
-    // 4. Worked Time
-    let workedHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
-    if (r.worked_formatted && r.worked_formatted !== '-') {
-      workedHtml = `<strong class="font-mono" style="color: #1e3a8a; font-size: 0.8rem;">${r.worked_formatted}</strong>`;
-    }
+      // 1. Shift Hours column
+      let shiftHoursHtml = '';
+      if (isWorkingDay) {
+        shiftHoursHtml = `<span class="font-mono" style="color: #0369a1; font-weight: 700; font-size: 0.76rem;">${r.shift_start || '08:30'} &ndash; ${r.shift_end || '16:15'}</span>`;
+      } else if (r.day_type === 'WEEKEND') {
+        shiftHoursHtml = `<span class="badge-weekend emp-book-badge">Weekend Off</span>`;
+      } else {
+        shiftHoursHtml = `<span class="badge-holiday emp-book-badge">${escapeHtml(r.day_name || 'Holiday')}</span>`;
+      }
 
-    // 5. Overtime
-    let otHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
-    if (r.ot_hours > 0) {
-      otHtml = `<span class="font-mono" style="color: #7e22ce; font-weight: 700;">+${r.ot_hours}H</span>`;
-    }
+      // 2. Actual Check-In
+      let inHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
+      if (r.punch_count > 0 && r.check_in_time && r.check_in_time !== '-') {
+        inHtml = `<strong class="font-mono" style="color: #15803d; font-size: 0.8rem;">${r.check_in_time}</strong>`;
+      }
 
-    // 6. Day badge
-    const dayBadge = r.day_type === 'WEEKEND' ? 'badge-weekend' : (r.day_type === 'HOLIDAY' ? 'badge-holiday' : 'badge-weekday');
+      // 3. Actual Check-Out
+      let outHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
+      if (r.punch_count > 1 && r.check_out_time && r.check_out_time !== '-') {
+        outHtml = `<strong class="font-mono" style="color: #15803d; font-size: 0.8rem;">${r.check_out_time}</strong>`;
+      } else if (r.punch_count === 1) {
+        outHtml = `<span class="badge-tag emp-book-badge" style="background: #fef3c7; color: #92400e; font-size: 0.68rem; font-weight: 700;">Pending Out</span>`;
+      }
 
-    // 7. Status & Remarks badge (integrated with Leaves)
-    let statusBadge = isAbsent ? (r.leave_status ? 'badge-holiday' : 'badge-absent') : (r.daily_badge || 'badge-on-time');
-    let statusText = r.daily_status || (isAbsent ? 'Absent' : 'Present');
-    if (isFuture) {
-      statusBadge = 'badge-tag';
-      statusText = 'Scheduled / Future';
-    } else if (r.leave_status === 'APPROVED') {
-      statusBadge = r.is_duty_leave || r.is_compensatory_leave ? 'badge-worked-off' : 'badge-holiday';
-      statusText = r.daily_status;
-    } else if (r.leave_status === 'PENDING') {
-      statusBadge = 'badge-late-in';
-      statusText = r.daily_status;
-    } else if (isAbsent && isWorkingDay) {
-      statusBadge = 'badge-absent';
-      statusText = '🔴 Absent (No Punch)';
-    }
+      // 4. Worked Time
+      let workedHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
+      if (r.worked_formatted && r.worked_formatted !== '-') {
+        workedHtml = `<strong class="font-mono" style="color: #1e3a8a; font-size: 0.8rem;">${r.worked_formatted}</strong>`;
+      }
+
+      // 5. Overtime
+      let otHtml = '<span class="text-muted" style="color: #94a3b8;">&mdash;</span>';
+      if (r.ot_hours > 0) {
+        otHtml = `<span class="font-mono" style="color: #7e22ce; font-weight: 700;">+${r.ot_hours}H</span>`;
+      }
+
+      // 6. Day badge
+      const dayBadge = r.day_type === 'WEEKEND' ? 'badge-weekend' : (r.day_type === 'HOLIDAY' ? 'badge-holiday' : 'badge-weekday');
+
+      // 7. Status & Remarks badge (integrated with Leaves)
+      let statusBadge = isAbsent ? (r.leave_status ? 'badge-holiday' : 'badge-absent') : (r.daily_badge || 'badge-on-time');
+      let statusText = r.daily_status || (isAbsent ? 'Absent' : 'Present');
+      if (isFuture) {
+        statusBadge = 'badge-tag';
+        statusText = 'Scheduled / Future';
+      } else if (r.leave_status === 'APPROVED') {
+        statusBadge = r.is_duty_leave || r.is_compensatory_leave ? 'badge-worked-off' : 'badge-holiday';
+        statusText = r.daily_status;
+      } else if (r.leave_status === 'PENDING') {
+        statusBadge = 'badge-late-in';
+        statusText = r.daily_status;
+      } else if (isAbsent && isWorkingDay) {
+        statusBadge = 'badge-absent';
+        statusText = '🔴 Absent (No Punch)';
+      }
+
+      return `
+        <tr>
+          <td class="text-muted font-mono" style="text-align: center;">${rowIdx + 1}</td>
+          <td class="font-mono" style="text-align: center; font-weight: 700; white-space: nowrap;">${r.date}</td>
+          <td style="text-align: center;"><span class="${dayBadge} emp-book-badge">${escapeHtml(r.day_name || '')}</span></td>
+          <td style="text-align: center; white-space: nowrap;">${shiftHoursHtml}</td>
+          <td style="text-align: center; white-space: nowrap;">${inHtml}</td>
+          <td style="text-align: center; white-space: nowrap;">${outHtml}</td>
+          <td class="font-mono" style="text-align: center;">${r.punch_count || 0}</td>
+          <td style="text-align: center; white-space: nowrap;">${workedHtml}</td>
+          <td style="text-align: center; white-space: nowrap;">${otHtml}</td>
+          <td style="text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+            <span class="${statusBadge} emp-book-badge">${escapeHtml(statusText)}</span>
+            ${r.remarks && r.remarks !== r.daily_status ? `<small class="text-muted" style="margin-left:4px; font-size:0.72rem;">${escapeHtml(r.remarks)}</small>` : ''}
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    const footerPageLabel = group.totalMonths > 1
+      ? `SpeedFace Terminal &bull; Staff ${i + 1} of ${data.users?.length || 0} &bull; ${escapeHtml(monthTitle)} (Month ${group.mIdx + 1}/${group.totalMonths})`
+      : `SpeedFace Terminal &bull; Staff Page ${i + 1} of ${data.users?.length || 0}`;
 
     return `
-      <tr>
-        <td class="text-muted font-mono" style="text-align: center;">${rowIdx + 1}</td>
-        <td class="font-mono" style="text-align: center; font-weight: 700; white-space: nowrap;">${r.date}</td>
-        <td style="text-align: center;"><span class="${dayBadge} emp-book-badge">${escapeHtml(r.day_name || '')}</span></td>
-        <td style="text-align: center; white-space: nowrap;">${shiftHoursHtml}</td>
-        <td style="text-align: center; white-space: nowrap;">${inHtml}</td>
-        <td style="text-align: center; white-space: nowrap;">${outHtml}</td>
-        <td class="font-mono" style="text-align: center;">${r.punch_count || 0}</td>
-        <td style="text-align: center; white-space: nowrap;">${workedHtml}</td>
-        <td style="text-align: center; white-space: nowrap;">${otHtml}</td>
-        <td style="text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-          <span class="${statusBadge} emp-book-badge">${escapeHtml(statusText)}</span>
-          ${r.remarks && r.remarks !== r.daily_status ? `<small class="text-muted" style="margin-left:4px; font-size:0.72rem;">${escapeHtml(r.remarks)}</small>` : ''}
-        </td>
-      </tr>
+      <div class="employee-monthly-page" id="${pageId}" data-user-id="${emp.user_id}" data-month="${escapeHtml(group.ym)}">
+        <!-- 1. Compact Organization Header -->
+        <div class="emp-page-header">
+          <div class="emp-page-org">
+            <div class="emp-page-org-name">${escapeHtml(org.org_name || 'Organization Attendance Report')}</div>
+            <div class="emp-page-org-sub">${escapeHtml(org.org_subtitle || 'Attendance & Human Resources Division')}</div>
+            <div class="emp-page-org-contact">
+              ${escapeHtml(org.org_address || '')} 
+              ${org.org_phone ? `&bull; Tel: ${escapeHtml(org.org_phone)}` : ''} 
+              ${org.org_email ? `&bull; Email: ${escapeHtml(org.org_email)}` : ''}
+              ${org.org_website ? `&bull; ${escapeHtml(org.org_website)}` : ''}
+            </div>
+          </div>
+          <div class="emp-page-meta">
+            <div class="emp-page-badge">${escapeHtml(group.badgeLabel)}</div>
+            <div class="emp-page-month">${escapeHtml(monthTitle)}</div>
+            <div class="emp-page-gen-time">Gen: ${genTimestamp}</div>
+          </div>
+        </div>
+
+        <!-- 2. Employee Profile Strip & Mini Totals -->
+        <div class="emp-page-profile-strip">
+          <div class="emp-info-col">
+            <div class="emp-name-title">
+              <strong>${escapeHtml(fullName)}</strong>
+              <span class="emp-name-id-meta">(FingerPrint ID: ${emp.user_id}${emp.employee_service_id ? ` &bull; ${escapeHtml(emp.employee_service_id)}` : ''})</span>
+            </div>
+            <div class="emp-meta-small">
+              ${emp.nic ? `<span>NIC: <strong class="font-mono">${escapeHtml(emp.nic)}</strong> &bull; </span>` : ''}
+              <span>Dept: <strong>${escapeHtml(emp.department || 'General')}</strong> &bull; </span>
+              <span>Role: ${escapeHtml(emp.role || 'Staff')} &bull; </span>
+              <span>Shift: <strong>${escapeHtml(emp.shift_name || 'General Shift')}</strong> &bull; </span>
+              <span style="color: #0369a1;">Set Shift Hours: <strong class="font-mono">${escapeHtml(emp.shift_start || '08:30')} &ndash; ${escapeHtml(emp.shift_end || '16:15')}</strong> &bull; </span>
+              <span style="color: #15803d;">Set In: <strong class="font-mono">${escapeHtml(emp.shift_start || '08:30')}</strong> &bull; </span>
+              <span style="color: #b45309;">Set Out: <strong class="font-mono">${escapeHtml(emp.shift_end || '16:15')}</strong></span>
+            </div>
+          </div>
+          <div class="emp-kpi-col">
+            <div class="kpi-mini-item"><span class="kpi-label">Work Days</span><span class="kpi-val">${totals.scheduledWorkDays || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Present</span><span class="kpi-val" style="color: #15803d;">${totals.daysPresent || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Absent</span><span class="kpi-val" style="color: #b91c1c;">${totals.daysAbsent || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Half Day</span><span class="kpi-val" style="color: #c2410c;">${totals.halfDays || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Grace (X/2)</span><span class="kpi-val">${totals.graceUsed || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">S-Leave</span><span class="kpi-val">${totals.shortLeaveUsed || 0}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Worked</span><span class="kpi-val">${totals.totalWorkedFormatted || '0h 0m'}</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">OT</span><span class="kpi-val" style="color: #7e22ce;">${totals.totalOtHours || 0}H</span></div>
+            <div class="kpi-mini-item"><span class="kpi-label">Rate</span><span class="kpi-val" style="color: #0369a1;">${totals.attendance_pct || '0%'}</span></div>
+          </div>
+        </div>
+
+        <!-- 3. Calendar Month Timesheet Table -->
+        <table class="data-table emp-book-table">
+          <colgroup>
+            <col style="width: 3.5%;">
+            <col style="width: 8.5%;">
+            <col style="width: 7.5%;">
+            <col style="width: 12.0%;">
+            <col style="width: 10.5%;">
+            <col style="width: 10.5%;">
+            <col style="width: 5.0%;">
+            <col style="width: 9.0%;">
+            <col style="width: 6.5%;">
+            <col style="width: 27.0%;">
+          </colgroup>
+          <thead>
+            <tr>
+              <th style="text-align: center;">#</th>
+              <th style="text-align: center;">Date</th>
+              <th style="text-align: center;">Day</th>
+              <th style="text-align: center;">Set Shift Hours</th>
+              <th style="text-align: center;">Actual Check-In</th>
+              <th style="text-align: center;">Actual Check-Out</th>
+              <th style="text-align: center;">Punches</th>
+              <th style="text-align: center;">Worked Time</th>
+              <th style="text-align: center;">OT (Hours)</th>
+              <th style="text-align: left;">Daily Status / Remarks</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRowsHtml}
+          </tbody>
+          <tfoot>
+            <tr class="emp-book-totals-row">
+              <td colspan="6" style="text-align: right; font-weight: 800; padding-right: 8px;">CALENDAR MONTH TOTALS:</td>
+              <td class="font-mono" style="text-align: center; font-weight: 800;">${totalPunches}</td>
+              <td class="font-mono" style="text-align: center; font-weight: 800; color: #1e3a8a;">${totals.totalWorkedFormatted || '0h 0m'}</td>
+              <td class="font-mono" style="text-align: center; font-weight: 800; color: #7e22ce;">${totals.totalOtHours > 0 ? `+${totals.totalOtHours}H` : '0H'}</td>
+              <td style="font-weight: 700; text-align: left; padding-left: 6px;">
+                Present: ${totals.daysPresent || 0}d &bull; Absent: ${totals.daysAbsent || 0}d &bull; Rate: ${totals.attendance_pct || '0%'}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+
+        <!-- 4. Three Sign-off Signature Blocks -->
+        <div class="emp-page-footer">
+          <div class="print-signatures emp-book-signatures">
+            <div class="print-sig-block">
+              <div class="print-sig-line"></div>
+              <div class="print-sig-title">${escapeHtml(state.printOptions?.sig1Title || 'Prepared By')}</div>
+              <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig1Sub || 'HR / Attendance Officer')}</div>
+            </div>
+            <div class="print-sig-block">
+              <div class="print-sig-line"></div>
+              <div class="print-sig-title">${escapeHtml(state.printOptions?.sig2Title || 'Checked & Verified By')}</div>
+              <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig2Sub || 'Head of Department')}</div>
+            </div>
+            <div class="print-sig-block">
+              <div class="print-sig-line"></div>
+              <div class="print-sig-title">${escapeHtml(state.printOptions?.sig3Title || 'Authorized Approval')}</div>
+              <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig3Sub || 'Director / General Manager')}</div>
+            </div>
+          </div>
+          <div class="emp-page-footer-note">
+            <span>${escapeHtml(org.org_footer || 'SpeedFace-V5L Automated Biometric Attendance & Payroll System')}</span>
+            <span>${footerPageLabel}</span>
+          </div>
+        </div>
+      </div>
     `;
   }).join('');
-
-  return `
-    <div class="employee-monthly-page" id="emp-page-${emp.user_id}" data-user-id="${emp.user_id}">
-      <!-- 1. Compact Organization Header -->
-      <div class="emp-page-header">
-        <div class="emp-page-org">
-          <div class="emp-page-org-name">${escapeHtml(org.org_name || 'Organization Attendance Report')}</div>
-          <div class="emp-page-org-sub">${escapeHtml(org.org_subtitle || 'Attendance & Human Resources Division')}</div>
-          <div class="emp-page-org-contact">
-            ${escapeHtml(org.org_address || '')} 
-            ${org.org_phone ? `&bull; Tel: ${escapeHtml(org.org_phone)}` : ''} 
-            ${org.org_email ? `&bull; Email: ${escapeHtml(org.org_email)}` : ''}
-            ${org.org_website ? `&bull; ${escapeHtml(org.org_website)}` : ''}
-          </div>
-        </div>
-        <div class="emp-page-meta">
-          <div class="emp-page-badge">Monthly Timesheet</div>
-          <div class="emp-page-month">${escapeHtml(monthTitle)}</div>
-          <div class="emp-page-gen-time">Gen: ${genTimestamp}</div>
-        </div>
-      </div>
-
-      <!-- 2. Employee Profile Strip & Mini Totals -->
-      <div class="emp-page-profile-strip">
-        <div class="emp-info-col">
-          <div class="emp-name-title">
-            <strong>${escapeHtml(fullName)}</strong>
-            <span class="emp-name-id-meta">(FingerPrint ID: ${emp.user_id}${emp.employee_service_id ? ` &bull; ${escapeHtml(emp.employee_service_id)}` : ''})</span>
-          </div>
-          <div class="emp-meta-small">
-            ${emp.nic ? `<span>NIC: <strong class="font-mono">${escapeHtml(emp.nic)}</strong> &bull; </span>` : ''}
-            <span>Dept: <strong>${escapeHtml(emp.department || 'General')}</strong> &bull; </span>
-            <span>Role: ${escapeHtml(emp.role || 'Staff')} &bull; </span>
-            <span>Shift: <strong>${escapeHtml(emp.shift_name || 'General Shift')}</strong> &bull; </span>
-            <span style="color: #0369a1;">Set Shift Hours: <strong class="font-mono">${escapeHtml(emp.shift_start || '08:30')} &ndash; ${escapeHtml(emp.shift_end || '16:15')}</strong> &bull; </span>
-            <span style="color: #15803d;">Set In: <strong class="font-mono">${escapeHtml(emp.shift_start || '08:30')}</strong> &bull; </span>
-            <span style="color: #b45309;">Set Out: <strong class="font-mono">${escapeHtml(emp.shift_end || '16:15')}</strong></span>
-          </div>
-        </div>
-        <div class="emp-kpi-col">
-          <div class="kpi-mini-item"><span class="kpi-label">Work Days</span><span class="kpi-val">${totals.scheduledWorkDays || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Present</span><span class="kpi-val" style="color: #15803d;">${totals.daysPresent || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Absent</span><span class="kpi-val" style="color: #b91c1c;">${totals.daysAbsent || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Half Day</span><span class="kpi-val" style="color: #c2410c;">${totals.halfDays || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Grace (X/2)</span><span class="kpi-val">${totals.graceUsed || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">S-Leave</span><span class="kpi-val">${totals.shortLeaveUsed || 0}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Worked</span><span class="kpi-val">${totals.totalWorkedFormatted || '0h 0m'}</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">OT</span><span class="kpi-val" style="color: #7e22ce;">${totals.totalOtHours || 0}H</span></div>
-          <div class="kpi-mini-item"><span class="kpi-label">Rate</span><span class="kpi-val" style="color: #0369a1;">${totals.attendance_pct || '0%'}</span></div>
-        </div>
-      </div>
-
-      <!-- 3. Calendar Month Timesheet Table -->
-      <table class="data-table emp-book-table">
-        <colgroup>
-          <col style="width: 3.5%;">
-          <col style="width: 8.5%;">
-          <col style="width: 7.5%;">
-          <col style="width: 12.0%;">
-          <col style="width: 10.5%;">
-          <col style="width: 10.5%;">
-          <col style="width: 5.0%;">
-          <col style="width: 9.0%;">
-          <col style="width: 6.5%;">
-          <col style="width: 27.0%;">
-        </colgroup>
-        <thead>
-          <tr>
-            <th style="text-align: center;">#</th>
-            <th style="text-align: center;">Date</th>
-            <th style="text-align: center;">Day</th>
-            <th style="text-align: center;">Set Shift Hours</th>
-            <th style="text-align: center;">Actual Check-In</th>
-            <th style="text-align: center;">Actual Check-Out</th>
-            <th style="text-align: center;">Punches</th>
-            <th style="text-align: center;">Worked Time</th>
-            <th style="text-align: center;">OT (Hours)</th>
-            <th style="text-align: left;">Daily Status / Remarks</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${tableRowsHtml}
-        </tbody>
-        <tfoot>
-          <tr class="emp-book-totals-row">
-            <td colspan="6" style="text-align: right; font-weight: 800; padding-right: 8px;">CALENDAR MONTH TOTALS:</td>
-            <td class="font-mono" style="text-align: center; font-weight: 800;">${totalPunches}</td>
-            <td class="font-mono" style="text-align: center; font-weight: 800; color: #1e3a8a;">${totals.totalWorkedFormatted || '0h 0m'}</td>
-            <td class="font-mono" style="text-align: center; font-weight: 800; color: #7e22ce;">${totals.totalOtHours > 0 ? `+${totals.totalOtHours}H` : '0H'}</td>
-            <td style="font-weight: 700; text-align: left; padding-left: 6px;">
-              Present: ${totals.daysPresent || 0}d &bull; Absent: ${totals.daysAbsent || 0}d &bull; Rate: ${totals.attendance_pct || '0%'}
-            </td>
-          </tr>
-        </tfoot>
-      </table>
-
-      <!-- 4. Three Sign-off Signature Blocks -->
-      <div class="emp-page-footer">
-        <div class="print-signatures emp-book-signatures">
-          <div class="print-sig-block">
-            <div class="print-sig-line"></div>
-            <div class="print-sig-title">${escapeHtml(state.printOptions?.sig1Title || 'Prepared By')}</div>
-            <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig1Sub || 'HR / Attendance Officer')}</div>
-          </div>
-          <div class="print-sig-block">
-            <div class="print-sig-line"></div>
-            <div class="print-sig-title">${escapeHtml(state.printOptions?.sig2Title || 'Checked & Verified By')}</div>
-            <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig2Sub || 'Head of Department')}</div>
-          </div>
-          <div class="print-sig-block">
-            <div class="print-sig-line"></div>
-            <div class="print-sig-title">${escapeHtml(state.printOptions?.sig3Title || 'Authorized Approval')}</div>
-            <div class="print-sig-sub" style="font-size: 6.5pt; color: #64748b;">${escapeHtml(state.printOptions?.sig3Sub || 'Director / General Manager')}</div>
-          </div>
-        </div>
-        <div class="emp-page-footer-note">
-          <span>${escapeHtml(org.org_footer || 'SpeedFace-V5L Automated Biometric Attendance & Payroll System')}</span>
-          <span>SpeedFace Terminal &bull; Staff Page ${i + 1} of ${data.users?.length || 0}</span>
-        </div>
-      </div>
-    </div>
-  `;
 }
 
 function renderMonthlyBookReport(data) {
@@ -3215,7 +3929,14 @@ function renderMonthlyBookReport(data) {
   state.report.bookData = data;
   state.report.bookRenderedCount = 0;
 
-  if (countBadge) countBadge.textContent = `${users.length} Staff Pages`;
+  const numMonths = (data.type === 'multi_month' && Array.isArray(data.months) && data.months.length > 0)
+    ? data.months.length
+    : 1;
+  if (countBadge) {
+    countBadge.textContent = numMonths > 1
+      ? `${users.length} Staff • ${users.length * numMonths} Month Pages`
+      : `${users.length} Staff Pages`;
+  }
   if (periodBadge) periodBadge.textContent = data.periodLabel || data.month || 'Month';
 
   if (jumpSelect) {
@@ -3226,7 +3947,7 @@ function renderMonthlyBookReport(data) {
         const attInfo = pres > 0 ? `• ${pres}d present (${worked})` : '• 0 punches';
         return `
           <option value="emp-page-${u.employee.user_id}">
-            [Page ${i + 1}] ID ${u.employee.user_id} - ${escapeHtml(u.employee.employee_name || 'Unassigned')} ${attInfo}
+            [Staff ${i + 1}] ID ${u.employee.user_id} - ${escapeHtml(u.employee.employee_name || 'Unassigned')} ${attInfo}
           </option>
         `;
       }).join('');
@@ -3237,8 +3958,7 @@ function renderMonthlyBookReport(data) {
         document.body.classList.remove('print-single-emp-active');
         const pages = document.querySelectorAll('.employee-monthly-page');
         pages.forEach(p => {
-          p.classList.remove('print-selected-page');
-          p.classList.remove('print-hidden');
+          p.classList.remove('print-selected-page', 'print-last-selected-page', 'print-hidden');
           p.style.display = '';
         });
       } else {
@@ -3249,19 +3969,25 @@ function renderMonthlyBookReport(data) {
         }
 
         document.body.classList.add('print-single-emp-active');
-        const pages = document.querySelectorAll('.employee-monthly-page');
+        const pages = Array.from(document.querySelectorAll('.employee-monthly-page'));
+        const matched = [];
         pages.forEach(p => {
+          p.classList.remove('print-last-selected-page');
           const match = (p.id === val) || (p.dataset.userId && (`emp-page-${p.dataset.userId}` === val || p.dataset.userId === val));
           if (match) {
             p.classList.add('print-selected-page');
             p.classList.remove('print-hidden');
             p.style.display = '';
+            matched.push(p);
           } else {
             p.classList.remove('print-selected-page');
             p.classList.add('print-hidden');
             p.style.display = 'none';
           }
         });
+        if (matched.length > 0) {
+          matched[matched.length - 1].classList.add('print-last-selected-page');
+        }
         const target = document.getElementById(val);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -3943,15 +4669,22 @@ function renderMonthlyMatrixTable(data) {
   }
 
   // Build Day Column Headers
+  const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const isMultiMonthMatrix = new Set(dateList.map(d => String(d).slice(0, 7))).size > 1;
   const dayHeadersHtml = dateList.map(dStr => {
     const dObj = new Date(dStr + 'T00:00:00');
     const dayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
     const dName = dayNames[dObj.getDay()] || '';
     const isWeekend = (dObj.getDay() === 0 || dObj.getDay() === 6);
     const dayNum = dStr.slice(8);
+    const mIdx = parseInt(dStr.slice(5, 7), 10) - 1;
+    const monthTagHtml = isMultiMonthMatrix
+      ? `<span class="matrix-day-month-tag">${shortMonths[mIdx] || dStr.slice(5, 7)}</span>`
+      : '';
 
     return `
       <th class="matrix-day-th ${isWeekend ? 'matrix-day-weekend-th' : ''}" title="${dStr} (${dName})">
+        ${monthTagHtml}
         <span class="matrix-day-num">${dayNum}</span>
         <span class="matrix-day-name">${dName}</span>
       </th>
@@ -4009,7 +4742,7 @@ function getCurrentReportViewMode() {
   if (state.report.type === 'daily_leaves') return 'daily_leaves';
   if (state.report.type === 'daily') return 'daily';
   if (state.report.type === 'weekly') return 'weekly_all';
-  if (state.report.type === 'monthly') return 'monthly_all';
+  if (state.report.type === 'monthly' || state.report.type === 'multi_month') return 'monthly_all';
   return 'daily';
 }
 
@@ -4052,7 +4785,10 @@ function applyReportColumnStyles() {
         #reportTable td[data-col="${col.key}"],
         #reportMatrixTable th[data-col="${col.key}"],
         #reportMatrixTable td[data-col="${col.key}"],
-        #reportMatrixTable [data-col="${col.key}"] {
+        #reportMatrixTable [data-col="${col.key}"],
+        #multiMonthPrintView .mm-print-table th[data-col="${col.key}"],
+        #multiMonthPrintView .mm-print-table td[data-col="${col.key}"],
+        #multiMonthPrintView .mm-print-table [data-col="${col.key}"] {
           display: none !important;
         }
       `;
@@ -4636,7 +5372,8 @@ function renderReportTable(data) {
       state.report.activeRows = data.records || [];
       initProgressiveTableRender(tbody, sentinel, renderWeeklyAllUsersRow);
     }
-  } else if (state.report.type === 'monthly') {
+  } else if (state.report.type === 'monthly' || state.report.type === 'multi_month') {
+    const isMulti = state.report.type === 'multi_month';
     if (state.report.scope === 'single') {
       thead.innerHTML = `
         <tr>
@@ -4662,12 +5399,12 @@ function renderReportTable(data) {
           <th data-col="col-emp">Employee Name</th>
           <th data-col="col-dept">Department</th>
           <th data-col="col-shift">Shift</th>
-          <th data-col="col-workdays">Month Work Days</th>
+          <th data-col="col-workdays">${isMulti ? 'Total Work Days' : 'Month Work Days'}</th>
           <th data-col="col-present">Days Present</th>
           <th data-col="col-absent">Days Absent</th>
           <th data-col="col-half">Half Days</th>
-          <th data-col="col-grace">Grace (X/2)</th>
-          <th data-col="col-shortleave">Short Leaves (Y/2)</th>
+          <th data-col="col-grace">${isMulti ? 'Grace Used' : 'Grace (X/2)'}</th>
+          <th data-col="col-shortleave">${isMulti ? 'Short Leaves' : 'Short Leaves (Y/2)'}</th>
           <th data-col="col-worked">Total Worked Time</th>
           <th data-col="col-ot">Total OT (Hours)</th>
           <th data-col="col-rate">Attendance %</th>
@@ -4694,6 +5431,11 @@ function triggerReportExport(format) {
     q.set('startDate', state.report.weekDate);
   } else if (state.report.type === 'monthly') {
     q.set('month', state.report.month);
+  } else if (state.report.type === 'multi_month') {
+    const selectedMonths = (Array.isArray(state.report.months) && state.report.months.length > 0)
+      ? state.report.months
+      : [state.report.month || getLocalYm()];
+    q.set('months', selectedMonths.join(','));
   }
 
   if (state.report.group && state.report.group !== 'all') {
@@ -14082,6 +14824,9 @@ window.systemLogout = function (e, reason) {
   resetFrontendPartitionCaches(getActiveOrgFilter());
 
   applyRolePermissions(null);
+  if (typeof enforceLicenseLockScreen === 'function' && cachedLicenseStatus) {
+    enforceLicenseLockScreen(cachedLicenseStatus);
+  }
   lockSystem();
 
   if (reason === 'idle') {
@@ -14401,6 +15146,7 @@ function initSystemAuth() {
 
   if (savedUser && savedUser.uid && savedUser.orgId) {
     state.currentUser = savedUser;
+    state.authToken = localStorage.getItem('speedface_auth_token') || sessionStorage.getItem('speedface_auth_token') || state.authToken || null;
     unlockSystem();
     applyRolePermissions(savedUser);
   } else {
@@ -14579,7 +15325,13 @@ function initSystemAuth() {
 
         unlockSystem();
         applyRolePermissions(data.user);
+        if (typeof renderLicenseStatusUI === 'function' && cachedLicenseStatus) {
+          renderLicenseStatusUI(cachedLicenseStatus);
+        }
         await switchOrganizationPartitionUI(cleanOrgId, data.user.orgName, { force: true });
+        if (typeof loadLicenseStatus === 'function') {
+          await loadLicenseStatus();
+        }
         showToast(`Welcome back, ${data.user.displayName}! Signed in with ${data.user.role.toUpperCase()} role under partition "${data.user.orgName || cleanOrgId}".`, 'success', 5000);
       } else {
         if (alertBox) {
@@ -15646,11 +16398,14 @@ function initOrgSettingsTabForm() {
 let cachedLicenseStatus = null;
 let isLicenseManagementInitialized = false;
 
-async function loadLicenseStatus() {
+async function loadLicenseStatus(options = {}) {
   const curOrg = getActiveOrgFilter();
   try {
-    const orgParam = (curOrg && curOrg !== 'ALL') ? `?orgId=${encodeURIComponent(curOrg)}` : '';
-    const res = await fetch(`/api/license/status${orgParam}`, {
+    const params = new URLSearchParams();
+    if (curOrg && curOrg !== 'ALL') params.set('orgId', curOrg);
+    if (options && options.forceSync) params.set('sync', '1');
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/api/license/status${qs}`, {
       headers: { 'X-Organization-Id': curOrg || '' }
     });
     const data = await res.json();
@@ -15658,8 +16413,10 @@ async function loadLicenseStatus() {
 
     cachedLicenseStatus = data.license;
     renderLicenseStatusUI(data.license);
+    return data;
   } catch (err) {
     console.warn('[LICENSE] Could not load license status:', err.message);
+    return null;
   }
 }
 
@@ -15758,14 +16515,21 @@ function renderLicenseStatusUI(lic) {
       alertBanner.style.background = '#fef2f2';
       alertBanner.style.borderBottomColor = '#fca5a5';
       alertBanner.style.color = '#991b1b';
-      if (alertMsg) alertMsg.textContent = 'System license has expired. Please upload a valid license file to activate the system.';
+      if (alertMsg) {
+        const contact = lic.contactEmail || 'sankawarapitiya@gmail.com';
+        if (typeof isCurrentUserAdmin === 'function' && isCurrentUserAdmin()) {
+          alertMsg.textContent = `System license has expired — Admin access active (staff/managers are locked). Contact ${contact}, sync from cloud, or upload a valid license file.`;
+        } else {
+          alertMsg.textContent = `System license has expired. Contact ${contact} or upload a valid license file to unlock the system.`;
+        }
+      }
       if (alertBtn) alertBtn.style.background = '#dc2626';
     } else if (remainingDays <= 7) {
       alertBanner.style.display = 'flex';
       alertBanner.style.background = '#fffbeb';
       alertBanner.style.borderBottomColor = '#fde68a';
       alertBanner.style.color = '#92400e';
-      if (alertMsg) alertMsg.textContent = `Warning: System license will expire in ${remainingDays} day${remainingDays === 1 ? '' : 's'}. Upload a renewal license file to extend.`;
+      if (alertMsg) alertMsg.textContent = `Warning: System license will expire in ${remainingDays} day${remainingDays === 1 ? '' : 's'}. Contact ${lic.contactEmail || 'sankawarapitiya@gmail.com'} to renew.`;
       if (alertBtn) alertBtn.style.background = '#d97706';
     } else {
       alertBanner.style.display = 'none';
@@ -15879,7 +16643,378 @@ function renderLicenseStatusUI(lic) {
   if (genOrgInput && !genOrgInput.value) {
     genOrgInput.value = orgId;
   }
+
+  // Enforce full-system lock screen whenever license is expired or invalid
+  enforceLicenseLockScreen(lic);
 }
+
+let isLicenseLockScreenInitialized = false;
+let isSystemCurrentlyLocked = false;
+const LICENSE_SUPPORT_EMAIL = 'sankawarapitiya@gmail.com';
+
+function getEffectiveCurrentUser() {
+  if (typeof state !== 'undefined' && state.currentUser && state.currentUser.uid) {
+    return state.currentUser;
+  }
+  try {
+    const raw = localStorage.getItem('speedface_auth_user') || sessionStorage.getItem('speedface_auth_user');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.uid) return parsed;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function isCurrentUserAdmin() {
+  const user = getEffectiveCurrentUser();
+  const role = String(user?.role || '').toLowerCase();
+  return role === 'admin' || role === 'super_admin';
+}
+
+function getEffectiveAuthToken() {
+  try {
+    return (typeof state !== 'undefined' && state.authToken)
+      || localStorage.getItem('speedface_auth_token')
+      || sessionStorage.getItem('speedface_auth_token')
+      || null;
+  } catch (e) {
+    return (typeof state !== 'undefined' && state.authToken) || null;
+  }
+}
+
+function initLicenseLockScreen() {
+  if (isLicenseLockScreenInitialized) return;
+  isLicenseLockScreenInitialized = true;
+
+  const dialog = document.getElementById('licenseExpiredLockDialog');
+  const form = document.getElementById('licenseLockActivateForm');
+  const fileInput = document.getElementById('licenseLockFileInput');
+  const keyInput = document.getElementById('licenseLockKeyInput');
+  const alertBox = document.getElementById('licenseLockAlert');
+  const btnCopyEmail = document.getElementById('btnCopyLicenseSupportEmail');
+  const btnAdminLogin = document.getElementById('btnAdminLoginFromLock');
+  const btnSyncCloud = document.getElementById('btnSyncLicenseFromLock');
+  const btnRecheck = document.getElementById('btnRecheckLicenseLock');
+  const btnUnlock = document.getElementById('btnUnlockActivateLicense');
+
+  // Block Esc / cancel dismissal while system is locked
+  dialog?.addEventListener('cancel', (e) => {
+    if (isSystemCurrentlyLocked) {
+      e.preventDefault();
+    }
+  });
+
+  // Also prevent accidental closing if still locked
+  dialog?.addEventListener('close', () => {
+    dialog.returnValue = '';
+    if (isSystemCurrentlyLocked && !dialog.open) {
+      try { dialog.showModal(); } catch (e) {}
+    }
+  });
+
+  // Copy support email helper
+  btnCopyEmail?.addEventListener('click', async () => {
+    const email = (cachedLicenseStatus && cachedLicenseStatus.contactEmail) || LICENSE_SUPPORT_EMAIL;
+    try {
+      await navigator.clipboard.writeText(email);
+      const orig = btnCopyEmail.textContent;
+      btnCopyEmail.textContent = '✓ Copied!';
+      setTimeout(() => { btnCopyEmail.textContent = orig; }, 2000);
+    } catch (e) {
+      if (typeof showToast === 'function') showToast(`Contact email: ${email}`, 'info');
+    }
+  });
+
+  // Admin Login button: allow administrators to sign in without an active license
+  btnAdminLogin?.addEventListener('click', () => {
+    isSystemCurrentlyLocked = false;
+    document.body.classList.remove('system-license-locked');
+    if (dialog && dialog.open) {
+      try { dialog.close(); } catch (e) {}
+    }
+    if (typeof window.systemLogout === 'function') {
+      window.systemLogout();
+    } else if (typeof lockSystem === 'function') {
+      lockSystem();
+    }
+    const loginAlert = document.getElementById('loginAlertBox');
+    if (loginAlert) {
+      loginAlert.style.display = 'block';
+      loginAlert.style.background = '#eff6ff';
+      loginAlert.style.color = '#1e40af';
+      loginAlert.style.border = '1px solid #93c5fd';
+      loginAlert.innerHTML = '<strong>🔑 Admin Bypass Login:</strong><div style="margin-top: 4px; font-weight: 500;">Administrators can log in without an active license to sync, generate, or activate a partition license.</div>';
+    }
+  });
+
+  // Sync license directly from Cloud Firestore partition
+  btnSyncCloud?.addEventListener('click', async () => {
+    if (btnSyncCloud) {
+      btnSyncCloud.disabled = true;
+      btnSyncCloud.textContent = 'Syncing...';
+    }
+    try {
+      const curOrg = typeof getActiveOrgFilter === 'function' ? getActiveOrgFilter() : '';
+      const res = await fetch('/api/license/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Organization-Id': curOrg || ''
+        },
+        body: JSON.stringify({ orgId: (curOrg && curOrg !== 'ALL') ? curOrg : undefined, direction: 'two_way' })
+      });
+      const data = await res.json();
+      if (data.license) {
+        cachedLicenseStatus = data.license;
+        renderLicenseStatusUI(data.license);
+      } else {
+        await loadLicenseStatus({ forceSync: true });
+      }
+
+      if (!isSystemCurrentlyLocked) {
+        if (typeof showToast === 'function') showToast('Valid license synced from Cloud Partition — system unlocked!', 'success');
+        setTimeout(() => window.location.reload(), 700);
+      } else if (alertBox) {
+        alertBox.style.display = 'block';
+        alertBox.style.background = data.success ? '#fffbeb' : '#fef2f2';
+        alertBox.style.color = data.success ? '#92400e' : '#991b1b';
+        alertBox.style.border = data.success ? '1px solid #fcd34d' : '1px solid #fca5a5';
+        alertBox.textContent = data.success
+          ? `${data.message || 'Checked cloud partition.'} No active renewal license found in cloud yet.`
+          : (data.message || data.error || 'Could not sync license from cloud partition.');
+      }
+    } catch (err) {
+      if (alertBox) {
+        alertBox.style.display = 'block';
+        alertBox.style.background = '#fef2f2';
+        alertBox.style.color = '#991b1b';
+        alertBox.style.border = '1px solid #fca5a5';
+        alertBox.textContent = 'Cloud sync error: ' + err.message;
+      }
+    } finally {
+      if (btnSyncCloud) {
+        btnSyncCloud.disabled = false;
+        btnSyncCloud.textContent = '☁️ Sync from Cloud';
+      }
+    }
+  });
+
+  // File upload populates textarea
+  fileInput?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (keyInput) keyInput.value = String(reader.result || '').trim();
+    };
+    reader.readAsText(file);
+  });
+
+  // Re-check license button (also attempts cloud partition sync)
+  btnRecheck?.addEventListener('click', async () => {
+    if (btnRecheck) {
+      btnRecheck.disabled = true;
+      btnRecheck.textContent = 'Checking...';
+    }
+    try {
+      await loadLicenseStatus({ forceSync: true });
+      if (!isSystemCurrentlyLocked && typeof showToast === 'function') {
+        showToast('License verified — system unlocked!', 'success');
+      } else if (alertBox) {
+        alertBox.style.display = 'block';
+        alertBox.style.background = '#fef2f2';
+        alertBox.style.color = '#991b1b';
+        alertBox.style.border = '1px solid #fca5a5';
+        alertBox.textContent = 'License is still expired. Please upload a valid renewal license file or log in as Admin.';
+      }
+    } finally {
+      if (btnRecheck) {
+        btnRecheck.disabled = false;
+        btnRecheck.textContent = '🔄 Re-check';
+      }
+    }
+  });
+
+  // Activate renewal license directly from lock screen
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const licenseText = (keyInput?.value || '').trim();
+    if (!licenseText) {
+      if (alertBox) {
+        alertBox.style.display = 'block';
+        alertBox.style.background = '#fef2f2';
+        alertBox.style.color = '#991b1b';
+        alertBox.style.border = '1px solid #fca5a5';
+        alertBox.textContent = 'Please upload a .lic file or paste a signed license key.';
+      }
+      return;
+    }
+
+    if (btnUnlock) {
+      btnUnlock.disabled = true;
+      btnUnlock.textContent = 'Activating...';
+    }
+    if (alertBox) alertBox.style.display = 'none';
+
+    try {
+      const res = await fetch('/api/license/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ licenseText })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (alertBox) {
+          alertBox.style.display = 'block';
+          alertBox.style.background = '#dcfce7';
+          alertBox.style.color = '#166534';
+          alertBox.style.border = '1px solid #86efac';
+          alertBox.textContent = data.message || 'License activated successfully! Unlocking system...';
+        }
+        if (fileInput) fileInput.value = '';
+        if (keyInput) keyInput.value = '';
+        await loadLicenseStatus();
+        setTimeout(() => window.location.reload(), 900);
+      } else {
+        if (alertBox) {
+          alertBox.style.display = 'block';
+          alertBox.style.background = '#fef2f2';
+          alertBox.style.color = '#991b1b';
+          alertBox.style.border = '1px solid #fca5a5';
+          alertBox.textContent = data.error || 'Invalid or expired license key.';
+        }
+      }
+    } catch (err) {
+      if (alertBox) {
+        alertBox.style.display = 'block';
+        alertBox.style.background = '#fef2f2';
+        alertBox.style.color = '#991b1b';
+        alertBox.style.border = '1px solid #fca5a5';
+        alertBox.textContent = 'Activation error: ' + err.message;
+      }
+    } finally {
+      if (btnUnlock) {
+        btnUnlock.disabled = false;
+        btnUnlock.textContent = '🔓 Activate & Unlock System';
+      }
+    }
+  });
+}
+
+function enforceLicenseLockScreen(lic) {
+  initLicenseLockScreen();
+  const dialog = document.getElementById('licenseExpiredLockDialog');
+  if (!dialog) return;
+
+  const valid = Boolean(lic && lic.valid);
+  const status = String(lic?.status || (valid ? 'ACTIVE' : 'EXPIRED')).toUpperCase();
+  const licenseInvalid = !valid || status === 'EXPIRED' || status === 'TAMPERED' || status === 'INVALID' || status === 'NOT_YET_ACTIVE';
+
+  // Keep #modalSystemLogin accessible when not signed in so Admins can log in without a license,
+  // and allow authenticated admin / super_admin users to bypass the lock screen.
+  const currentUser = getEffectiveCurrentUser();
+  const allowBypass = !currentUser || isCurrentUserAdmin();
+  const shouldLock = licenseInvalid && !allowBypass;
+
+  if (shouldLock) {
+    isSystemCurrentlyLocked = true;
+    document.body.classList.add('system-license-locked');
+
+    const payload = lic?.payload || {};
+    const contactEmail = lic?.contactEmail || LICENSE_SUPPORT_EMAIL;
+    const badgeEl = document.getElementById('licenseLockStatusBadge');
+    const msgEl = document.getElementById('licenseLockMessage');
+    const orgEl = document.getElementById('licenseLockOrgId');
+    const keyEl = document.getElementById('licenseLockKeyId');
+    const planEl = document.getElementById('licenseLockPlan');
+    const untilEl = document.getElementById('licenseLockValidUntil');
+    const emailLink = document.getElementById('licenseLockEmailLink');
+
+    if (badgeEl) badgeEl.textContent = status;
+    if (msgEl) {
+      msgEl.textContent = lic?.error || `Your system license has expired. Please contact ${contactEmail} to renew and unlock access.`;
+    }
+    if (orgEl) orgEl.textContent = payload.orgId || lic?.orgId || getActiveOrgFilter() || 'DEFAULT';
+    if (keyEl) keyEl.textContent = payload.licenseId || 'UNLICENSED';
+    if (planEl) planEl.textContent = payload.plan || 'Standard Edition';
+    if (untilEl) untilEl.textContent = payload.validUntil || 'Expired';
+    if (emailLink) {
+      const subj = encodeURIComponent(`Attendance System License Renewal - ${payload.orgId || 'Organization'} (${payload.licenseId || 'Unlicensed'})`);
+      emailLink.href = `mailto:${contactEmail}?subject=${subj}`;
+      emailLink.textContent = contactEmail;
+    }
+
+    if (!dialog.open) {
+      try {
+        dialog.showModal();
+      } catch (e) {}
+    }
+  } else {
+    isSystemCurrentlyLocked = false;
+    document.body.classList.remove('system-license-locked');
+    if (dialog.open) {
+      dialog.close();
+    }
+  }
+}
+
+// Intercept API fetch calls:
+// 1. Automatically attach Authorization: Bearer <token> on same-origin /api/* calls so backend recognizes logged-in admins
+// 2. Intercept HTTP 402 LICENSE_EXPIRED responses so non-admin open sessions lock immediately
+(function installLicenseLockFetchInterceptor() {
+  if (window.__licenseLockFetchInstalled || typeof window.fetch !== 'function') return;
+  window.__licenseLockFetchInstalled = true;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function(input, init) {
+    let fetchInput = input;
+    let fetchInit = init;
+    try {
+      const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      const isApiCall = urlStr.startsWith('/api/') || (window.location?.origin && urlStr.startsWith(window.location.origin + '/api/'));
+      if (isApiCall) {
+        const token = getEffectiveAuthToken();
+        if (token) {
+          const headers = new Headers(
+            (init && init.headers)
+              ? init.headers
+              : (input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has('Authorization')) {
+            headers.set('Authorization', `Bearer ${token}`);
+            fetchInit = { ...(init || {}), headers };
+          }
+        }
+      }
+    } catch (e) {}
+
+    const res = await origFetch(fetchInput, fetchInit);
+    if (res && res.status === 402) {
+      try {
+        const clone = res.clone();
+        const body = await clone.json();
+        if (body && (body.licenseExpired || body.code === 'LICENSE_EXPIRED')) {
+          const lic = body.license || {
+            valid: false,
+            status: body.status || 'EXPIRED',
+            error: body.error,
+            contactEmail: body.contactEmail || LICENSE_SUPPORT_EMAIL
+          };
+          cachedLicenseStatus = lic;
+          enforceLicenseLockScreen(lic);
+        }
+      } catch (e) {}
+    }
+    return res;
+  };
+})();
+
+// Periodic license check every 60 seconds so expired sessions lock automatically
+setInterval(() => {
+  if (!isSystemCurrentlyLocked && typeof loadLicenseStatus === 'function') {
+    loadLicenseStatus().catch(() => {});
+  }
+}, 60000);
 
 function initLicenseManagement() {
   if (isLicenseManagementInitialized) return;
@@ -16085,13 +17220,53 @@ function initLicenseManagement() {
     }
   });
 
+  // Sync Cloud License button (Settings card)
+  document.getElementById('btnSyncLicenseCloud')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnSyncLicenseCloud');
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '☁️ Syncing...';
+    }
+    try {
+      const curOrg = typeof getActiveOrgFilter === 'function' ? getActiveOrgFilter() : '';
+      const res = await fetch('/api/license/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Organization-Id': curOrg || ''
+        },
+        body: JSON.stringify({ orgId: (curOrg && curOrg !== 'ALL') ? curOrg : undefined, direction: 'two_way' })
+      });
+      const data = await res.json();
+      if (data.license) {
+        cachedLicenseStatus = data.license;
+        renderLicenseStatusUI(data.license);
+      } else {
+        await loadLicenseStatus({ forceSync: true });
+      }
+      if (data.success) {
+        showToast(data.message || 'License synchronized with Cloud Partition.', 'success', 4500);
+      } else {
+        showToast(data.message || data.error || 'Cloud license sync failed.', 'warning', 4500);
+      }
+    } catch (err) {
+      showToast(`Cloud license sync error: ${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText || '☁️ Sync Cloud License';
+      }
+    }
+  });
+
   // Refresh status button
   document.getElementById('btnRefreshLicenseStatus')?.addEventListener('click', async () => {
     const btn = document.getElementById('btnRefreshLicenseStatus');
     if (btn) btn.classList.add('spin');
-    await loadLicenseStatus();
+    await loadLicenseStatus({ forceSync: true });
     setTimeout(() => { if (btn) btn.classList.remove('spin'); }, 500);
-    showToast('License status refreshed.', 'info');
+    showToast('License status refreshed (local + cloud).', 'info');
   });
 
   // License File Dropzone & File Input

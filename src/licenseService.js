@@ -9,6 +9,15 @@ const LICENSE_SECRET = process.env.LICENSE_SECRET || 'SPEEDFACE_V5L_ATTENDANCE_E
 
 const LICENSE_HEADER = '-----BEGIN SPEEDFACE LICENSE-----';
 const LICENSE_FOOTER = '-----END SPEEDFACE LICENSE-----';
+const SUPPORT_CONTACT_EMAIL = process.env.LICENSE_SUPPORT_EMAIL || 'sankawarapitiya@gmail.com';
+
+// Short-lived in-memory license status cache (5s) for fast API gatekeeping
+const LICENSE_CACHE_TTL_MS = 5000;
+const licenseStatusCache = new Map();
+
+function invalidateLicenseCache() {
+  licenseStatusCache.clear();
+}
 
 /**
  * Calculates cryptographic HMAC-SHA256 signature for license payload
@@ -152,7 +161,8 @@ function verifyLicense(rawContent, targetOrgId = null) {
       return {
         valid: false,
         status: 'TAMPERED',
-        error: 'Digital signature verification failed. License file has been modified or corrupted.',
+        error: `Digital signature verification failed. License file has been modified or corrupted. Contact ${SUPPORT_CONTACT_EMAIL} for support.`,
+        contactEmail: SUPPORT_CONTACT_EMAIL,
         payload: null
       };
     }
@@ -167,7 +177,8 @@ function verifyLicense(rawContent, targetOrgId = null) {
       return {
         valid: false,
         status: 'NOT_YET_ACTIVE',
-        error: `License is not active yet. Valid starting from ${payload.validFrom}.`,
+        error: `License is not active yet. Valid starting from ${payload.validFrom}. Contact ${SUPPORT_CONTACT_EMAIL} for assistance.`,
+        contactEmail: SUPPORT_CONTACT_EMAIL,
         payload,
         remainingDays: Math.ceil((validUntilDate - now) / (1000 * 60 * 60 * 24))
       };
@@ -182,7 +193,8 @@ function verifyLicense(rawContent, targetOrgId = null) {
       return {
         valid: false,
         status: 'EXPIRED',
-        error: `License has expired on ${payload.validUntil}. Please renew your license to reactivate system.`,
+        error: `System license expired on ${payload.validUntil}. Contact ${SUPPORT_CONTACT_EMAIL} to renew your license and unlock the system.`,
+        contactEmail: SUPPORT_CONTACT_EMAIL,
         payload,
         remainingDays: 0,
         totalDays,
@@ -199,7 +211,8 @@ function verifyLicense(rawContent, targetOrgId = null) {
         return {
           valid: false,
           status: 'ORG_MISMATCH',
-          error: `License is issued for organization "${licOrg}", but current active partition is "${cleanTarget}".`,
+          error: `License is issued for organization "${licOrg}", but current active partition is "${cleanTarget}". Contact ${SUPPORT_CONTACT_EMAIL}.`,
+          contactEmail: SUPPORT_CONTACT_EMAIL,
           payload,
           remainingDays
         };
@@ -214,6 +227,7 @@ function verifyLicense(rawContent, targetOrgId = null) {
       remainingDays,
       totalDays,
       percentRemaining,
+      contactEmail: SUPPORT_CONTACT_EMAIL,
       payload,
       message: `License is active. ${remainingDays} days remaining (Expires: ${payload.validUntil}).`
     };
@@ -222,29 +236,46 @@ function verifyLicense(rawContent, targetOrgId = null) {
       valid: false,
       status: 'INVALID',
       error: err.message,
+      contactEmail: SUPPORT_CONTACT_EMAIL,
       payload: null
     };
   }
 }
 
 /**
- * Gets currently active system license from SQLite database
+ * Gets currently active system license from SQLite database (with 5s cache)
  */
-async function getStoredLicenseStatus(targetOrgId = null) {
+async function getStoredLicenseStatus(targetOrgId = null, bypassCache = false) {
+  const cacheKey = String(targetOrgId || 'DEFAULT').trim().toUpperCase();
+  if (!bypassCache) {
+    const cached = licenseStatusCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < LICENSE_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+
+  let result;
   try {
     const { getPartitionLicense } = require('./db');
+    let expiredPartitionResult = null;
     if (targetOrgId && targetOrgId !== 'ALL' && targetOrgId !== '*') {
       const partLic = await getPartitionLicense(targetOrgId);
       if (partLic) {
         const checkPart = verifyLicense(partLic, targetOrgId);
         if (checkPart.valid) {
+          licenseStatusCache.set(cacheKey, { ts: Date.now(), value: checkPart });
           return checkPart;
         }
+        expiredPartitionResult = checkPart;
       }
     }
 
     const row = await dbGet(`SELECT value FROM settings WHERE key = 'system_license_data'`);
     if (!row || !row.value) {
+      if (expiredPartitionResult) {
+        licenseStatusCache.set(cacheKey, { ts: Date.now(), value: expiredPartitionResult });
+        return expiredPartitionResult;
+      }
       // Auto-generate an initial 30-day starter evaluation license if none exists
       const orgRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
       const defaultOrg = orgRow ? orgRow.value : (targetOrgId || 'DSOFFICE_LUNUGAMWEHERA');
@@ -259,18 +290,23 @@ async function getStoredLicenseStatus(targetOrgId = null) {
         INSERT OR REPLACE INTO settings (key, value) VALUES ('system_license_data', ?)
       `, [initial.licenseString]);
 
-      return verifyLicense(initial.licenseString, targetOrgId || defaultOrg);
+      result = verifyLicense(initial.licenseString, targetOrgId || defaultOrg);
+    } else {
+      const globalCheck = verifyLicense(row.value, targetOrgId);
+      result = globalCheck.valid ? globalCheck : (expiredPartitionResult || globalCheck);
     }
-
-    return verifyLicense(row.value, targetOrgId);
   } catch (err) {
-    return {
+    result = {
       valid: false,
       status: 'ERROR',
       error: err.message,
+      contactEmail: SUPPORT_CONTACT_EMAIL,
       remainingDays: 0
     };
   }
+
+  licenseStatusCache.set(cacheKey, { ts: Date.now(), value: result });
+  return result;
 }
 
 /**
@@ -297,6 +333,8 @@ async function activateLicense(licenseContent, targetOrgId = null) {
     INSERT OR REPLACE INTO settings (key, value) VALUES ('system_license_status', ?)
   `, [check.status]);
 
+  invalidateLicenseCache();
+
   // Extract Organization Partition and auto-bind into Multi-Organization Partitioning
   const licOrgId = String(check.payload?.orgId || targetOrgId || '').trim().toUpperCase();
   const licOrgName = String(check.payload?.orgName || '').trim();
@@ -319,20 +357,33 @@ async function activateLicense(licenseContent, targetOrgId = null) {
       await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('org_name', ?)`, [licOrgName]);
     }
 
+    let cloudSaved = false;
     try {
       const { firebaseService } = require('./firebaseService');
       await firebaseService.pairOrganization({
         orgId: licOrgId,
         orgName: licOrgName || undefined
       });
-      console.log(`[LICENSE] Activated license for organization partition: "${licOrgId}" (${licOrgName || 'Standard'}). Firestore paired successfully.`);
+      const cloudLicRes = await firebaseService.savePartitionLicenseToCloud(licOrgId, licenseContent.trim(), check);
+      cloudSaved = Boolean(cloudLicRes && cloudLicRes.success);
+      console.log(`[LICENSE] Activated license for organization partition: "${licOrgId}" (${licOrgName || 'Standard'}). Saved locally & cloud=${cloudSaved}.`);
     } catch (syncErr) {
-      console.warn('[LICENSE] Warning: Cloud pairing deferred:', syncErr.message);
+      console.warn('[LICENSE] Warning: Cloud license save/pairing deferred:', syncErr.message);
     }
+
+    return {
+      success: true,
+      cloudSaved,
+      message: `System activated successfully! ${check.remainingDays} days remaining (Valid until ${check.payload.validUntil}). Organization Partition: ${licOrgId || 'DEFAULT'}${cloudSaved ? ' (Synced to Cloud Partition)' : ' (Saved Locally)'}`,
+      license: check,
+      orgId: licOrgId,
+      orgName: licOrgName
+    };
   }
 
   return {
     success: true,
+    cloudSaved: false,
     message: `System activated successfully! ${check.remainingDays} days remaining (Valid until ${check.payload.validUntil}). Organization Partition: ${licOrgId || 'DEFAULT'}`,
     license: check,
     orgId: licOrgId,
@@ -341,6 +392,8 @@ async function activateLicense(licenseContent, targetOrgId = null) {
 }
 
 module.exports = {
+  SUPPORT_CONTACT_EMAIL,
+  invalidateLicenseCache,
   generateLicense,
   verifyLicense,
   getStoredLicenseStatus,

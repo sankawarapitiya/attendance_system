@@ -3529,6 +3529,178 @@ class FirebaseService {
   }
 
   /**
+   * Saves a partition's signed license key to Cloud Firestore under:
+   *  - organizations/{orgId}/settings/license (dedicated license doc)
+   *  - organizations/{orgId} (root partition metadata mirror)
+   */
+  async savePartitionLicenseToCloud(orgId, licenseString, verificationResult = null) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+
+    const cleanOrg = String(orgId || '').trim().toUpperCase();
+    const cleanKey = String(licenseString || '').trim();
+    if (!cleanOrg || !cleanKey) {
+      return { success: false, error: 'Organization ID and license key are required' };
+    }
+
+    try {
+      const { verifyLicense } = require('./licenseService');
+      const check = verificationResult || verifyLicense(cleanKey, cleanOrg);
+      const payload = check?.payload || {};
+      const nowIso = new Date().toISOString();
+
+      const licDoc = {
+        organizationId: cleanOrg,
+        orgName: payload.orgName || cleanOrg.replace(/_/g, ' '),
+        licenseKey: cleanKey,
+        licenseId: payload.licenseId || null,
+        plan: payload.plan || 'Standard Edition',
+        validFrom: payload.validFrom || null,
+        validUntil: payload.validUntil || null,
+        durationDays: payload.durationDays || null,
+        issuedAt: payload.issuedAt || nowIso,
+        status: check?.status || (check?.valid ? 'ACTIVE' : 'EXPIRED'),
+        valid: Boolean(check?.valid),
+        updatedAt: nowIso
+      };
+
+      await this.firestore.doc(`organizations/${cleanOrg}/settings/license`).set(licDoc, { merge: true });
+      await this.firestore.doc(`organizations/${cleanOrg}`).set({
+        organizationId: cleanOrg,
+        licenseKey: cleanKey,
+        licenseId: licDoc.licenseId,
+        licensePlan: licDoc.plan,
+        licenseValidFrom: licDoc.validFrom,
+        licenseValidUntil: licDoc.validUntil,
+        licenseStatus: licDoc.status,
+        licenseUpdatedAt: nowIso,
+        updatedAt: nowIso
+      }, { merge: true });
+
+      console.log(`[FIREBASE] Saved license (${licDoc.licenseId || 'KEY'}, validUntil=${licDoc.validUntil || 'N/A'}) to cloud partition: ${cleanOrg}`);
+      return { success: true, orgId: cleanOrg, license: licDoc };
+    } catch (err) {
+      console.warn(`[FIREBASE] savePartitionLicenseToCloud(${cleanOrg}) notice:`, err.message);
+      return { success: false, error: err.message, orgId: cleanOrg };
+    }
+  }
+
+  /**
+   * Two-way synchronizes a partition's signed license between Cloud Firestore
+   * (organizations/{orgId}/settings/license) and local SQLite (organization_partitions + settings).
+   */
+  async syncPartitionLicense(options = {}) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig(options.orgId);
+    const orgId = String(options.orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const direction = options.direction || 'two_way'; // 'two_way', 'upload', 'download'
+
+    const { verifyLicense, invalidateLicenseCache } = require('./licenseService');
+    const { getPartitionLicense, savePartitionLicense } = require('./db');
+
+    const isBetterLicense = (candidate, current) => {
+      if (!candidate || !candidate.payload) return false;
+      if (!current || !current.payload) return true;
+      if (candidate.valid && !current.valid) return true;
+      if (!candidate.valid && current.valid) return false;
+      const candUntil = String(candidate.payload.validUntil || '');
+      const currUntil = String(current.payload.validUntil || '');
+      if (candUntil !== currUntil) return candUntil > currUntil;
+      const candIssued = String(candidate.payload.issuedAt || '');
+      const currIssued = String(current.payload.issuedAt || '');
+      return candIssued > currIssued;
+    };
+
+    try {
+      // 1. Read local license for this partition (fallback to active global license if matching orgId)
+      let localKey = await getPartitionLicense(orgId);
+      if (!localKey) {
+        const activeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+        const activeOrg = String(activeRow?.value || '').trim().toUpperCase();
+        const sysRow = await dbGet(`SELECT value FROM settings WHERE key = 'system_license_data'`);
+        if (sysRow?.value && (!activeOrg || activeOrg === orgId)) {
+          const sysCheck = verifyLicense(sysRow.value, orgId);
+          const licOrg = String(sysCheck?.payload?.orgId || '').trim().toUpperCase();
+          if (!licOrg || licOrg === orgId || licOrg === '*' || licOrg === 'ALL') {
+            localKey = sysRow.value;
+          }
+        }
+      }
+      const localCheck = localKey ? verifyLicense(localKey, orgId) : null;
+
+      // 2. Read cloud license from organizations/{orgId}/settings/license (fallback to partition root doc)
+      let cloudKey = null;
+      if (direction === 'two_way' || direction === 'download' || direction === 'upload') {
+        const licSnap = await this.firestore.doc(`organizations/${orgId}/settings/license`).get();
+        if (licSnap.exists && licSnap.data()?.licenseKey) {
+          cloudKey = String(licSnap.data().licenseKey).trim();
+        } else {
+          const orgSnap = await this.firestore.doc(`organizations/${orgId}`).get();
+          if (orgSnap.exists && orgSnap.data()?.licenseKey) {
+            cloudKey = String(orgSnap.data().licenseKey).trim();
+          }
+        }
+      }
+      const cloudCheck = cloudKey ? verifyLicense(cloudKey, orgId) : null;
+
+      let downloaded = 0;
+      let uploaded = 0;
+
+      // 3. Download cloud license -> local SQLite when cloud has a valid/newer license
+      if ((direction === 'two_way' || direction === 'download') && cloudKey && cloudCheck && cloudCheck.payload) {
+        const shouldAdoptCloud = (direction === 'download' && cloudCheck.valid)
+          || isBetterLicense(cloudCheck, localCheck);
+
+        if (shouldAdoptCloud && cloudKey !== localKey) {
+          await savePartitionLicense(orgId, cloudKey);
+          const activeRow = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+          const activeOrg = String(activeRow?.value || '').trim().toUpperCase();
+          if (!activeOrg || activeOrg === orgId) {
+            await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('system_license_data', ?)`, [cloudKey]);
+            await dbRun(`INSERT OR REPLACE INTO settings (key, value) VALUES ('system_license_status', ?)`, [cloudCheck.status || 'ACTIVE']);
+          }
+          invalidateLicenseCache();
+          downloaded = 1;
+          localKey = cloudKey;
+          console.log(`[FIREBASE] Downloaded cloud license for partition ${orgId} (validUntil=${cloudCheck.payload.validUntil}, status=${cloudCheck.status}).`);
+        }
+      }
+
+      // 4. Upload local license -> Cloud Firestore when local has a license and cloud is missing or older
+      if ((direction === 'two_way' || direction === 'upload') && localKey && localCheck && localCheck.payload) {
+        const shouldUpload = direction === 'upload'
+          || !cloudKey
+          || isBetterLicense(localCheck, cloudCheck);
+
+        if (shouldUpload && (direction === 'upload' || localKey !== cloudKey)) {
+          const upRes = await this.savePartitionLicenseToCloud(orgId, localKey, localCheck);
+          if (upRes.success) uploaded = 1;
+        }
+      }
+
+      return {
+        success: true,
+        orgId,
+        direction,
+        downloaded,
+        uploaded,
+        message: downloaded > 0
+          ? `License updated from cloud partition (${orgId}).`
+          : (uploaded > 0 ? `License uploaded to cloud partition (${orgId}).` : `License already in sync for ${orgId}.`)
+      };
+    } catch (err) {
+      console.warn(`[FIREBASE] syncPartitionLicense(${orgId}) notice:`, err.message);
+      return { success: false, orgId, error: err.message };
+    }
+  }
+
+  /**
    * Complete Disaster Recovery / Restore Database from Cloud Partition
    * Restores all metadata and attendance logs from a selected start date
    */
@@ -3564,12 +3736,14 @@ class FirebaseService {
 
     try {
       if (includeMetadata) {
-        // 1. Settings
-        this.syncProgress.message = 'Restoring system settings from cloud...';
+        // 1. Settings & Partition License
+        this.syncProgress.message = 'Restoring system settings and license from cloud...';
         this.syncProgress.percent = 10;
         this.notify('CLOUD_SYNC_STATUS', this.syncProgress);
         const setRes = await this.syncSettings({ orgId, direction: 'download' });
         results.settings = setRes.downloaded || 0;
+        const licRestoreRes = await this.syncPartitionLicense({ orgId, direction: 'download' });
+        results.license = licRestoreRes.downloaded || 0;
 
         // 2. Working Shifts
         this.syncProgress.message = 'Restoring working shifts from cloud...';
@@ -4308,6 +4482,7 @@ class FirebaseService {
 
     const summary = {
       settings: { downloaded: 0, uploaded: 0 },
+      license: { downloaded: 0, uploaded: 0 },
       terminals: { downloaded: 0, uploaded: 0 },
       systemUsers: { downloaded: 0, uploaded: 0 },
       employees: { downloaded: 0, uploaded: 0 },
@@ -4345,6 +4520,10 @@ class FirebaseService {
       const setRes = await this.syncSettings({ orgId, direction });
       summary.settings.downloaded = setRes.downloaded || 0;
       summary.settings.uploaded = setRes.uploaded || 0;
+
+      const licRes = await this.syncPartitionLicense({ orgId, direction });
+      summary.license.downloaded = licRes.downloaded || 0;
+      summary.license.uploaded = licRes.uploaded || 0;
 
       const termRes = await this.syncTerminals({ orgId, direction });
       summary.terminals.downloaded = termRes.downloaded || 0;
