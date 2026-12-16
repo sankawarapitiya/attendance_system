@@ -5825,8 +5825,7 @@ async function openAddEmployeeModal() {
   document.getElementById('modalBirthday').value = '';
   document.getElementById('modalAppointmentDate').value = '';
   document.getElementById('modalStatus').value = 'Permanent';
-  document.getElementById('modalDept').value = '';
-  document.getElementById('modalRole').value = '';
+  _populateEmployeeDeptAndRoleDropdowns('General', 'Staff');
   document.getElementById('modalEmail').value = '';
   document.getElementById('modalPhone').value = '';
 
@@ -7566,8 +7565,7 @@ async function openEmployeeModal(emp) {
   document.getElementById('modalBirthday').value = emp.birthday || '';
   document.getElementById('modalAppointmentDate').value = emp.appointment_date || '';
   document.getElementById('modalStatus').value = emp.employment_status || 'Permanent';
-  document.getElementById('modalDept').value = emp.department || '';
-  document.getElementById('modalRole').value = emp.role || '';
+  _populateEmployeeDeptAndRoleDropdowns(emp.department || 'General', emp.role || 'Staff');
   const grpSelect = document.getElementById('modalUserGroup');
   if (grpSelect) {
     const curVal = emp.user_group || '';
@@ -18256,11 +18254,13 @@ function switchLeaveSubtab(subtab) {
   const btnPolicies = document.getElementById('btnSubtabPolicies');
   const btnBalances = document.getElementById('btnSubtabBalances');
   const btnRequests = document.getElementById('btnSubtabRequests');
+  const btnDepartments = document.getElementById('btnSubtabDepartments');
   const secPolicies = document.getElementById('leaveSectionPolicies');
   const secBalances = document.getElementById('leaveSectionBalances');
   const secRequests = document.getElementById('leaveSectionRequests');
+  const secDepartments = document.getElementById('leaveSectionDepartments');
 
-  [btnPolicies, btnBalances, btnRequests].forEach(b => {
+  [btnPolicies, btnBalances, btnRequests, btnDepartments].forEach(b => {
     if (b) {
       b.classList.remove('btn-primary', 'active');
       b.classList.add('btn-outline');
@@ -18269,12 +18269,17 @@ function switchLeaveSubtab(subtab) {
   if (secPolicies) secPolicies.style.display = 'none';
   if (secBalances) secBalances.style.display = 'none';
   if (secRequests) secRequests.style.display = 'none';
+  if (secDepartments) secDepartments.style.display = 'none';
 
   if (subtab === 'requests') {
     if (btnRequests) { btnRequests.classList.remove('btn-outline'); btnRequests.classList.add('btn-primary', 'active'); }
     if (secRequests) secRequests.style.display = 'block';
     loadLeaveRequests();
     loadLeaveRequestStats();
+  } else if (subtab === 'departments') {
+    if (btnDepartments) { btnDepartments.classList.remove('btn-outline'); btnDepartments.classList.add('btn-primary', 'active'); }
+    if (secDepartments) secDepartments.style.display = 'block';
+    if (typeof loadDepartmentsDirectoryView === 'function') loadDepartmentsDirectoryView();
   } else if (subtab === 'balances') {
     if (btnBalances) { btnBalances.classList.remove('btn-outline'); btnBalances.classList.add('btn-primary', 'active'); }
     if (secBalances) secBalances.style.display = 'block';
@@ -19179,6 +19184,33 @@ let leaveReqEmployeesList = [];
 let currentActionRequestId = null;
 let leaveReqSearchTimeout = null;
 let cachedEmployeeLeaveBalances = {};
+let activeLeaveRequestScope = null; // 'all' | 'my_queue' | 'previous' | 'mine'
+let cachedDepartmentsDirectory = [];
+
+function _resolveLeaveViewerContext() {
+  const rbacUser = (window.RBAC && window.RBAC.getUser()) || state.currentUser || {};
+  const role = String(rbacUser.role || state.currentUser?.role || 'admin').toLowerCase();
+  const isSystemAdmin = role === 'admin' || role === 'super_admin';
+  const isManager = role === 'manager';
+  const info = (window.RBAC && window.RBAC.getApproverInfo) ? window.RBAC.getApproverInfo() : (rbacUser.approverInfo || {});
+  const stage1Depts = (info.stage1Departments || []).map(d => String(d).toLowerCase());
+  const stage2Depts = (info.stage2Departments || []).map(d => String(d).toLowerCase());
+  const isApprover = Boolean(info.isApprover || stage1Depts.length > 0 || stage2Depts.length > 0);
+  const myEmpId = String(rbacUser.employeeUserId || info.employeeUserId || String(rbacUser.uid || '').replace(/^emp_/, '') || '').trim();
+  const myName = String(rbacUser.displayName || rbacUser.name || rbacUser.username || '').trim();
+  const myDept = String(rbacUser.department || info.department || 'General').trim();
+  return { role, isSystemAdmin, isManager, isApprover, stage1Depts, stage2Depts, myEmpId, myName, myDept };
+}
+
+function setLeaveRequestScope(scope) {
+  activeLeaveRequestScope = scope;
+  document.querySelectorAll('.leave-scope-pill').forEach(btn => {
+    const isMatch = btn.getAttribute('data-scope') === scope;
+    btn.classList.toggle('btn-primary', isMatch);
+    btn.classList.toggle('btn-outline', !isMatch);
+  });
+  renderLeaveRequestsTable(leaveRequestsCache || []);
+}
 
 // Load KPI statistics
 async function loadLeaveRequestStats() {
@@ -19192,16 +19224,21 @@ async function loadLeaveRequestStats() {
     if (data.success && data.stats) {
       const s = data.stats;
       const elPending = document.getElementById('kpiReqPending');
+      const elAwaiting = document.getElementById('kpiReqAwaitingConfirm');
       const elBadge = document.getElementById('leavePendingBadge');
       const elApproved = document.getElementById('kpiReqApproved');
       const elApprovedDays = document.getElementById('kpiReqApprovedDays');
       const elRejected = document.getElementById('kpiReqRejected');
       const elToday = document.getElementById('kpiReqTodayOnLeave');
 
+      const awaitingCount = Number(s.awaitingConfirmation || 0);
+      const totalOpen = Number(s.pending || 0) + awaitingCount;
+
       if (elPending) elPending.textContent = s.pending;
+      if (elAwaiting) elAwaiting.textContent = awaitingCount;
       if (elBadge) {
-        if (s.pending > 0) {
-          elBadge.textContent = s.pending;
+        if (totalOpen > 0) {
+          elBadge.textContent = totalOpen;
           elBadge.style.display = 'inline-block';
         } else {
           elBadge.style.display = 'none';
@@ -19255,40 +19292,148 @@ async function loadLeaveRequests() {
   }
 }
 
-// Render leave requests table
+function _parseApproverIdList(raw) {
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : String(raw).split(',');
+  return Array.from(
+    new Set(
+      arr
+        .map((s) => String(s ?? '').replace(/^emp_/, '').trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+// Render leave requests table with Role-Aware Scope & Visual 2-Stage Pipeline Stepper
 function renderLeaveRequestsTable(requests) {
   const tbody = document.getElementById('leaveRequestsTableBody');
   if (!tbody) return;
 
-  if (requests.length === 0) {
+  const ctx = _resolveLeaveViewerContext();
+  if (!activeLeaveRequestScope) {
+    activeLeaveRequestScope = (!ctx.isSystemAdmin && !ctx.isManager && ctx.isApprover) ? 'my_queue' : 'all';
+    document.querySelectorAll('.leave-scope-pill').forEach(btn => {
+      const isMatch = btn.getAttribute('data-scope') === activeLeaveRequestScope;
+      btn.classList.toggle('btn-primary', isMatch);
+      btn.classList.toggle('btn-outline', !isMatch);
+    });
+  }
+
+  // Update Approver Role Banner
+  const roleBanner = document.getElementById('leaveApproverRoleBanner');
+  if (roleBanner) {
+    if (ctx.isSystemAdmin) {
+      roleBanner.innerHTML = `🛡️ <strong>System Admin View</strong> — Full visibility &amp; control over all departments and stages`;
+    } else if (ctx.isApprover) {
+      const parts = [];
+      if (ctx.stage1Depts.length) parts.push(`Stage 1 Approver (${ctx.stage1Depts.join(', ')})`);
+      if (ctx.stage2Depts.length) parts.push(`Stage 2 Confirmer (${ctx.stage2Depts.join(', ')})`);
+      roleBanner.innerHTML = `✅ <strong>Your Approver Roles:</strong> ${escapeHtml(parts.join(' • '))}`;
+    } else if (ctx.isManager) {
+      roleBanner.innerHTML = `📋 <strong>HR Manager View</strong> — Organization leave oversight`;
+    } else {
+      roleBanner.innerHTML = `🏢 <strong>Department:</strong> ${escapeHtml(ctx.myDept)}`;
+    }
+  }
+
+  const canUserActStage1 = (r) => {
+    const dept = String(r.employee_department || r.department || 'General').trim().toLowerCase();
+    const isSelf = Boolean(ctx.myEmpId && String(r.user_id) === String(ctx.myEmpId));
+    if (isSelf) return false;
+    const assignedA1Ids = _parseApproverIdList(r.dept_approver_1_id);
+    if (assignedA1Ids.length > 0) {
+      return Boolean((ctx.myEmpId && assignedA1Ids.includes(String(ctx.myEmpId))) || ctx.stage1Depts.includes(dept));
+    }
+    return ctx.isSystemAdmin || ctx.isManager;
+  };
+
+  const canUserActStage2 = (r) => {
+    const dept = String(r.employee_department || r.department || 'General').trim().toLowerCase();
+    const isSelf = Boolean(ctx.myEmpId && String(r.user_id) === String(ctx.myEmpId));
+    if (isSelf) return false;
+    const assignedA2Ids = _parseApproverIdList(r.dept_approver_2_id);
+    if (assignedA2Ids.length > 0) {
+      return Boolean((ctx.myEmpId && assignedA2Ids.includes(String(ctx.myEmpId))) || ctx.stage2Depts.includes(dept));
+    }
+    return ctx.isSystemAdmin || ctx.isManager;
+  };
+
+  const isActionableForMe = (r) => {
+    const st = (r.status || 'PENDING').toUpperCase();
+    if (st === 'PENDING') return canUserActStage1(r);
+    if (st === 'AWAITING_CONFIRMATION') return canUserActStage2(r);
+    return false;
+  };
+
+  const isPreviousForMe = (r) => {
+    const st = (r.status || 'PENDING').toUpperCase();
+    const dept = String(r.employee_department || r.department || 'General').trim().toLowerCase();
+    const actedByMe =
+      (ctx.myEmpId && (String(r.approved_by_id || '') === ctx.myEmpId || String(r.confirmed_by_id || '') === ctx.myEmpId)) ||
+      (ctx.myName && (String(r.approved_by || '') === ctx.myName || String(r.confirmed_by || '') === ctx.myName || String(r.action_by || '') === ctx.myName));
+    if (ctx.isSystemAdmin || ctx.isManager) {
+      return st !== 'PENDING';
+    }
+    if (actedByMe) return true;
+    if ((ctx.stage1Depts.includes(dept) || ctx.stage2Depts.includes(dept)) && st !== 'PENDING') return true;
+    return false;
+  };
+
+  // Update My Approval Queue badge count
+  const myQueueCount = (requests || []).filter(isActionableForMe).length;
+  const qBadge = document.getElementById('myQueueCountBadge');
+  if (qBadge) {
+    if (myQueueCount > 0) {
+      qBadge.textContent = String(myQueueCount);
+      qBadge.style.display = 'inline-block';
+    } else {
+      qBadge.style.display = 'none';
+    }
+  }
+
+  let scopedRequests = requests || [];
+  if (activeLeaveRequestScope === 'my_queue') {
+    scopedRequests = scopedRequests.filter(isActionableForMe);
+  } else if (activeLeaveRequestScope === 'previous') {
+    scopedRequests = scopedRequests.filter(isPreviousForMe);
+  } else if (activeLeaveRequestScope === 'mine') {
+    scopedRequests = ctx.myEmpId
+      ? scopedRequests.filter(r => String(r.user_id) === String(ctx.myEmpId))
+      : scopedRequests;
+  } else if (!ctx.isSystemAdmin && !ctx.isManager && !ctx.isApprover && ctx.myEmpId) {
+    // Regular staff member in "All" sees their department or own leaves
+    scopedRequests = scopedRequests.filter(
+      r => String(r.user_id) === String(ctx.myEmpId) ||
+           String(r.employee_department || 'General').toLowerCase() === ctx.myDept.toLowerCase()
+    );
+  }
+
+  if (scopedRequests.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="7" class="text-center py-5 text-muted">
+        <td colspan="8" class="text-center py-5 text-muted">
           <div style="font-size: 2.2rem; margin-bottom: 8px;">📭</div>
-          <div style="font-weight: 600; font-size: 0.95rem;">No leave requests found</div>
-          <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 4px;">Click "+ Apply for Leave" to submit a new leave request.</div>
+          <div style="font-weight: 600; font-size: 0.95rem;">No leave requests in this view</div>
+          <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 4px;">Switch view tabs above or click "+ Apply for Leave" to submit a request.</div>
         </td>
       </tr>
     `;
     return;
   }
 
-  // Determine role: Admin and Manager can approve/reject
-  const user = state.currentUser || {};
-  const role = (user.role || '').toLowerCase();
-  const canApprove = role === 'admin' || role === 'manager' || !role;
-
-  tbody.innerHTML = requests.map(r => {
+  tbody.innerHTML = scopedRequests.map(r => {
     let statusBadge = '';
     const st = (r.status || 'PENDING').toUpperCase();
     if (st === 'APPROVED') {
-      statusBadge = `<span class="badge" style="background: #dcfce7; color: #15803d; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.76rem; border: 1px solid #86efac;">✅ APPROVED</span>`;
+      statusBadge = `<span class="badge" style="background: #dcfce7; color: #15803d; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.74rem; border: 1px solid #86efac;">✅ FINAL APPROVED</span>`;
+    } else if (st === 'AWAITING_CONFIRMATION') {
+      statusBadge = `<span class="badge" style="background: #dbeafe; color: #1d4ed8; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.74rem; border: 1px solid #93c5fd;">2️⃣ AWAITING CONFIRM</span>`;
     } else if (st === 'REJECTED') {
-      statusBadge = `<span class="badge" style="background: #fee2e2; color: #b91c1c; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.76rem; border: 1px solid #fca5a5;">❌ REJECTED</span>`;
+      statusBadge = `<span class="badge" style="background: #fee2e2; color: #b91c1c; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.74rem; border: 1px solid #fca5a5;">❌ REJECTED</span>`;
     } else if (st === 'CANCELLED') {
-      statusBadge = `<span class="badge" style="background: #f1f5f9; color: #475569; font-weight: 600; padding: 4px 8px; border-radius: 6px; font-size: 0.76rem; border: 1px solid #cbd5e1;">🚫 CANCELLED</span>`;
+      statusBadge = `<span class="badge" style="background: #f1f5f9; color: #475569; font-weight: 600; padding: 4px 8px; border-radius: 6px; font-size: 0.74rem; border: 1px solid #cbd5e1;">🚫 CANCELLED</span>`;
     } else {
-      statusBadge = `<span class="badge" style="background: #fef3c7; color: #b45309; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.76rem; border: 1px solid #fde68a;">⏳ PENDING</span>`;
+      statusBadge = `<span class="badge" style="background: #fef3c7; color: #b45309; font-weight: 700; padding: 4px 8px; border-radius: 6px; font-size: 0.74rem; border: 1px solid #fde68a;">1️⃣ STAGE 1 PENDING</span>`;
     }
 
     let coverageBadge = 'Full Day';
@@ -19312,58 +19457,90 @@ function renderLeaveRequestsTable(requests) {
       <div style="font-size: 0.74rem; color: #64748b; margin-top: 2px;">${coverageBadge}</div>
     `;
 
-    let actionInfo = `<span style="color: #94a3b8; font-size: 0.76rem;">—</span>`;
-    if (r.action_by) {
-      const actionDate = r.action_at ? new Date(r.action_at).toLocaleDateString() : '';
-      actionInfo = `
-        <div style="font-size: 0.78rem; color: #1e293b; font-weight: 600;">${escapeHtml(r.action_by)}</div>
-        <div style="font-size: 0.7rem; color: #64748b;">${actionDate}</div>
-        ${r.action_remarks ? `<div style="font-size: 0.72rem; color: #475569; font-style: italic; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(r.action_remarks)}">"${escapeHtml(r.action_remarks)}"</div>` : ''}
-      `;
+    // Build Visual 2-Stage Approval Stepper
+    const s1Assigned = r.dept_approver_1_name || 'Stage 1 Approver';
+    const s2Assigned = r.dept_approver_2_name || (r.dept_approver_2_id ? `User #${r.dept_approver_2_id}` : 'Single-Stage / Admin');
+    const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION');
+
+    const s1Done = Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED';
+    const s1Rejected = st === 'REJECTED' && !r.approved_by;
+    const s2Done = st === 'APPROVED';
+    const s2Rejected = st === 'REJECTED' && Boolean(r.approved_by);
+
+    const s1Bg = s1Done ? '#ecfdf5' : s1Rejected ? '#fef2f2' : st === 'PENDING' ? '#fffbeb' : '#f8fafc';
+    const s1Border = s1Done ? '#6ee7b7' : s1Rejected ? '#fca5a5' : st === 'PENDING' ? '#fcd34d' : '#e2e8f0';
+    const s1Color = s1Done ? '#047857' : s1Rejected ? '#b91c1c' : st === 'PENDING' ? '#b45309' : '#64748b';
+    const s1Icon = s1Done ? '✅' : s1Rejected ? '❌' : '1️⃣';
+    const s1Label = r.approved_by ? escapeHtml(r.approved_by) : escapeHtml(s1Assigned);
+
+    const s2Bg = s2Done ? '#ecfdf5' : s2Rejected ? '#fef2f2' : st === 'AWAITING_CONFIRMATION' ? '#eff6ff' : '#f8fafc';
+    const s2Border = s2Done ? '#6ee7b7' : s2Rejected ? '#fca5a5' : st === 'AWAITING_CONFIRMATION' ? '#93c5fd' : '#e2e8f0';
+    const s2Color = s2Done ? '#047857' : s2Rejected ? '#b91c1c' : st === 'AWAITING_CONFIRMATION' ? '#1d4ed8' : '#64748b';
+    const s2Icon = s2Done ? '✔️' : s2Rejected ? '❌' : '2️⃣';
+    const s2Label = r.confirmed_by ? escapeHtml(r.confirmed_by) : (s2Done && r.action_by ? escapeHtml(r.action_by) : escapeHtml(s2Assigned));
+
+    const actionInfo = `
+      <div onclick="openLeaveProcessDetailModal(${r.id})" style="cursor: pointer; display: flex; flex-direction: column; gap: 4px;" title="Click to view full 2-stage approval timeline & remarks">
+        <div style="display: flex; align-items: center; gap: 5px; background: ${s1Bg}; border: 1px solid ${s1Border}; border-radius: 6px; padding: 3px 7px; font-size: 0.73rem;">
+          <span>${s1Icon}</span>
+          <span style="font-weight: 700; color: ${s1Color};">S1:</span>
+          <span style="color: #1e293b; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 155px;">${s1Label}</span>
+        </div>
+        ${hasStage2 ? `
+        <div style="display: flex; align-items: center; gap: 5px; background: ${s2Bg}; border: 1px solid ${s2Border}; border-radius: 6px; padding: 3px 7px; font-size: 0.73rem;">
+          <span>${s2Icon}</span>
+          <span style="font-weight: 700; color: ${s2Color};">S2:</span>
+          <span style="color: #1e293b; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 155px;">${s2Label}</span>
+        </div>` : ''}
+      </div>
+    `;
+
+    const canActStage1 = canUserActStage1(r);
+    const canActStage2 = canUserActStage2(r);
+    const canManageLeaves = window.RBAC ? window.RBAC.canManage('leave_requests') : (ctx.isSystemAdmin || ctx.isManager);
+    const canDeleteWeb = (ctx.isSystemAdmin || ctx.isManager) && canManageLeaves;
+
+    let actionsHtml = `<div style="display: flex; gap: 4px; align-items: center; justify-content: flex-end;">
+      <button class="btn btn-sm btn-outline" onclick="openLeaveProcessDetailModal(${r.id})" style="padding: 3px 7px; font-size: 0.73rem;" title="View Full Approval Process">🔍</button>`;
+
+    if (st === 'PENDING' && canActStage1) {
+      actionsHtml += `
+        <button class="btn btn-sm btn-success" onclick="openActionLeaveRequestModal(${r.id}, 'approve')" style="padding: 3px 8px; font-size: 0.74rem; font-weight: 600; background: #059669; border-color: #059669;" title="Stage 1: Approve Leave Request">
+          ✅ Approve
+        </button>
+        <button class="btn btn-sm btn-danger" onclick="openActionLeaveRequestModal(${r.id}, 'reject')" style="padding: 3px 8px; font-size: 0.74rem; font-weight: 600; background: #dc2626; border-color: #dc2626;" title="Reject Leave Request">
+          ❌
+        </button>`;
+    } else if (st === 'PENDING' && r.dept_approver_1_id) {
+      actionsHtml += `<span class="badge" style="background: #f8fafc; color: #64748b; border: 1px solid #e2e8f0; font-size: 0.68rem; padding: 3px 6px;" title="Assigned exclusively to ${escapeHtml(s1Assigned)}">🔒 S1: ${escapeHtml(s1Assigned)}</span>`;
+    } else if (st === 'AWAITING_CONFIRMATION' && canActStage2) {
+      actionsHtml += `
+        <button class="btn btn-sm btn-success" onclick="openActionLeaveRequestModal(${r.id}, 'confirm')" style="padding: 3px 8px; font-size: 0.74rem; font-weight: 600; background: #2563eb; border-color: #2563eb;" title="Stage 2: Final Confirmation">
+          ✔️ Confirm
+        </button>
+        <button class="btn btn-sm btn-danger" onclick="openActionLeaveRequestModal(${r.id}, 'reject')" style="padding: 3px 8px; font-size: 0.74rem; font-weight: 600; background: #dc2626; border-color: #dc2626;" title="Reject Leave Request">
+          ❌
+        </button>`;
+    } else if (st === 'AWAITING_CONFIRMATION' && r.dept_approver_2_id) {
+      actionsHtml += `<span class="badge" style="background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; font-size: 0.68rem; padding: 3px 6px;" title="Assigned exclusively to ${escapeHtml(s2Assigned)}">🔒 S2: ${escapeHtml(s2Assigned)}</span>`;
+    } else if (st === 'APPROVED' && canDeleteWeb) {
+      actionsHtml += `
+        <button class="btn btn-sm btn-outline" onclick="openActionLeaveRequestModal(${r.id}, 'cancel')" style="padding: 3px 7px; font-size: 0.73rem; font-weight: 600; color: #b45309; border-color: #fde68a; background: #fffbeb;" title="Revoke and restore leave days">
+          ↩️ Revoke
+        </button>`;
     }
 
-    let actionsHtml = '';
-    if (canApprove) {
-      if (st === 'PENDING') {
-        actionsHtml = `
-          <div style="display: flex; gap: 4px; align-items: center; justify-content: flex-end;">
-            <button class="btn btn-sm btn-success" onclick="openActionLeaveRequestModal(${r.id}, 'approve')" style="padding: 3px 8px; font-size: 0.75rem; font-weight: 600; background: #059669; border-color: #059669;" title="Approve Leave Request">
-              ✅ Approve
-            </button>
-            <button class="btn btn-sm btn-danger" onclick="openActionLeaveRequestModal(${r.id}, 'reject')" style="padding: 3px 8px; font-size: 0.75rem; font-weight: 600; background: #dc2626; border-color: #dc2626;" title="Reject Leave Request">
-              ❌ Reject
-            </button>
-            <button class="btn btn-sm btn-outline" onclick="deleteLeaveRequestConfirm(${r.id})" style="padding: 3px 6px; font-size: 0.75rem; color: #94a3b8;" title="Delete Record">
-              🗑️
-            </button>
-          </div>
-        `;
-      } else if (st === 'APPROVED') {
-        actionsHtml = `
-          <div style="display: flex; gap: 4px; align-items: center; justify-content: flex-end;">
-            <button class="btn btn-sm btn-outline" onclick="openActionLeaveRequestModal(${r.id}, 'cancel')" style="padding: 3px 8px; font-size: 0.75rem; font-weight: 600; color: #b45309; border-color: #fde68a; background: #fffbeb;" title="Revoke and restore leave days">
-              ↩️ Revoke/Cancel
-            </button>
-            <button class="btn btn-sm btn-outline" onclick="deleteLeaveRequestConfirm(${r.id})" style="padding: 3px 6px; font-size: 0.75rem; color: #94a3b8;" title="Delete Record">
-              🗑️
-            </button>
-          </div>
-        `;
-      } else {
-        actionsHtml = `
-          <div style="display: flex; gap: 4px; align-items: center; justify-content: flex-end;">
-            <button class="btn btn-sm btn-outline" onclick="deleteLeaveRequestConfirm(${r.id})" style="padding: 3px 6px; font-size: 0.75rem; color: #94a3b8;" title="Delete Record">
-              🗑️ Delete
-            </button>
-          </div>
-        `;
-      }
-    } else {
-      actionsHtml = `<span style="font-size: 0.74rem; color: #94a3b8;">${st === 'PENDING' ? '⏳ Awaiting Review' : 'Closed'}</span>`;
+    if (canDeleteWeb) {
+      actionsHtml += `
+        <button class="btn btn-sm btn-outline" onclick="deleteLeaveRequestConfirm(${r.id})" style="padding: 3px 6px; font-size: 0.74rem; color: #dc2626;" title="Delete Leave Request (Web Admin)">
+          🗑️
+        </button>`;
     }
+    actionsHtml += `</div>`;
 
     return `
       <tr>
+        <td style="text-align: center; font-family: monospace; font-size: 0.76rem; color: #64748b;">#${r.id}</td>
         <td>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div style="width: 32px; height: 32px; border-radius: 50%; background: #e2e8f0; color: #334155; font-weight: 700; font-size: 0.78rem; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
@@ -19955,9 +20132,13 @@ async function openActionLeaveRequestModal(requestId, suggestedDecision) {
   const st = (req.status || 'PENDING').toUpperCase();
   if (elStatus) {
     if (st === 'APPROVED') {
-      elStatus.textContent = '✅ APPROVED';
+      elStatus.textContent = '✅ FINAL APPROVED';
       elStatus.style.background = '#dcfce7';
       elStatus.style.color = '#15803d';
+    } else if (st === 'AWAITING_CONFIRMATION') {
+      elStatus.textContent = '2️⃣ AWAITING STAGE 2 CONFIRMATION';
+      elStatus.style.background = '#dbeafe';
+      elStatus.style.color = '#1d4ed8';
     } else if (st === 'REJECTED') {
       elStatus.textContent = '❌ REJECTED';
       elStatus.style.background = '#fee2e2';
@@ -19967,11 +20148,14 @@ async function openActionLeaveRequestModal(requestId, suggestedDecision) {
       elStatus.style.background = '#f1f5f9';
       elStatus.style.color = '#475569';
     } else {
-      elStatus.textContent = '⏳ PENDING REVIEW';
+      elStatus.textContent = '1️⃣ STAGE 1 PENDING';
       elStatus.style.background = '#fef3c7';
       elStatus.style.color = '#b45309';
     }
   }
+
+  const isStage2Action = suggestedDecision === 'confirm' || st === 'AWAITING_CONFIRMATION';
+  const hasStage2 = Boolean(req.dept_approver_2_id);
 
   if (suggestedDecision === 'cancel' || st === 'APPROVED') {
     if (elTitle) elTitle.textContent = 'Revoke / Cancel Approved Leave';
@@ -19987,24 +20171,54 @@ async function openActionLeaveRequestModal(requestId, suggestedDecision) {
       btnReject.innerHTML = `<span>↩️ Confirm Cancellation</span>`;
       btnReject.onclick = () => executeLeaveRequestAction(requestId, 'cancel');
     }
-  } else {
-    if (elTitle) elTitle.textContent = 'Review Leave Request';
+  } else if (isStage2Action) {
+    if (elTitle) elTitle.textContent = 'Stage 2: Final Leave Confirmation';
     if (elImpact) {
       if (isDutyOrComp) {
         elImpact.style.background = '#e0f2fe';
         elImpact.style.borderColor = '#bae6fd';
         elImpact.style.color = '#0369a1';
-        elImpact.innerHTML = `<div>🏢 Official Duty / Compensatory Leave: <strong>0 days deducted</strong> from regular annual leave quotas.</div><div style="font-weight: 700; font-family: monospace;">Quota-Exempt</div>`;
+        elImpact.innerHTML = `<div>✔️ Stage 1 approved by <strong>${escapeHtml(req.approved_by || 'Stage 1 Approver')}</strong>. Official Duty/Comp-Off deducts <strong>0 days</strong>.</div>`;
       } else {
-        elImpact.style.background = '#ecfdf5';
-        elImpact.style.borderColor = '#a7f3d0';
-        elImpact.style.color = '#065f46';
-        elImpact.innerHTML = `<div>💡 Approval will deduct <strong>${req.days_requested} day(s)</strong> from employee balance.</div><div style="font-weight: 700; font-family: monospace;">Auto-Calculated</div>`;
+        elImpact.style.background = '#eff6ff';
+        elImpact.style.borderColor = '#93c5fd';
+        elImpact.style.color = '#1e40af';
+        elImpact.innerHTML = `<div>✔️ Stage 1 approved by <strong>${escapeHtml(req.approved_by || 'Stage 1 Approver')}</strong>. Confirming Stage 2 finalizes approval and deducts <strong>${req.days_requested} day(s)</strong>.</div>`;
       }
     }
     if (btnApprove) {
       btnApprove.style.display = 'inline-flex';
-      btnApprove.innerHTML = `<span>✅ Approve Leave</span>`;
+      btnApprove.innerHTML = `<span>✔️ Confirm Final Approval (Stage 2)</span>`;
+      btnApprove.onclick = () => executeLeaveRequestAction(requestId, 'confirm');
+    }
+    if (btnReject) {
+      btnReject.style.display = 'inline-flex';
+      btnReject.innerHTML = `<span>❌ Reject</span>`;
+      btnReject.onclick = () => executeLeaveRequestAction(requestId, 'reject');
+    }
+  } else {
+    if (elTitle) elTitle.textContent = hasStage2 ? 'Stage 1: Department Leave Approval' : 'Review Leave Request';
+    if (elImpact) {
+      if (hasStage2) {
+        elImpact.style.background = '#ecfdf5';
+        elImpact.style.borderColor = '#a7f3d0';
+        elImpact.style.color = '#065f46';
+        elImpact.innerHTML = `<div>1️⃣ Approving Stage 1 forwards this request to Stage 2 Confirmer (<strong>${escapeHtml(req.dept_approver_2_name || 'Assigned Confirmer')}</strong>). Balance deducts after Stage 2 confirmation.</div>`;
+      } else if (isDutyOrComp) {
+        elImpact.style.background = '#e0f2fe';
+        elImpact.style.borderColor = '#bae6fd';
+        elImpact.style.color = '#0369a1';
+        elImpact.innerHTML = `<div>🏢 Official Duty / Compensatory Leave: <strong>0 days deducted</strong> from regular annual leave quotas.</div>`;
+      } else {
+        elImpact.style.background = '#ecfdf5';
+        elImpact.style.borderColor = '#a7f3d0';
+        elImpact.style.color = '#065f46';
+        elImpact.innerHTML = `<div>💡 Approval will deduct <strong>${req.days_requested} day(s)</strong> from employee balance.</div>`;
+      }
+    }
+    if (btnApprove) {
+      btnApprove.style.display = 'inline-flex';
+      btnApprove.innerHTML = `<span>✅ ${hasStage2 ? 'Approve Stage 1' : 'Approve Leave'}</span>`;
       btnApprove.onclick = () => executeLeaveRequestAction(requestId, 'approve');
     }
     if (btnReject) {
@@ -20389,6 +20603,673 @@ function initSystemUpdatesUI() {
 
 window.checkSystemUpdates = checkSystemUpdates;
 window.triggerSystemUpdate = triggerSystemUpdate;
+
+// ============================================================================
+// MANAGE DEPARTMENTS & ASSIGN EMPLOYEES UI
+// ============================================================================
+let _cachedDepartments = [];
+let _cachedDeptEmployees = [];
+
+function _getDeptAuthHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  if (window.RBAC && typeof window.RBAC.getAuthHeaders === 'function') {
+    Object.assign(headers, window.RBAC.getAuthHeaders());
+  }
+  if (window.PartitionManager && typeof window.PartitionManager.getActivePartition === 'function') {
+    headers['x-organization-id'] = window.PartitionManager.getActivePartition();
+  }
+  return headers;
+}
+
+async function openManageDepartmentsModal() {
+  const modal = document.getElementById('manageDepartmentsModal');
+  if (!modal) return;
+  resetDepartmentForm();
+  if (typeof modal.showModal === 'function') modal.showModal();
+  else modal.setAttribute('open', 'true');
+  await Promise.all([loadDepartmentsList(), loadEmployeesForDepartmentAssign()]);
+}
+
+let _selectedApprover1Ids = new Set();
+let _selectedApprover2Ids = new Set();
+
+function _updateDeptApproverCountBadges() {
+  const b1 = document.getElementById('deptApprover1CountBadge');
+  const b2 = document.getElementById('deptApprover2CountBadge');
+  if (b1) b1.textContent = `${_selectedApprover1Ids.size} selected`;
+  if (b2) b2.textContent = `${_selectedApprover2Ids.size} selected`;
+}
+
+function toggleDeptApproverCheckbox(stage, uid, checked) {
+  const cleanId = String(uid || '').trim();
+  if (!cleanId) return;
+  const setRef = stage === 2 ? _selectedApprover2Ids : _selectedApprover1Ids;
+  if (checked) setRef.add(cleanId);
+  else setRef.delete(cleanId);
+  _updateDeptApproverCountBadges();
+}
+
+function renderDeptApproverChecklist(stage) {
+  const container = document.getElementById(stage === 2 ? 'deptApprover2Checklist' : 'deptApprover1Checklist');
+  if (!container) return;
+  const q = String(document.getElementById(stage === 2 ? 'deptApprover2Search' : 'deptApprover1Search')?.value || '')
+    .trim()
+    .toLowerCase();
+  const setRef = stage === 2 ? _selectedApprover2Ids : _selectedApprover1Ids;
+
+  const list = [...(_cachedDeptEmployees || [])].filter((e) => {
+    if (!q) return true;
+    return (
+      String(e.name || '').toLowerCase().includes(q) ||
+      String(e.user_id || e.userId || '').toLowerCase().includes(q) ||
+      String(e.department || '').toLowerCase().includes(q)
+    );
+  });
+
+  // Sort currently selected members to top
+  list.sort((a, b) => {
+    const aSel = setRef.has(String(a.user_id || a.userId)) ? -1 : 0;
+    const bSel = setRef.has(String(b.user_id || b.userId)) ? -1 : 0;
+    if (aSel !== bSel) return aSel - bSel;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+
+  if (list.length === 0) {
+    container.innerHTML = `<div class="text-muted" style="font-size:0.75rem;padding:4px;">No matching employees.</div>`;
+    _updateDeptApproverCountBadges();
+    return;
+  }
+
+  const accentBg = stage === 2 ? '#eff6ff' : '#ecfdf5';
+  const accentBorder = stage === 2 ? '#93c5fd' : '#6ee7b7';
+  container.innerHTML = list
+    .map((e) => {
+      const uid = String(e.user_id || e.userId || '').trim();
+      const isChecked = setRef.has(uid);
+      return `
+        <label style="display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:5px;cursor:pointer;font-size:0.76rem;background:${isChecked ? accentBg : '#fff'};border:1px solid ${isChecked ? accentBorder : '#f1f5f9'};margin:0;">
+          <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleDeptApproverCheckbox(${stage}, '${escapeHtml(uid).replace(/'/g, "\\'")}', this.checked)">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <strong>${escapeHtml(e.name || 'Employee #' + uid)}</strong>
+            <span style="color:#64748b;font-size:0.7rem;">(#${escapeHtml(uid)} • ${escapeHtml(e.department || 'General')})</span>
+          </span>
+        </label>
+      `;
+    })
+    .join('');
+  _updateDeptApproverCountBadges();
+}
+
+function filterDeptApproverChecklist(stage) {
+  renderDeptApproverChecklist(stage);
+}
+
+function resetDepartmentForm() {
+  const idEl = document.getElementById('deptEditId');
+  const nameEl = document.getElementById('deptNameInput');
+  const codeEl = document.getElementById('deptCodeInput');
+  const s1Search = document.getElementById('deptApprover1Search');
+  const s2Search = document.getElementById('deptApprover2Search');
+  const titleEl = document.getElementById('deptFormTitle');
+  if (idEl) idEl.value = '';
+  if (nameEl) nameEl.value = '';
+  if (codeEl) codeEl.value = '';
+  if (s1Search) s1Search.value = '';
+  if (s2Search) s2Search.value = '';
+  _selectedApprover1Ids = new Set();
+  _selectedApprover2Ids = new Set();
+  renderDeptApproverChecklist(1);
+  renderDeptApproverChecklist(2);
+  if (titleEl) titleEl.textContent = '➕ Add New Department';
+}
+
+async function loadDepartmentsList() {
+  const tbody = document.getElementById('departmentsTableBody');
+  const targetSelect = document.getElementById('assignDeptTargetSelect');
+  try {
+    const res = await fetch('/api/departments', { headers: _getDeptAuthHeaders() });
+    const data = await res.json();
+    _cachedDepartments = (data && data.success && Array.isArray(data.departments)) ? data.departments : [];
+
+    if (targetSelect) {
+      const prev = targetSelect.value;
+      targetSelect.innerHTML = '<option value="">-- Select Target Department --</option>' +
+        _cachedDepartments.map(d => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)} (${d.employee_count || 0} staff)</option>`).join('');
+      if (prev) targetSelect.value = prev;
+    }
+
+    if (!tbody) return;
+    if (_cachedDepartments.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">No departments yet. Add one above.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = _cachedDepartments.map(d => `
+      <tr>
+        <td><strong>${escapeHtml(d.name)}</strong> ${d.code ? `<span class="badge" style="background:#e2e8f0;color:#334155;font-size:0.7rem;">${escapeHtml(d.code)}</span>` : ''}</td>
+        <td>${d.employee_count || 0}</td>
+        <td>${d.approver_1_name ? `<span style="color:#059669;font-weight:600;">${escapeHtml(d.approver_1_name)}</span>` : '<span class="text-muted">—</span>'}</td>
+        <td>${d.approver_2_name ? `<span style="color:#2563eb;font-weight:600;">${escapeHtml(d.approver_2_name)}</span>` : '<span class="text-muted">—</span>'}</td>
+        <td style="text-align:right;white-space:nowrap;">
+          <button type="button" class="btn btn-sm btn-outline" onclick="editDepartmentRow(${d.id})" style="padding:2px 7px;font-size:0.74rem;">✏️ Edit</button>
+          <button type="button" class="btn btn-sm btn-outline" onclick="deleteDepartmentRow(${d.id}, '${escapeHtml(d.name).replace(/'/g, "\\'")}')" style="padding:2px 7px;font-size:0.74rem;color:#dc2626;">🗑️</button>
+        </td>
+      </tr>
+    `).join('');
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger py-3">Error: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function loadEmployeesForDepartmentAssign() {
+  try {
+    const res = await fetch('/api/employees', { headers: _getDeptAuthHeaders() });
+    const data = await res.json();
+    _cachedDeptEmployees = Array.isArray(data) ? data : (data.employees || []);
+
+    renderDeptApproverChecklist(1);
+    renderDeptApproverChecklist(2);
+    renderAssignDeptEmployeesList();
+  } catch (err) {
+    console.warn('[DEPT] Failed loading employees:', err.message);
+  }
+}
+
+function renderAssignDeptEmployeesList() {
+  const container = document.getElementById('assignDeptEmployeesList');
+  if (!container) return;
+  const q = String(document.getElementById('assignDeptEmpSearch')?.value || '').trim().toLowerCase();
+  const filtered = _cachedDeptEmployees.filter(e => {
+    if (!q) return true;
+    return String(e.name || '').toLowerCase().includes(q) ||
+           String(e.user_id || '').toLowerCase().includes(q) ||
+           String(e.department || '').toLowerCase().includes(q);
+  });
+  if (filtered.length === 0) {
+    container.innerHTML = '<div class="text-muted" style="font-size:0.8rem;">No matching employees.</div>';
+    return;
+  }
+  container.innerHTML = filtered.map(e => {
+    const uid = escapeHtml(e.user_id || e.userId);
+    return `
+      <label style="display:flex;align-items:center;gap:6px;padding:4px 6px;border:1px solid #f1f5f9;border-radius:6px;cursor:pointer;font-size:0.78rem;">
+        <input type="checkbox" class="assign-dept-emp-cb" value="${uid}">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${escapeHtml(e.name || uid)}</strong> <span style="color:#64748b;">(${escapeHtml(e.department || 'General')})</span></span>
+      </label>
+    `;
+  }).join('');
+}
+
+function editDepartmentRow(id) {
+  const dept = _cachedDepartments.find(d => Number(d.id) === Number(id));
+  if (!dept) return;
+  document.getElementById('deptEditId').value = dept.id;
+  document.getElementById('deptNameInput').value = dept.name || '';
+  document.getElementById('deptCodeInput').value = dept.code || '';
+  _selectedApprover1Ids = new Set(_parseApproverIdList(dept.approver_1_ids || dept.approver_1_id));
+  _selectedApprover2Ids = new Set(_parseApproverIdList(dept.approver_2_ids || dept.approver_2_id));
+  renderDeptApproverChecklist(1);
+  renderDeptApproverChecklist(2);
+  document.getElementById('deptFormTitle').textContent = `✏️ Edit Department: ${dept.name}`;
+}
+
+async function saveDepartmentForm() {
+  const id = document.getElementById('deptEditId')?.value || null;
+  const name = String(document.getElementById('deptNameInput')?.value || '').trim();
+  const code = String(document.getElementById('deptCodeInput')?.value || '').trim();
+  if (!name) {
+    alert('Please enter a Department Name.');
+    return;
+  }
+  const empNameMap = new Map(
+    (_cachedDeptEmployees || []).map((e) => [String(e.user_id || e.userId), String(e.name || `Employee #${e.user_id}`).trim()])
+  );
+  const approver1Ids = Array.from(_selectedApprover1Ids);
+  const approver1Names = approver1Ids.map((uid) => empNameMap.get(uid) || `Employee #${uid}`);
+  const approver2Ids = Array.from(_selectedApprover2Ids);
+  const approver2Names = approver2Ids.map((uid) => empNameMap.get(uid) || `Employee #${uid}`);
+
+  try {
+    const res = await fetch('/api/departments', {
+      method: 'POST',
+      headers: _getDeptAuthHeaders(),
+      body: JSON.stringify({
+        id,
+        name,
+        code,
+        approver1Ids,
+        approver1Names,
+        approver1Id: approver1Ids.join(',') || null,
+        approver1Name: approver1Names.join(', ') || null,
+        approver2Ids,
+        approver2Names,
+        approver2Id: approver2Ids.join(',') || null,
+        approver2Name: approver2Names.join(', ') || null,
+      })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to save department');
+    resetDepartmentForm();
+    await loadDepartmentsList();
+    if (typeof loadDepartmentsDirectoryView === 'function') loadDepartmentsDirectoryView();
+    if (window.RBAC && window.RBAC.refreshApproverContext) window.RBAC.refreshApproverContext();
+  } catch (err) {
+    alert('Error saving department: ' + err.message);
+  }
+}
+
+async function deleteDepartmentRow(id, name) {
+  if (!confirm(`Delete department "${name}"? Employees in this department will be moved to "General".`)) return;
+  try {
+    const res = await fetch(`/api/departments/${id}`, {
+      method: 'DELETE',
+      headers: _getDeptAuthHeaders()
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to delete department');
+    await Promise.all([loadDepartmentsList(), loadEmployeesForDepartmentAssign()]);
+    if (typeof loadDepartmentsDirectoryView === 'function') loadDepartmentsDirectoryView();
+  } catch (err) {
+    alert('Error deleting department: ' + err.message);
+  }
+}
+
+async function assignSelectedEmployeesToDepartment() {
+  const departmentName = String(document.getElementById('assignDeptTargetSelect')?.value || '').trim();
+  if (!departmentName) {
+    alert('Please select a Target Department first.');
+    return;
+  }
+  const checked = Array.from(document.querySelectorAll('.assign-dept-emp-cb:checked')).map(cb => cb.value);
+  if (checked.length === 0) {
+    alert('Please select at least one employee.');
+    return;
+  }
+  try {
+    const res = await fetch('/api/departments/assign-employees', {
+      method: 'POST',
+      headers: _getDeptAuthHeaders(),
+      body: JSON.stringify({ departmentName, userIds: checked })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to assign employees');
+    alert(`Assigned ${data.updatedCount} employee(s) to "${departmentName}".`);
+    await Promise.all([loadDepartmentsList(), loadEmployeesForDepartmentAssign()]);
+    if (typeof loadDepartmentsDirectoryView === 'function') loadDepartmentsDirectoryView();
+  } catch (err) {
+    alert('Error assigning employees: ' + err.message);
+  }
+}
+
+// First-Class Departments, Members & 2-Stage Approvers Directory View
+async function loadDepartmentsDirectoryView() {
+  const grid = document.getElementById('departmentsDirectoryGrid');
+  if (!grid) return;
+  grid.innerHTML = `<div class="card" style="padding: 28px; text-align: center; color: #64748b; grid-column: 1 / -1;">Loading departments, members &amp; 2-stage approvers...</div>`;
+  try {
+    const res = await fetch('/api/departments?includeMembers=true', { headers: _getDeptAuthHeaders() });
+    const data = await res.json();
+    cachedDepartmentsDirectory = (data && data.success && Array.isArray(data.departments)) ? data.departments : [];
+    renderDepartmentsDirectoryGrid();
+  } catch (err) {
+    grid.innerHTML = `<div class="card" style="padding: 24px; text-align: center; color: #dc2626; grid-column: 1 / -1;">Failed to load departments: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderDepartmentsDirectoryGrid() {
+  const grid = document.getElementById('departmentsDirectoryGrid');
+  if (!grid) return;
+
+  const q = String(document.getElementById('deptDirectorySearchInput')?.value || '').trim().toLowerCase();
+  const ctx = _resolveLeaveViewerContext();
+
+  let depts = [...(cachedDepartmentsDirectory || [])];
+  // Pin logged-in user's own department first
+  depts.sort((a, b) => {
+    const aMine = String(a.name || '').toLowerCase() === ctx.myDept.toLowerCase() ? -1 : 0;
+    const bMine = String(b.name || '').toLowerCase() === ctx.myDept.toLowerCase() ? -1 : 0;
+    if (aMine !== bMine) return aMine - bMine;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+
+  if (q) {
+    depts = depts.filter(d => {
+      const inDept = String(d.name || '').toLowerCase().includes(q) ||
+                     String(d.code || '').toLowerCase().includes(q) ||
+                     String(d.approver_1_name || '').toLowerCase().includes(q) ||
+                     String(d.approver_2_name || '').toLowerCase().includes(q);
+      const inMembers = (d.members || []).some(m =>
+        String(m.name || '').toLowerCase().includes(q) ||
+        String(m.user_id || '').toLowerCase().includes(q)
+      );
+      return inDept || inMembers;
+    });
+  }
+
+  if (depts.length === 0) {
+    grid.innerHTML = `<div class="card" style="padding: 32px; text-align: center; color: #64748b; grid-column: 1 / -1;">No matching departments found.</div>`;
+    return;
+  }
+
+  grid.innerHTML = depts.map(d => {
+    const isMyDept = String(d.name || '').toLowerCase() === ctx.myDept.toLowerCase();
+    const accent = d.color || '#4f46e5';
+    const members = Array.isArray(d.members) ? d.members : [];
+    const a1IdSet = new Set(_parseApproverIdList(d.approver_1_ids || d.approver_1_id));
+    const a2IdSet = new Set(_parseApproverIdList(d.approver_2_ids || d.approver_2_id));
+    const a1NamesArr = Array.isArray(d.approver_1_names) && d.approver_1_names.length
+      ? d.approver_1_names
+      : String(d.approver_1_name || '').split(',').map(s => s.trim()).filter(Boolean);
+    const a2NamesArr = Array.isArray(d.approver_2_names) && d.approver_2_names.length
+      ? d.approver_2_names
+      : String(d.approver_2_name || '').split(',').map(s => s.trim()).filter(Boolean);
+
+    const membersHtml = members.length === 0
+      ? `<div style="font-size: 0.78rem; color: #94a3b8; font-style: italic; padding: 6px 0;">No members assigned to this department yet.</div>`
+      : members.map(m => {
+          const initials = String(m.name || 'U').trim().slice(0, 2).toUpperCase();
+          const isA1 = a1IdSet.has(String(m.user_id));
+          const isA2 = a2IdSet.has(String(m.user_id));
+          return `
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; background: #f8fafc; border: 1px solid #f1f5f9;">
+              <div style="display: flex; align-items: center; gap: 7px; min-width: 0;">
+                <div style="width: 24px; height: 24px; border-radius: 50%; background: #e2e8f0; color: #334155; font-size: 0.68rem; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">${escapeHtml(initials)}</div>
+                <div style="min-width: 0;">
+                  <div style="font-size: 0.79rem; font-weight: 600; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(m.name || 'Employee #' + m.user_id)}</div>
+                  <div style="font-size: 0.68rem; color: #64748b;">#${escapeHtml(String(m.user_id))} ${m.role ? '• ' + escapeHtml(m.role) : ''}</div>
+                </div>
+              </div>
+              <div style="display: flex; gap: 3px; flex-shrink: 0;">
+                ${isA1 ? `<span class="badge" style="background: #dcfce7; color: #15803d; font-size: 0.65rem;">S1</span>` : ''}
+                ${isA2 ? `<span class="badge" style="background: #dbeafe; color: #1d4ed8; font-size: 0.65rem;">S2</span>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    const renderApproverPills = (namesArr, idsArr, badgeBg, badgeColor, emptyLabel) => {
+      if (!namesArr || namesArr.length === 0) {
+        return `<div style="font-size: 0.78rem; font-weight: 600; color: #94a3b8; margin-top: 4px;">${escapeHtml(emptyLabel)}</div>`;
+      }
+      return `<div style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px;">` +
+        namesArr.map((nm, idx) => {
+          const uid = idsArr[idx] ? ` (#${idsArr[idx]})` : '';
+          return `<span class="badge" style="background: ${badgeBg}; color: ${badgeColor}; font-size: 0.72rem; font-weight: 700; padding: 3px 7px; border-radius: 5px;">${escapeHtml(nm)}${escapeHtml(uid)}</span>`;
+        }).join('') +
+        `</div>`;
+    };
+
+    return `
+      <div class="card" style="border: 1px solid ${isMyDept ? '#818cf8' : '#e2e8f0'}; border-top: 4px solid ${escapeHtml(accent)}; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 2px 8px rgba(15,23,42,0.04);">
+        <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;">
+          <div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <h4 style="margin: 0; font-size: 1rem; font-weight: 800; color: #0f172a;">${escapeHtml(d.name)}</h4>
+              ${d.code ? `<span class="badge" style="background: #f1f5f9; color: #475569; font-family: monospace; font-size: 0.7rem;">${escapeHtml(d.code)}</span>` : ''}
+              ${isMyDept ? `<span class="badge" style="background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; font-size: 0.68rem; font-weight: 700;">⭐ My Department</span>` : ''}
+            </div>
+            <div style="font-size: 0.76rem; color: #64748b; margin-top: 2px;">${members.length} Department Member${members.length === 1 ? '' : 's'}</div>
+          </div>
+          ${(window.RBAC ? window.RBAC.canManage('departments') : ctx.isSystemAdmin) ? `
+            <button type="button" class="btn btn-sm btn-outline" onclick="openManageDepartmentsForDept(${d.id})" style="padding: 3px 9px; font-size: 0.74rem; font-weight: 600;">
+              ✏️ Edit
+            </button>
+          ` : ''}
+        </div>
+
+        <!-- 2-Stage Leave Approvers Chain -->
+        <div style="background: linear-gradient(135deg, #f8fafc, #f1f5f9); border: 1px solid #e2e8f0; border-radius: 9px; padding: 10px;">
+          <div style="font-size: 0.7rem; font-weight: 800; color: #475569; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 7px;">
+            🛡️ 2-Stage Leave Approval Persons
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+            <div style="background: #fff; border: 1px solid ${a1IdSet.size ? '#a7f3d0' : '#e2e8f0'}; border-radius: 7px; padding: 7px 9px;">
+              <div style="font-size: 0.68rem; font-weight: 700; color: #059669;">1️⃣ STAGE 1 APPROVER${a1IdSet.size > 1 ? 'S (' + a1IdSet.size + ')' : ''}</div>
+              ${renderApproverPills(a1NamesArr, Array.from(a1IdSet), '#dcfce7', '#15803d', 'Not Assigned (Admin/Manager Fallback)')}
+            </div>
+            <div style="background: #fff; border: 1px solid ${a2IdSet.size ? '#93c5fd' : '#e2e8f0'}; border-radius: 7px; padding: 7px 9px;">
+              <div style="font-size: 0.68rem; font-weight: 700; color: #2563eb;">2️⃣ STAGE 2 CONFIRMER${a2IdSet.size > 1 ? 'S (' + a2IdSet.size + ')' : ''}</div>
+              ${renderApproverPills(a2NamesArr, Array.from(a2IdSet), '#dbeafe', '#1d4ed8', 'Not Assigned (Single-Stage)')}
+            </div>
+          </div>
+        </div>
+
+        <!-- Department Members Roster -->
+        <div>
+          <div style="font-size: 0.74rem; font-weight: 700; color: #334155; margin-bottom: 6px;">👥 Department Members (${members.length})</div>
+          <div style="max-height: 175px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px;">
+            ${membersHtml}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openManageDepartmentsForDept(deptId) {
+  await openManageDepartmentsModal();
+  setTimeout(() => editDepartmentRow(deptId), 150);
+}
+
+// Open Full 2-Stage Approval Process Timeline Detail Modal
+function openLeaveProcessDetailModal(requestId) {
+  const modal = document.getElementById('leaveProcessDetailModal');
+  const body = document.getElementById('leaveProcessDetailBody');
+  if (!modal || !body) return;
+
+  const r = (leaveRequestsCache || []).find(item => Number(item.id) === Number(requestId));
+  if (!r) return;
+
+  const st = String(r.status || 'PENDING').toUpperCase();
+  const s1Assigned = r.dept_approver_1_name || 'Department Stage 1 Approver';
+  const s2Assigned = r.dept_approver_2_name || (r.dept_approver_2_id ? `Employee #${r.dept_approver_2_id}` : 'Single-Stage / System Admin');
+  const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION');
+
+  const s1Complete = Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED';
+  const s1Rejected = st === 'REJECTED' && !r.approved_by;
+  const s2Complete = st === 'APPROVED';
+  const s2Rejected = st === 'REJECTED' && Boolean(r.approved_by);
+
+  body.innerHTML = `
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-bottom: 16px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <div>
+          <div style="font-weight: 800; font-size: 0.98rem; color: #0f172a;">${escapeHtml(r.employee_name || 'Employee #' + r.user_id)}</div>
+          <div style="font-size: 0.78rem; color: #64748b;">🏢 Department: <strong>${escapeHtml(r.employee_department || 'General')}</strong> • Request #${r.id}</div>
+        </div>
+        <span class="badge" style="background: #e0e7ff; color: #3730a3; font-weight: 700; padding: 4px 10px; border-radius: 6px;">
+          ${escapeHtml(r.leave_type_name || r.leave_type_code || 'Leave')} • ${r.days_requested}d
+        </span>
+      </div>
+      <div style="font-size: 0.82rem; color: #334155; margin-top: 8px;">
+        📅 <strong>${escapeHtml(r.start_date)}</strong> to <strong>${escapeHtml(r.end_date)}</strong> (${escapeHtml(r.day_type || 'FULL_DAY')})
+      </div>
+      ${r.reason ? `<div style="font-size: 0.8rem; color: #475569; margin-top: 6px; font-style: italic;">"${escapeHtml(r.reason)}"</div>` : ''}
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 12px;">
+      <!-- Step 0: Submitted -->
+      <div style="display: flex; gap: 12px; align-items: flex-start;">
+        <div style="width: 28px; height: 28px; border-radius: 50%; background: #dcfce7; color: #15803d; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0;">✓</div>
+        <div style="flex: 1; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px;">
+          <div style="font-weight: 700; font-size: 0.84rem; color: #0f172a;">Request Submitted</div>
+          <div style="font-size: 0.75rem; color: #64748b;">Submitted by ${escapeHtml(r.employee_name || 'Employee #' + r.user_id)} ${r.created_at ? 'on ' + escapeHtml(r.created_at) : ''}</div>
+        </div>
+      </div>
+
+      <!-- Step 1: Stage 1 Approval -->
+      <div style="display: flex; gap: 12px; align-items: flex-start;">
+        <div style="width: 28px; height: 28px; border-radius: 50%; background: ${s1Complete ? '#dcfce7' : s1Rejected ? '#fee2e2' : '#fef3c7'}; color: ${s1Complete ? '#15803d' : s1Rejected ? '#b91c1c' : '#b45309'}; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0;">
+          ${s1Complete ? '✓' : s1Rejected ? '✕' : '1'}
+        </div>
+        <div style="flex: 1; background: #fff; border: 1px solid ${s1Complete ? '#86efac' : s1Rejected ? '#fca5a5' : '#fde68a'}; border-radius: 8px; padding: 10px 12px;">
+          <div style="font-weight: 700; font-size: 0.84rem; color: #0f172a;">Stage 1: Department Approval</div>
+          <div style="font-size: 0.77rem; color: #475569; margin-top: 2px;">
+            Assigned Approver: <strong>${escapeHtml(s1Assigned)}</strong>
+          </div>
+          <div style="font-size: 0.76rem; color: ${s1Complete ? '#047857' : s1Rejected ? '#b91c1c' : '#b45309'}; font-weight: 600; margin-top: 4px;">
+            ${s1Complete
+              ? `✅ Approved by ${escapeHtml(r.approved_by || r.action_by || s1Assigned)} ${r.approved_at ? '(' + escapeHtml(r.approved_at) + ')' : ''}`
+              : s1Rejected
+              ? `❌ Rejected by ${escapeHtml(r.action_by || s1Assigned)}`
+              : '⏳ Waiting for Stage 1 Approval'}
+          </div>
+          ${r.approval_remarks ? `<div style="font-size: 0.75rem; color: #475569; margin-top: 4px; background: #f8fafc; padding: 5px 8px; border-radius: 5px;">💬 "${escapeHtml(r.approval_remarks)}"</div>` : ''}
+        </div>
+      </div>
+
+      <!-- Step 2: Stage 2 Confirmation -->
+      ${hasStage2 ? `
+      <div style="display: flex; gap: 12px; align-items: flex-start;">
+        <div style="width: 28px; height: 28px; border-radius: 50%; background: ${s2Complete ? '#dcfce7' : s2Rejected ? '#fee2e2' : st === 'AWAITING_CONFIRMATION' ? '#dbeafe' : '#f1f5f9'}; color: ${s2Complete ? '#15803d' : s2Rejected ? '#b91c1c' : st === 'AWAITING_CONFIRMATION' ? '#1d4ed8' : '#64748b'}; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0;">
+          ${s2Complete ? '✓' : s2Rejected ? '✕' : '2'}
+        </div>
+        <div style="flex: 1; background: #fff; border: 1px solid ${s2Complete ? '#86efac' : s2Rejected ? '#fca5a5' : st === 'AWAITING_CONFIRMATION' ? '#93c5fd' : '#e2e8f0'}; border-radius: 8px; padding: 10px 12px;">
+          <div style="font-weight: 700; font-size: 0.84rem; color: #0f172a;">Stage 2: Final Confirmation &amp; Balance Deduction</div>
+          <div style="font-size: 0.77rem; color: #475569; margin-top: 2px;">
+            Assigned Confirmer: <strong>${escapeHtml(s2Assigned)}</strong>
+          </div>
+          <div style="font-size: 0.76rem; color: ${s2Complete ? '#047857' : s2Rejected ? '#b91c1c' : st === 'AWAITING_CONFIRMATION' ? '#1d4ed8' : '#64748b'}; font-weight: 600; margin-top: 4px;">
+            ${s2Complete
+              ? `✔️ Confirmed by ${escapeHtml(r.confirmed_by || r.action_by || s2Assigned)} ${r.confirmed_at ? '(' + escapeHtml(r.confirmed_at) + ')' : ''}`
+              : s2Rejected
+              ? `❌ Rejected at Stage 2 by ${escapeHtml(r.action_by || s2Assigned)}`
+              : st === 'AWAITING_CONFIRMATION'
+              ? '🔷 Ready — Waiting for Stage 2 Confirmation'
+              : '⏸️ Pending Stage 1 completion'}
+          </div>
+          ${(r.confirmation_remarks || (s2Complete && r.action_remarks)) ? `<div style="font-size: 0.75rem; color: #475569; margin-top: 4px; background: #f8fafc; padding: 5px 8px; border-radius: 5px;">💬 "${escapeHtml(r.confirmation_remarks || r.action_remarks)}"</div>` : ''}
+        </div>
+      </div>` : ''}
+    </div>
+  `;
+
+  if (typeof modal.showModal === 'function') {
+    modal.showModal();
+  } else {
+    modal.setAttribute('open', 'true');
+  }
+}
+
+const EMPLOYEE_STANDARD_ROLES = [
+  'Staff',
+  'Department Approver',
+  'Manager',
+  'Admin',
+  'Supervisor',
+  'Administrative Officer',
+  'Development Officer',
+  'Management Assistant',
+  'Field Officer',
+  'Accountant',
+  'IT Officer',
+  'Office Aide',
+  'Driver',
+  'Security Officer'
+];
+
+function _populateEmployeeDeptAndRoleDropdowns(selectedDept = 'General', selectedRole = 'Staff') {
+  const deptEl = document.getElementById('modalDept');
+  const roleEl = document.getElementById('modalRole');
+  const cleanDept = String(selectedDept || 'General').trim() || 'General';
+  const cleanRole = String(selectedRole || 'Staff').trim() || 'Staff';
+
+  const renderDeptOptions = (extraDepts = []) => {
+    if (!deptEl) return;
+    const deptMap = new Map();
+    deptMap.set('general', 'General');
+    const addDept = (name) => {
+      const n = String(name || '').trim();
+      if (n && n !== '-') deptMap.set(n.toLowerCase(), n);
+    };
+    (typeof _cachedDepartments !== 'undefined' ? _cachedDepartments : []).forEach(d => addDept(d?.name));
+    (typeof cachedDepartmentsDirectory !== 'undefined' ? cachedDepartmentsDirectory : []).forEach(d => addDept(d?.name));
+    (state.employees || []).forEach(e => addDept(e?.department));
+    extraDepts.forEach(d => addDept(d?.name || d));
+    addDept(cleanDept);
+
+    const sortedDepts = Array.from(deptMap.values()).sort((a, b) => {
+      if (a.toLowerCase() === 'general') return -1;
+      if (b.toLowerCase() === 'general') return 1;
+      return a.localeCompare(b);
+    });
+
+    const curVal = deptEl.value && deptMap.has(deptEl.value.toLowerCase())
+      ? deptMap.get(deptEl.value.toLowerCase())
+      : (deptMap.get(cleanDept.toLowerCase()) || cleanDept);
+    deptEl.innerHTML = sortedDepts
+      .map(d => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`)
+      .join('');
+    deptEl.value = deptMap.get(cleanDept.toLowerCase()) || curVal;
+  };
+
+  renderDeptOptions();
+
+  // Refresh departments from backend in background if cache is empty
+  if (deptEl && (!Array.isArray(cachedDepartmentsDirectory) || cachedDepartmentsDirectory.length === 0)) {
+    fetch('/api/departments', { headers: typeof _getDeptAuthHeaders === 'function' ? _getDeptAuthHeaders() : {} })
+      .then(r => r.json())
+      .then(data => {
+        if (data && data.success && Array.isArray(data.departments)) {
+          const activeChoice = deptEl.value || cleanDept;
+          const deptMap = new Map();
+          deptMap.set('general', 'General');
+          data.departments.forEach(d => {
+            const n = String(d?.name || '').trim();
+            if (n) deptMap.set(n.toLowerCase(), n);
+          });
+          (state.employees || []).forEach(e => {
+            const n = String(e?.department || '').trim();
+            if (n && n !== '-') deptMap.set(n.toLowerCase(), n);
+          });
+          if (activeChoice) deptMap.set(activeChoice.toLowerCase(), activeChoice);
+          const sorted = Array.from(deptMap.values()).sort((a, b) => {
+            if (a.toLowerCase() === 'general') return -1;
+            if (b.toLowerCase() === 'general') return 1;
+            return a.localeCompare(b);
+          });
+          deptEl.innerHTML = sorted.map(d => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join('');
+          deptEl.value = deptMap.get(activeChoice.toLowerCase()) || activeChoice;
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (roleEl) {
+    const roleMap = new Map();
+    EMPLOYEE_STANDARD_ROLES.forEach(r => roleMap.set(r.toLowerCase(), r));
+    (state.employees || []).forEach(e => {
+      const r = String(e?.role || '').trim();
+      if (r && r !== '-') {
+        if (!roleMap.has(r.toLowerCase())) roleMap.set(r.toLowerCase(), r);
+      }
+    });
+    if (cleanRole && !roleMap.has(cleanRole.toLowerCase())) {
+      roleMap.set(cleanRole.toLowerCase(), cleanRole);
+    }
+    const rolesList = Array.from(roleMap.values());
+    roleEl.innerHTML = rolesList
+      .map(r => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`)
+      .join('');
+    roleEl.value = roleMap.get(cleanRole.toLowerCase()) || cleanRole;
+  }
+}
+
+window.openManageDepartmentsModal = openManageDepartmentsModal;
+window.openManageDepartmentsForDept = openManageDepartmentsForDept;
+window.loadDepartmentsDirectoryView = loadDepartmentsDirectoryView;
+window.renderDepartmentsDirectoryGrid = renderDepartmentsDirectoryGrid;
+window.openLeaveProcessDetailModal = openLeaveProcessDetailModal;
+window.setLeaveRequestScope = setLeaveRequestScope;
+window.switchLeaveSubtab = switchLeaveSubtab;
+window.toggleDeptApproverCheckbox = toggleDeptApproverCheckbox;
+window.filterDeptApproverChecklist = filterDeptApproverChecklist;
+window.resetDepartmentForm = resetDepartmentForm;
+window.saveDepartmentForm = saveDepartmentForm;
+window.editDepartmentRow = editDepartmentRow;
+window.deleteDepartmentRow = deleteDepartmentRow;
+window.renderAssignDeptEmployeesList = renderAssignDeptEmployeesList;
+window.assignSelectedEmployeesToDepartment = assignSelectedEmployeesToDepartment;
 
 // Hook into app initialization
 if (document.readyState === 'loading') {

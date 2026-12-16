@@ -2807,7 +2807,7 @@ class FirebaseService {
     let sql = `
       SELECT user_id, leave_type_id, SUM(COALESCE(days_requested, 0)) as pending_days
       FROM leave_requests
-      WHERE UPPER(status) = 'PENDING'
+      WHERE UPPER(status) IN ('PENDING', 'AWAITING_CONFIRMATION')
         AND (start_date IS NULL OR start_date = '' OR substr(start_date, 1, 4) = ?)
     `;
     if (orgId) {
@@ -3290,11 +3290,278 @@ class FirebaseService {
         action_at: actionAt,
         actionRemarks,
         action_remarks: actionRemarks,
+        approvedBy: request.approved_by || request.approvedBy || '',
+        approvedById: request.approved_by_id || request.approvedById || '',
+        approvedAt: request.approved_at || request.approvedAt || '',
+        approvalRemarks: request.approval_remarks || request.approvalRemarks || '',
+        confirmedBy: request.confirmed_by || request.confirmedBy || '',
+        confirmedById: request.confirmed_by_id || request.confirmedById || '',
+        confirmedAt: request.confirmed_at || request.confirmedAt || '',
+        confirmationRemarks: request.confirmation_remarks || request.confirmationRemarks || '',
+        deptApprover1Id: request.dept_approver_1_id || request.deptApprover1Id || '',
+        deptApprover1Name: request.dept_approver_1_name || request.deptApprover1Name || '',
+        deptApprover2Id: request.dept_approver_2_id || request.deptApprover2Id || '',
+        deptApprover2Name: request.dept_approver_2_name || request.deptApprover2Name || '',
         organizationId: targetOrg,
         org_id: targetOrg,
         updatedAt: nowIso
       }
     };
+  }
+
+  async saveRbacPolicyToCloud(policy, orgId) {
+    await this.init();
+    if (!this.firestore || !policy) return { success: false, error: 'Firestore not initialized' };
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    try {
+      await this.firestore.doc(`organizations/${targetOrg}/settings/rbac_policy`).set(
+        {
+          orgId: targetOrg,
+          version: policy.version || 1,
+          matrix: policy.matrix || {},
+          updatedAt: policy.updatedAt || new Date().toISOString(),
+          updatedBy: policy.updatedBy || 'Administrator',
+        },
+        { merge: true }
+      );
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async fetchRbacPolicyFromCloud(orgId) {
+    await this.init();
+    if (!this.firestore) return null;
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    try {
+      const snap = await this.firestore.doc(`organizations/${targetOrg}/settings/rbac_policy`).get();
+      return snap.exists ? snap.data() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async syncAllDepartmentsToCloud(orgId) {
+    await this.init();
+    if (!this.firestore) return { success: false, error: 'Firestore not initialized' };
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    try {
+      const { getDepartments, parseApproverIds, parseApproverNames } = require('./db');
+      const allDepts = await getDepartments(targetOrg, { includeMembers: false });
+      const normalizedList = (allDepts || []).map((d) => ({
+        id: d.id,
+        name: d.name,
+        code: d.code || '',
+        description: d.description || '',
+        color: d.color || '#2563eb',
+        approver1Id: d.approver_1_id ? String(d.approver_1_id) : '',
+        approver1Name: d.approver_1_name || '',
+        approver1Ids: parseApproverIds(d.approver_1_ids || d.approver_1_id),
+        approver1Names: parseApproverNames(d.approver_1_names || d.approver_1_name),
+        approver2Id: d.approver_2_id ? String(d.approver_2_id) : '',
+        approver2Name: d.approver_2_name || '',
+        approver2Ids: parseApproverIds(d.approver_2_ids || d.approver_2_id),
+        approver2Names: parseApproverNames(d.approver_2_names || d.approver_2_name),
+        employeeCount: Number(d.employee_count || 0),
+        orgId: targetOrg,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      const batch = this.firestore.batch();
+      for (const item of normalizedList) {
+        const docId = `dept_${item.id || String(item.name).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+        batch.set(this.firestore.doc(`organizations/${targetOrg}/departments/${docId}`), item, { merge: true });
+      }
+      const dirPayload = {
+        orgId: targetOrg,
+        departments: normalizedList,
+        updatedAt: new Date().toISOString(),
+      };
+      // Mirror full directory to settings/departments_directory, mobile_app_users/_departments_directory, and root org doc
+      batch.set(
+        this.firestore.doc(`organizations/${targetOrg}/settings/departments_directory`),
+        dirPayload,
+        { merge: true }
+      );
+      batch.set(
+        this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/_departments_directory`),
+        dirPayload,
+        { merge: true }
+      );
+      batch.set(
+        this.firestore.doc(`organizations/${targetOrg}`),
+        { departmentsDirectory: normalizedList, updatedAt: dirPayload.updatedAt },
+        { merge: true }
+      );
+      await batch.commit();
+      return { success: true, count: normalizedList.length };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async twoWaySyncDepartments(orgId) {
+    await this.init();
+    if (!this.firestore) return { success: false, downloaded: 0, uploaded: 0 };
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const { getDepartments, saveDepartment } = require('./db');
+    let downloaded = 0;
+    try {
+      // 1. Pull any departments created from Mobile App (_departments_directory or settings/departments_directory)
+      let cloudDepts = [];
+      const mobDirSnap = await this.firestore
+        .doc(`organizations/${targetOrg}/mobile_app_users/_departments_directory`)
+        .get()
+        .catch(() => null);
+      if (mobDirSnap && mobDirSnap.exists && Array.isArray(mobDirSnap.data()?.departments)) {
+        cloudDepts = mobDirSnap.data().departments;
+      } else {
+        const setDirSnap = await this.firestore
+          .doc(`organizations/${targetOrg}/settings/departments_directory`)
+          .get()
+          .catch(() => null);
+        if (setDirSnap && setDirSnap.exists && Array.isArray(setDirSnap.data()?.departments)) {
+          cloudDepts = setDirSnap.data().departments;
+        }
+      }
+
+      const localDepts = await getDepartments(targetOrg, { includeMembers: false });
+      const localByName = new Map((localDepts || []).map((d) => [String(d.name || '').trim().toLowerCase(), d]));
+
+      for (const cd of cloudDepts) {
+        const cName = String(cd?.name || '').trim();
+        if (!cName) continue;
+        if (!localByName.has(cName.toLowerCase())) {
+          await saveDepartment({
+            orgId: targetOrg,
+            name: cName,
+            code: cd.code || '',
+            description: cd.description || '',
+            color: cd.color || '#2563eb',
+            approver1Ids: cd.approver1Ids || cd.approver1Id || null,
+            approver1Names: cd.approver1Names || cd.approver1Name || null,
+            approver2Ids: cd.approver2Ids || cd.approver2Id || null,
+            approver2Names: cd.approver2Names || cd.approver2Name || null,
+          });
+          downloaded++;
+        }
+      }
+
+      // 2. Push authoritative merged departments list + non-General employee department assignments to Cloud
+      const pushRes = await this.syncAllDepartmentsToCloud(targetOrg);
+      const { dbAll } = require('./db');
+      const assignedEmps = await dbAll(
+        `SELECT user_id, COALESCE(NULLIF(TRIM(department), ''), 'General') AS department
+         FROM employees
+         WHERE (UPPER(COALESCE(org_id, ?)) = ? OR org_id IS NULL OR org_id = '')
+           AND LOWER(TRIM(COALESCE(department, 'General'))) != 'general'`,
+        [targetOrg, targetOrg]
+      );
+      if (assignedEmps && assignedEmps.length > 0) {
+        const batch = this.firestore.batch();
+        const nowIso = new Date().toISOString();
+        for (const emp of assignedEmps) {
+          const uid = String(emp.user_id).trim();
+          if (!uid) continue;
+          batch.set(
+            this.firestore.doc(`organizations/${targetOrg}/employees/${uid}`),
+            { department: emp.department, syncedAt: nowIso },
+            { merge: true }
+          );
+          batch.set(
+            this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${uid}`),
+            { department: emp.department, updatedAt: nowIso },
+            { merge: true }
+          );
+        }
+        await batch.commit().catch(() => {});
+      }
+
+      return { success: true, downloaded, uploaded: pushRes.count || 0 };
+    } catch (err) {
+      return { success: false, error: err.message, downloaded, uploaded: 0 };
+    }
+  }
+
+  async syncEmployeeDepartmentToCloud(userIds = [], departmentName, orgId) {
+    await this.init();
+    if (!this.firestore || !Array.isArray(userIds) || userIds.length === 0) return { success: false };
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const cleanDept = String(departmentName || 'General').trim();
+    try {
+      const batch = this.firestore.batch();
+      for (const rawUid of userIds) {
+        const uid = String(rawUid).replace(/^emp_/, '').trim();
+        if (!uid) continue;
+        batch.set(
+          this.firestore.doc(`organizations/${targetOrg}/employees/${uid}`),
+          { department: cleanDept, syncedAt: new Date().toISOString() },
+          { merge: true }
+        );
+        batch.set(
+          this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${uid}`),
+          { department: cleanDept, updatedAt: new Date().toISOString() },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+      await this.syncAllDepartmentsToCloud(targetOrg);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async saveDepartmentToCloud(dept, orgId) {
+    if (!dept || !dept.name) return { success: false, error: 'Invalid department' };
+    await this.init();
+    if (!this.firestore) return { success: false, error: 'Firestore not initialized' };
+    const targetOrg = String(orgId || dept.org_id || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const docId = `dept_${dept.id || String(dept.name).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+    const { parseApproverIds, parseApproverNames } = require('./db');
+    const a1IdStr = dept.approver_1_id || dept.approver1Id || '';
+    const a1NameStr = dept.approver_1_name || dept.approver1Name || '';
+    const a2IdStr = dept.approver_2_id || dept.approver2Id || '';
+    const a2NameStr = dept.approver_2_name || dept.approver2Name || '';
+    const payload = {
+      id: dept.id || docId,
+      name: dept.name,
+      code: dept.code || '',
+      description: dept.description || '',
+      color: dept.color || '#2563eb',
+      approver1Id: a1IdStr,
+      approver1Name: a1NameStr,
+      approver1Ids: parseApproverIds(dept.approver_1_ids || dept.approver1Ids || a1IdStr),
+      approver1Names: parseApproverNames(dept.approver_1_names || dept.approver1Names || a1NameStr),
+      approver2Id: a2IdStr,
+      approver2Name: a2NameStr,
+      approver2Ids: parseApproverIds(dept.approver_2_ids || dept.approver2Ids || a2IdStr),
+      approver2Names: parseApproverNames(dept.approver_2_names || dept.approver2Names || a2NameStr),
+      orgId: targetOrg,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await this.firestore.doc(`organizations/${targetOrg}/departments/${docId}`).set(payload, { merge: true });
+      await this.syncAllDepartmentsToCloud(targetOrg);
+      return { success: true, docId };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async deleteDepartmentFromCloud(deptId, orgId) {
+    await this.init();
+    if (!this.firestore) return { success: false };
+    const targetOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const docId = `dept_${deptId}`;
+    try {
+      await this.firestore.doc(`organizations/${targetOrg}/departments/${docId}`).delete();
+      await this.syncAllDepartmentsToCloud(targetOrg);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
   }
 
   async saveLeaveRequestToCloud(request) {
@@ -4562,6 +4829,8 @@ class FirebaseService {
       const grpRes = await this.syncEmployeeGroups({ orgId, direction });
       summary.employeeGroups.downloaded = grpRes.downloaded || 0;
       summary.employeeGroups.uploaded = grpRes.uploaded || 0;
+
+      await this.twoWaySyncDepartments(orgId).catch(() => {});
 
       updateProgress(55, `${isDownloadOnly ? 'Downloading' : 'Checking & synchronizing'} working shifts and public holidays...`);
       const shiftRes = await this.syncWorkingShifts({ orgId, direction });

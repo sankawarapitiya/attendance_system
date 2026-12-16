@@ -544,12 +544,54 @@ async function initDatabase() {
       FOREIGN KEY(leave_type_id) REFERENCES leave_types(id) ON DELETE RESTRICT
     )
   `);
-  // Safe migrations for qualifying_date and compensatory_source_type on leave_requests
+  // Safe migrations for qualifying_date, compensatory_source_type, and 2-stage approval/confirmation on leave_requests
+  const leaveReqMigrations = [
+    `ALTER TABLE leave_requests ADD COLUMN qualifying_date DATE DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN compensatory_source_type TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN approved_by_id TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN approved_by TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN approved_at DATETIME DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN approval_remarks TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN confirmed_by_id TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN confirmed_by TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN confirmed_at DATETIME DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN confirmation_remarks TEXT DEFAULT NULL`,
+  ];
+  for (const sql of leaveReqMigrations) {
+    try { await dbRun(sql); } catch (e) {}
+  }
+
+  // Departments Table (supports Manage Departments + 2-member Leave Approval & Confirmation workflow)
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS departments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      org_id TEXT NOT NULL DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+      name TEXT NOT NULL,
+      code TEXT DEFAULT '',
+      description TEXT DEFAULT '',
+      color TEXT DEFAULT '#2563eb',
+      approver_1_id TEXT DEFAULT NULL,
+      approver_1_name TEXT DEFAULT NULL,
+      approver_2_id TEXT DEFAULT NULL,
+      approver_2_name TEXT DEFAULT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(org_id, name)
+    )
+  `);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_departments_org ON departments(org_id)`);
+
+  // Seed existing employee departments into departments table if not already present
   try {
-    await dbRun(`ALTER TABLE leave_requests ADD COLUMN qualifying_date DATE DEFAULT NULL`);
-  } catch (e) {}
-  try {
-    await dbRun(`ALTER TABLE leave_requests ADD COLUMN compensatory_source_type TEXT DEFAULT NULL`);
+    const existingDepts = await dbAll(
+      `SELECT DISTINCT COALESCE(NULLIF(TRIM(department), ''), 'General') AS dept, COALESCE(NULLIF(TRIM(org_id), ''), 'DSOFFICE_LUNUGAMWEHERA') AS org_id FROM employees`
+    );
+    for (const row of existingDepts || []) {
+      await dbRun(
+        `INSERT OR IGNORE INTO departments (org_id, name, code, color) VALUES (?, ?, ?, ?)`,
+        [String(row.org_id).toUpperCase(), row.dept, row.dept.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, ''), '#2563eb']
+      );
+    }
   } catch (e) {}
 
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_leave_req_user ON leave_requests(user_id)`);
@@ -2608,7 +2650,7 @@ async function getLeaveRequestById(id) {
     SELECT 
       r.*,
       e.name as employee_name,
-      e.department as employee_department,
+      COALESCE(NULLIF(TRIM(e.department), ''), 'General') as employee_department,
       e.role as employee_role,
       e.employee_service_id,
       e.employment_status,
@@ -2619,11 +2661,19 @@ async function getLeaveRequestById(id) {
       t.is_paid as leave_type_is_paid,
       COALESCE(t.is_duty_leave, 0) as is_duty_leave,
       COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave,
-      c.name as category_name
+      c.name as category_name,
+      d.approver_1_id as dept_approver_1_id,
+      d.approver_1_name as dept_approver_1_name,
+      d.approver_2_id as dept_approver_2_id,
+      d.approver_2_name as dept_approver_2_name,
+      d.color as dept_color
     FROM leave_requests r
     LEFT JOIN employees e ON r.user_id = e.user_id
     LEFT JOIN leave_types t ON r.leave_type_id = t.id
     LEFT JOIN leave_categories c ON t.category_id = c.id
+    LEFT JOIN departments d
+      ON LOWER(TRIM(COALESCE(NULLIF(TRIM(e.department), ''), 'General'))) = LOWER(TRIM(d.name))
+      AND UPPER(TRIM(COALESCE(d.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(r.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE r.id = ?
   `, [reqId]);
 }
@@ -2634,7 +2684,7 @@ async function getLeaveRequests({ orgId, status, userId, department, year, searc
     SELECT 
       r.*,
       e.name as employee_name,
-      e.department as employee_department,
+      COALESCE(NULLIF(TRIM(e.department), ''), 'General') as employee_department,
       e.role as employee_role,
       e.employee_service_id,
       e.employment_status,
@@ -2645,11 +2695,19 @@ async function getLeaveRequests({ orgId, status, userId, department, year, searc
       t.is_paid as leave_type_is_paid,
       COALESCE(t.is_duty_leave, 0) as is_duty_leave,
       COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave,
-      c.name as category_name
+      c.name as category_name,
+      d.approver_1_id as dept_approver_1_id,
+      d.approver_1_name as dept_approver_1_name,
+      d.approver_2_id as dept_approver_2_id,
+      d.approver_2_name as dept_approver_2_name,
+      d.color as dept_color
     FROM leave_requests r
     LEFT JOIN employees e ON r.user_id = e.user_id
     LEFT JOIN leave_types t ON r.leave_type_id = t.id
     LEFT JOIN leave_categories c ON t.category_id = c.id
+    LEFT JOIN departments d
+      ON LOWER(TRIM(COALESCE(NULLIF(TRIM(e.department), ''), 'General'))) = LOWER(TRIM(d.name))
+      AND UPPER(TRIM(COALESCE(d.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(r.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE 1=1
   `;
   const params = [];
@@ -2710,6 +2768,7 @@ async function getLeaveRequestStats(orgId, year) {
   }
 
   const pending = await dbGet(`SELECT COUNT(*) as count ${baseSql} AND status = 'PENDING'`, params);
+  const awaitingConfirmation = await dbGet(`SELECT COUNT(*) as count ${baseSql} AND status = 'AWAITING_CONFIRMATION'`, params);
   const approved = await dbGet(`SELECT COUNT(*) as count, COALESCE(SUM(days_requested), 0) as total_days ${baseSql} AND status = 'APPROVED'`, params);
   const rejected = await dbGet(`SELECT COUNT(*) as count ${baseSql} AND status = 'REJECTED'`, params);
   const cancelled = await dbGet(`SELECT COUNT(*) as count ${baseSql} AND status = 'CANCELLED'`, params);
@@ -2727,6 +2786,7 @@ async function getLeaveRequestStats(orgId, year) {
   return {
     year: parseInt(yr, 10),
     pending: pending?.count || 0,
+    awaitingConfirmation: awaitingConfirmation?.count || 0,
     approved: approved?.count || 0,
     approvedDays: approved?.total_days || 0,
     rejected: rejected?.count || 0,
@@ -2858,13 +2918,13 @@ async function _applyLeaveBalanceDelta({ userId, leaveTypeId, year, deltaDays, o
   return true;
 }
 
-// Update Leave Request Status (Admin / Manager Approve, Reject, Cancel)
+// Update Leave Request Status (2-Stage Approval & Confirmation: PENDING -> AWAITING_CONFIRMATION -> APPROVED)
 // Deducts from / restores employee_leave_balances automatically!
-async function updateLeaveRequestStatus({ id, status, actionBy, actionRemarks = '', orgId }) {
+async function updateLeaveRequestStatus({ id, status, actionBy, actionById = null, actionRemarks = '', orgId, stage = null }) {
   const reqId = parseInt(id, 10);
   const newStatus = String(status).trim().toUpperCase();
-  if (!['APPROVED', 'REJECTED', 'CANCELLED', 'PENDING'].includes(newStatus)) {
-    throw new Error(`Invalid status "${status}". Allowed: APPROVED, REJECTED, CANCELLED, PENDING`);
+  if (!['APPROVED', 'AWAITING_CONFIRMATION', 'REJECTED', 'CANCELLED', 'PENDING'].includes(newStatus)) {
+    throw new Error(`Invalid status "${status}". Allowed: APPROVED, AWAITING_CONFIRMATION, REJECTED, CANCELLED, PENDING`);
   }
 
   const existing = await getLeaveRequestById(reqId);
@@ -2894,17 +2954,383 @@ async function updateLeaveRequestStatus({ id, status, actionBy, actionRemarks = 
     });
   }
 
-  await dbRun(`
-    UPDATE leave_requests SET
-      status = ?,
-      action_by = ?,
-      action_at = CURRENT_TIMESTAMP,
-      action_remarks = ?,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `, [newStatus, actionBy || 'Authorized Manager', actionRemarks, reqId]);
+  if (newStatus === 'AWAITING_CONFIRMATION' || stage === 'approve') {
+    await dbRun(`
+      UPDATE leave_requests SET
+        status = ?,
+        approved_by_id = ?,
+        approved_by = ?,
+        approved_at = CURRENT_TIMESTAMP,
+        approval_remarks = ?,
+        action_by = ?,
+        action_at = CURRENT_TIMESTAMP,
+        action_remarks = ?,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [newStatus, actionById, actionBy || 'Department Approver', actionRemarks, actionBy || 'Department Approver', actionRemarks, reqId]);
+  } else if (newStatus === 'APPROVED' && (prevStatus === 'AWAITING_CONFIRMATION' || stage === 'confirm')) {
+    await dbRun(`
+      UPDATE leave_requests SET
+        status = ?,
+        confirmed_by_id = ?,
+        confirmed_by = ?,
+        confirmed_at = CURRENT_TIMESTAMP,
+        confirmation_remarks = ?,
+        action_by = ?,
+        action_at = CURRENT_TIMESTAMP,
+        action_remarks = ?,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [newStatus, actionById, actionBy || 'Department Confirmer', actionRemarks, actionBy || 'Department Confirmer', actionRemarks, reqId]);
+  } else {
+    await dbRun(`
+      UPDATE leave_requests SET
+        status = ?,
+        action_by = ?,
+        action_at = CURRENT_TIMESTAMP,
+        action_remarks = ?,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [newStatus, actionBy || 'Authorized Manager', actionRemarks, reqId]);
+  }
 
   return getLeaveRequestById(reqId);
+}
+
+// ============================================================================
+// DEPARTMENT MANAGEMENT & EMPLOYEE DEPARTMENT ASSIGNMENT
+// ============================================================================
+
+function parseApproverIds(raw) {
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : String(raw).split(',');
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const clean = String(item ?? '').replace(/^emp_/, '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function parseApproverNames(raw) {
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : String(raw).split(',');
+  return arr.map((s) => String(s ?? '').trim()).filter(Boolean);
+}
+
+async function getDepartments(orgId = 'DSOFFICE_LUNUGAMWEHERA', options = {}) {
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+  const includeMembers = Boolean(options && options.includeMembers);
+
+  // Ensure any distinct employee department in this org exists in departments table
+  try {
+    const distinctEmps = await dbAll(
+      `SELECT DISTINCT COALESCE(NULLIF(TRIM(department), ''), 'General') AS dept
+       FROM employees
+       WHERE UPPER(COALESCE(org_id, ?)) = ? OR org_id IS NULL OR org_id = ''`,
+      [cleanOrg, cleanOrg]
+    );
+    for (const row of distinctEmps || []) {
+      await dbRun(
+        `INSERT OR IGNORE INTO departments (org_id, name, code, color) VALUES (?, ?, ?, ?)`,
+        [cleanOrg, row.dept, row.dept.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, ''), '#2563eb']
+      );
+    }
+  } catch (e) {}
+
+  const depts = await dbAll(
+    `SELECT d.*,
+      (SELECT COUNT(*) FROM employees e WHERE LOWER(TRIM(COALESCE(NULLIF(TRIM(e.department), ''), 'General'))) = LOWER(TRIM(d.name))
+        AND (UPPER(COALESCE(e.org_id, ?)) = ? OR e.org_id IS NULL OR e.org_id = '')) AS employee_count
+     FROM departments d
+     WHERE UPPER(d.org_id) = ?
+     ORDER BY d.name ASC`,
+    [cleanOrg, cleanOrg, cleanOrg]
+  );
+
+  const list = (depts || []).map((d) => ({
+    ...d,
+    approver_1_ids: parseApproverIds(d.approver_1_id),
+    approver_1_names: parseApproverNames(d.approver_1_name),
+    approver_2_ids: parseApproverIds(d.approver_2_id),
+    approver_2_names: parseApproverNames(d.approver_2_name),
+  }));
+  if (!includeMembers || list.length === 0) {
+    return list;
+  }
+
+  const allEmps = await dbAll(
+    `SELECT user_id, name, COALESCE(NULLIF(TRIM(department), ''), 'General') AS department,
+            role, employee_service_id, email, phone, is_active
+     FROM employees
+     WHERE UPPER(COALESCE(org_id, ?)) = ? OR org_id IS NULL OR org_id = ''
+     ORDER BY name ASC`,
+    [cleanOrg, cleanOrg]
+  );
+
+  const empById = new Map();
+  const membersByDept = new Map();
+  for (const emp of allEmps || []) {
+    empById.set(String(emp.user_id), emp);
+    const key = String(emp.department || 'General').trim().toLowerCase();
+    if (!membersByDept.has(key)) membersByDept.set(key, []);
+    membersByDept.get(key).push({
+      user_id: emp.user_id,
+      name: emp.name,
+      role: emp.role || 'Staff',
+      employee_service_id: emp.employee_service_id || '',
+      email: emp.email || '',
+      phone: emp.phone || '',
+      is_active: emp.is_active !== 0,
+    });
+  }
+
+  return list.map((d) => {
+    const key = String(d.name || '').trim().toLowerCase();
+    const members = membersByDept.get(key) || [];
+    const a1List = d.approver_1_ids.map((uid) => empById.get(String(uid))).filter(Boolean);
+    const a2List = d.approver_2_ids.map((uid) => empById.get(String(uid))).filter(Boolean);
+    return {
+      ...d,
+      employee_count: members.length,
+      approver_1_role: a1List.map((e) => e.role).filter(Boolean).join(', '),
+      approver_2_role: a2List.map((e) => e.role).filter(Boolean).join(', '),
+      approver_1_list: a1List.map((e) => ({ user_id: e.user_id, name: e.name, role: e.role || 'Staff' })),
+      approver_2_list: a2List.map((e) => ({ user_id: e.user_id, name: e.name, role: e.role || 'Staff' })),
+      members,
+    };
+  });
+}
+
+/**
+ * Resolves an authenticated user's employee record & department approver assignments (Stage 1 & Stage 2).
+ */
+async function getApproverAssignmentsForUser(userHint = {}, orgId = 'DSOFFICE_LUNUGAMWEHERA') {
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+  const candidates = [];
+  if (typeof userHint === 'string' || typeof userHint === 'number') {
+    candidates.push(String(userHint).replace(/^emp_/, '').trim());
+  } else if (userHint && typeof userHint === 'object') {
+    [
+      userHint.employeeUserId,
+      userHint.raw_user_id,
+      userHint.rawUserId,
+      userHint.fingerprintId,
+      userHint.uid,
+      userHint.user_id,
+      userHint.username,
+      userHint.email,
+      userHint.display_name,
+      userHint.displayName,
+    ].forEach((v) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        candidates.push(String(v).replace(/^emp_/, '').trim());
+      }
+    });
+  }
+
+  let matchedEmp = null;
+  for (const cand of candidates) {
+    matchedEmp = await dbGet(
+      `SELECT user_id, name, COALESCE(NULLIF(TRIM(department), ''), 'General') AS department, role, email
+       FROM employees
+       WHERE (UPPER(COALESCE(org_id, ?)) = ? OR org_id IS NULL OR org_id = '')
+         AND (
+           user_id = ?
+           OR LOWER(COALESCE(employee_service_id, '')) = LOWER(?)
+           OR (email IS NOT NULL AND email != '' AND email != '-' AND LOWER(email) = LOWER(?))
+           OR LOWER(TRIM(name)) = LOWER(?)
+         )
+       LIMIT 1`,
+      [cleanOrg, cleanOrg, cand, cand, cand, cand]
+    );
+    if (matchedEmp) break;
+  }
+
+  const empId = matchedEmp ? String(matchedEmp.user_id).trim() : (candidates[0] || '');
+  const depts = await getDepartments(cleanOrg);
+  const stage1Departments = [];
+  const stage2Departments = [];
+
+  for (const d of depts) {
+    const a1Ids = parseApproverIds(d.approver_1_id);
+    const a2Ids = parseApproverIds(d.approver_2_id);
+    if (empId && a1Ids.includes(empId)) {
+      stage1Departments.push(d.name);
+    }
+    if (empId && a2Ids.includes(empId)) {
+      stage2Departments.push(d.name);
+    }
+  }
+
+  return {
+    employeeUserId: matchedEmp ? String(matchedEmp.user_id) : null,
+    employeeName: matchedEmp ? matchedEmp.name : null,
+    department: matchedEmp ? matchedEmp.department : null,
+    isApprover: stage1Departments.length > 0 || stage2Departments.length > 0,
+    stage1Departments,
+    stage2Departments,
+  };
+}
+
+async function getDepartmentByName(name, orgId = 'DSOFFICE_LUNUGAMWEHERA') {
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+  const cleanName = String(name || 'General').trim();
+  const row = await dbGet(
+    `SELECT * FROM departments WHERE UPPER(org_id) = ? AND LOWER(TRIM(name)) = LOWER(?) LIMIT 1`,
+    [cleanOrg, cleanName]
+  );
+  if (!row) return null;
+  return {
+    ...row,
+    approver_1_ids: parseApproverIds(row.approver_1_id),
+    approver_1_names: parseApproverNames(row.approver_1_name),
+    approver_2_ids: parseApproverIds(row.approver_2_id),
+    approver_2_names: parseApproverNames(row.approver_2_name),
+  };
+}
+
+async function saveDepartment({
+  id = null,
+  orgId = 'DSOFFICE_LUNUGAMWEHERA',
+  name,
+  code = '',
+  description = '',
+  color = '#2563eb',
+  approver1Id = null,
+  approver1Name = null,
+  approver1Ids = null,
+  approver1Names = null,
+  approver2Id = null,
+  approver2Name = null,
+  approver2Ids = null,
+  approver2Names = null,
+}) {
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+  const cleanName = String(name || '').trim();
+  if (!cleanName) throw new Error('Department name is required.');
+
+  const cleanCode = String(code || cleanName.slice(0, 6)).trim().toUpperCase();
+
+  const a1Ids = parseApproverIds(approver1Ids ?? approver1Id);
+  const a2Ids = parseApproverIds(approver2Ids ?? approver2Id);
+  let a1Names = parseApproverNames(approver1Names ?? approver1Name);
+  let a2Names = parseApproverNames(approver2Names ?? approver2Name);
+
+  // Resolve canonical employee names from DB when IDs are provided
+  const allLookupIds = Array.from(new Set([...a1Ids, ...a2Ids]));
+  if (allLookupIds.length > 0) {
+    const placeholders = allLookupIds.map(() => '?').join(',');
+    const empRows = await dbAll(
+      `SELECT user_id, name FROM employees WHERE user_id IN (${placeholders})`,
+      allLookupIds
+    );
+    const nameMap = new Map((empRows || []).map((e) => [String(e.user_id), String(e.name || `Employee #${e.user_id}`).trim()]));
+    if (a1Ids.length > 0) {
+      a1Names = a1Ids.map((uid, idx) => nameMap.get(uid) || a1Names[idx] || `Employee #${uid}`);
+    }
+    if (a2Ids.length > 0) {
+      a2Names = a2Ids.map((uid, idx) => nameMap.get(uid) || a2Names[idx] || `Employee #${uid}`);
+    }
+  }
+
+  const finalA1Id = a1Ids.length > 0 ? a1Ids.join(',') : null;
+  const finalA1Name = a1Ids.length > 0 ? a1Names.join(', ') : null;
+  const finalA2Id = a2Ids.length > 0 ? a2Ids.join(',') : null;
+  const finalA2Name = a2Ids.length > 0 ? a2Names.join(', ') : null;
+
+  if (id) {
+    const existing = await dbGet(`SELECT * FROM departments WHERE id = ?`, [id]);
+    if (!existing) throw new Error(`Department #${id} not found.`);
+    await dbRun(
+      `UPDATE departments SET
+        name = ?, code = ?, description = ?, color = ?,
+        approver_1_id = ?, approver_1_name = ?,
+        approver_2_id = ?, approver_2_name = ?,
+        updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [cleanName, cleanCode, description, color, finalA1Id, finalA1Name, finalA2Id, finalA2Name, id]
+    );
+    // If department name changed, update employees assigned to the old name
+    if (existing.name !== cleanName) {
+      await dbRun(
+        `UPDATE employees SET department = ?, updated_at = CURRENT_TIMESTAMP WHERE LOWER(TRIM(department)) = LOWER(?) AND (UPPER(org_id) = ? OR org_id IS NULL)`,
+        [cleanName, existing.name, cleanOrg]
+      );
+    }
+    const saved = await dbGet(`SELECT * FROM departments WHERE id = ?`, [id]);
+    return saved
+      ? {
+          ...saved,
+          approver_1_ids: parseApproverIds(saved.approver_1_id),
+          approver_1_names: parseApproverNames(saved.approver_1_name),
+          approver_2_ids: parseApproverIds(saved.approver_2_id),
+          approver_2_names: parseApproverNames(saved.approver_2_name),
+        }
+      : saved;
+  }
+
+  const res = await dbRun(
+    `INSERT INTO departments (org_id, name, code, description, color, approver_1_id, approver_1_name, approver_2_id, approver_2_name)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(org_id, name) DO UPDATE SET
+       code = excluded.code,
+       description = excluded.description,
+       color = excluded.color,
+       approver_1_id = excluded.approver_1_id,
+       approver_1_name = excluded.approver_1_name,
+       approver_2_id = excluded.approver_2_id,
+       approver_2_name = excluded.approver_2_name,
+       updated_at = CURRENT_TIMESTAMP`,
+    [cleanOrg, cleanName, cleanCode, description, color, finalA1Id, finalA1Name, finalA2Id, finalA2Name]
+  );
+  const saved = await dbGet(`SELECT * FROM departments WHERE id = ? OR (org_id = ? AND name = ?)`, [res.lastID, cleanOrg, cleanName]);
+  return saved
+    ? {
+        ...saved,
+        approver_1_ids: parseApproverIds(saved.approver_1_id),
+        approver_1_names: parseApproverNames(saved.approver_1_name),
+        approver_2_ids: parseApproverIds(saved.approver_2_id),
+        approver_2_names: parseApproverNames(saved.approver_2_name),
+      }
+    : saved;
+}
+
+async function deleteDepartment(id, orgId = 'DSOFFICE_LUNUGAMWEHERA') {
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+  const existing = await dbGet(`SELECT * FROM departments WHERE id = ?`, [id]);
+  if (!existing) return false;
+  await dbRun(
+    `UPDATE employees SET department = 'General', updated_at = CURRENT_TIMESTAMP WHERE LOWER(TRIM(department)) = LOWER(?) AND (UPPER(org_id) = ? OR org_id IS NULL)`,
+    [existing.name, cleanOrg]
+  );
+  await dbRun(`DELETE FROM departments WHERE id = ?`, [id]);
+  return true;
+}
+
+async function assignDepartmentToEmployees({ departmentName, userIds = [], orgId = 'DSOFFICE_LUNUGAMWEHERA' }) {
+  const cleanDept = String(departmentName || '').trim();
+  if (!cleanDept) throw new Error('Target department name is required.');
+  if (!Array.isArray(userIds) || userIds.length === 0) throw new Error('At least one employee must be selected.');
+  const cleanOrg = String(orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+
+  // Ensure department exists in departments table
+  await dbRun(
+    `INSERT OR IGNORE INTO departments (org_id, name, code, color) VALUES (?, ?, ?, ?)`,
+    [cleanOrg, cleanDept, cleanDept.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, ''), '#2563eb']
+  );
+
+  const placeholders = userIds.map(() => '?').join(',');
+  await dbRun(
+    `UPDATE employees SET department = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id IN (${placeholders})`,
+    [cleanDept, ...userIds.map(String)]
+  );
+
+  return { updatedCount: userIds.length, department: cleanDept };
 }
 
 // Delete Leave Request
@@ -4616,6 +5042,14 @@ module.exports = {
   getLeaveRequestStats,
   updateLeaveRequestStatus,
   deleteLeaveRequest,
+  getDepartments,
+  getDepartmentByName,
+  saveDepartment,
+  deleteDepartment,
+  assignDepartmentToEmployees,
+  getApproverAssignmentsForUser,
+  parseApproverIds,
+  parseApproverNames,
   getCompensatoryEligibleDates,
   upsertEmployeesFromCloud,
   upsertSystemUsersFromCloud,

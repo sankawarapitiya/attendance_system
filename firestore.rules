@@ -36,7 +36,15 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      match /departments/{deptId} {
+        allow read, write: if true;
+      }
+
       match /leave_categories/{catId} {
+        allow read, write: if true;
+      }
+
+      match /leave_requests/{requestId} {
         allow read, write: if true;
       }
 

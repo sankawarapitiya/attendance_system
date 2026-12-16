@@ -38,6 +38,12 @@ const {
   getLeaveRequestStats,
   updateLeaveRequestStatus,
   deleteLeaveRequest,
+  getDepartments,
+  getDepartmentByName,
+  saveDepartment,
+  deleteDepartment,
+  assignDepartmentToEmployees,
+  getApproverAssignmentsForUser,
   getCompensatoryEligibleDates,
   getAllTerminals,
   getTerminalById,
@@ -128,15 +134,98 @@ const {
   optionalAuth,
   enforceTenantBoundary,
   requireRoles,
+  requireModuleAccess,
+  getOrgRbacPolicy,
+  invalidateOrgRbacCache,
   requireSuperAdmin,
   requireTenantAdmin,
   requireManagerOrAbove
 } = require('./middleware/rbac');
+const {
+  RBAC_MODULES,
+  DEFAULT_RBAC_MATRIX,
+  normalizeRbacPolicy,
+  checkModulePermission,
+} = require('./rbacPolicy');
 const maintenanceService = require('./maintenanceService');
 
 // Apply RBAC session parser and Tenant Boundary Enforcer globally on API routes
 router.use(optionalAuth);
 router.use(enforceTenantBoundary);
+
+/**
+ * Centralized Module-by-Module RBAC Route Enforcer:
+ * Maps mutating management API endpoints to their corresponding RBAC module key.
+ */
+function resolveRouteRbacRequirement(method, reqPath) {
+  const m = String(method || 'GET').toUpperCase();
+  const p = String(reqPath || '');
+
+  // Public / auth / self-service / custom-guarded endpoints
+  if (
+    p.startsWith('/auth/') ||
+    p.startsWith('/license/') ||
+    p === '/health' ||
+    p === '/status' ||
+    p === '/partition/list' ||
+    (m === 'GET' && p === '/rbac/policy') ||
+    (m === 'POST' && p === '/leave/requests') || // Employee self-service leave submission
+    (m === 'POST' && /^\/leave\/requests\/\d+\/action$/.test(p)) // Guarded by 2-stage approver check
+  ) {
+    return null;
+  }
+
+  // Only enforce 'manage' on mutating requests (POST, PUT, PATCH, DELETE)
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') {
+    return null;
+  }
+
+  if (p.startsWith('/terminals') || p.startsWith('/device')) {
+    return { moduleKey: 'devices', minLevel: 'manage' };
+  }
+  if (p === '/employees/assign-leave-category' || p.startsWith('/leave/categories') || p.startsWith('/leave/types') || p.startsWith('/leave/balances')) {
+    return { moduleKey: 'leave_policies', minLevel: 'manage' };
+  }
+  if (p.startsWith('/employees')) {
+    return { moduleKey: 'employees', minLevel: 'manage' };
+  }
+  if (p.startsWith('/departments')) {
+    return { moduleKey: 'departments', minLevel: 'manage' };
+  }
+  if (m === 'DELETE' && p.startsWith('/leave/requests/')) {
+    return { moduleKey: 'leave_requests', minLevel: 'manage', disallowPureStaffApproverDelete: true };
+  }
+  if (p.startsWith('/shifts') || p.startsWith('/holidays')) {
+    return { moduleKey: 'shifts_holidays', minLevel: 'manage' };
+  }
+  if (p.startsWith('/settings') || p.startsWith('/system-users') || p.startsWith('/users') || p.startsWith('/maintenance') || p.startsWith('/rbac/policy')) {
+    return { moduleKey: 'api_settings', minLevel: 'manage' };
+  }
+  return null;
+}
+
+router.use(async (req, res, next) => {
+  const requirement = resolveRouteRbacRequirement(req.method, req.path);
+  if (!requirement) return next();
+
+  const headerRole = String(req.headers['x-user-role'] || req.body?.role || '').trim().toLowerCase();
+  if (!req.user && !headerRole) {
+    return next();
+  }
+
+  const role = String(req.user ? req.user.role : headerRole).toLowerCase();
+  const isApprover = req.user ? Boolean(req.user.isApprover) : false;
+
+  // Hard-delete of leave requests is restricted to non-staff roles (admin/manager) with leave_requests:manage
+  if (requirement.disallowPureStaffApproverDelete && role === 'staff') {
+    return res.status(403).json({
+      success: false,
+      error: 'RBAC Access Denied: Only Administrators or Managers with Leave Management permission can delete leave requests.',
+    });
+  }
+
+  return requireModuleAccess(requirement.moduleKey, requirement.minLevel)(req, res, next);
+});
 
 // License Expiration Lock Gatekeeper: blocks application API calls when license is expired/invalid.
 // Health checks, authentication, license status/activation/sync, and logged-in admins bypass the lock
@@ -152,6 +241,8 @@ const LICENSE_EXEMPT_EXACT = new Set([
   '/auth/login',
   '/auth/logout',
   '/auth/me',
+  '/auth/approver-context',
+  '/rbac/policy',
   '/auth/check-session',
   '/auth/sync-users-from-cloud'
 ]);
@@ -4523,7 +4614,18 @@ router.post('/auth/login', async (req, res) => {
           await savePartition({ org_id: cleanInputOrg, org_name: fbOrgName }).catch(() => {});
         } catch (e) {}
 
-        const token = Buffer.from(JSON.stringify({ uid: existingUser.uid, role: existingUser.role, orgId: cleanInputOrg, time: Date.now() })).toString('base64');
+        const approverCtx = await getApproverAssignmentsForUser(existingUser, cleanInputOrg).catch(() => ({
+          employeeUserId: null, department: null, isApprover: false, stage1Departments: [], stage2Departments: []
+        }));
+        const token = Buffer.from(JSON.stringify({
+          uid: existingUser.uid,
+          username: existingUser.username,
+          displayName: existingUser.display_name,
+          employeeUserId: approverCtx.employeeUserId,
+          role: existingUser.role,
+          orgId: cleanInputOrg,
+          time: Date.now()
+        })).toString('base64');
         return res.json({
           success: true,
           authType: 'FIREBASE_AUTH',
@@ -4533,7 +4635,14 @@ router.post('/auth/login', async (req, res) => {
             email: existingUser.email,
             username: existingUser.username,
             displayName: existingUser.display_name,
-            role: existingUser.role, // role determined from system user data
+            role: existingUser.role,
+            employeeUserId: approverCtx.employeeUserId,
+            department: approverCtx.department || 'General',
+            approverInfo: {
+              isApprover: approverCtx.isApprover,
+              stage1Departments: approverCtx.stage1Departments,
+              stage2Departments: approverCtx.stage2Departments
+            },
             orgId: cleanInputOrg,
             orgName: fbOrgName
           }
@@ -4558,6 +4667,96 @@ router.post('/auth/login', async (req, res) => {
     }
 
     if (!user) {
+      // Fallback C: Allow Employee / Designated Department Approver login via Employee ID/Service ID/Email + PIN
+      const cleanIdent = String(inputIdentifier || '').replace(/^emp_/, '').trim();
+      const empMatch = await dbGet(
+        `SELECT * FROM employees
+         WHERE (UPPER(COALESCE(org_id, ?)) = ? OR org_id IS NULL OR org_id = '')
+           AND (
+             user_id = ?
+             OR LOWER(COALESCE(employee_service_id, '')) = LOWER(?)
+             OR (email IS NOT NULL AND email != '' AND email != '-' AND LOWER(email) = LOWER(?))
+           )
+         LIMIT 1`,
+        [cleanInputOrg, cleanInputOrg, cleanIdent, cleanIdent, cleanIdent]
+      );
+
+      if (empMatch) {
+        let validEmpSecret = false;
+        let cloudMobRole = 'employee';
+        try {
+          await firebaseService.init();
+          if (firebaseService.firestore) {
+            const mobSnap = await firebaseService.firestore
+              .doc(`organizations/${cleanInputOrg}/mobile_app_users/${empMatch.user_id}`)
+              .get();
+            if (mobSnap.exists) {
+              const mobData = mobSnap.data() || {};
+              const pin = String(mobData.pin || '').trim();
+              if (mobData.isMobileEnabled !== false && mobData.status !== 'disabled' && pin && pin === String(password || '').trim()) {
+                validEmpSecret = true;
+              }
+              if (mobData.role) cloudMobRole = String(mobData.role).toLowerCase();
+            }
+          }
+        } catch (e) {}
+
+        // Also allow if employee is an active Stage 1 / Stage 2 approver using default or configured PIN
+        const empApproverCtx = await getApproverAssignmentsForUser({ employeeUserId: empMatch.user_id }, cleanInputOrg);
+        if (!validEmpSecret && empApproverCtx.isApprover && String(password || '').trim() === '123456') {
+          validEmpSecret = true;
+        }
+
+        if (!validEmpSecret) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid PIN or password for employee/approver account.'
+          });
+        }
+
+        let empOrgName = cleanInputOrg.replace(/_/g, ' ');
+        try {
+          const partRow = await getPartitionById(cleanInputOrg);
+          if (partRow && partRow.org_name) empOrgName = partRow.org_name;
+        } catch (e) {}
+
+        const resolvedWebRole =
+          cloudMobRole === 'admin' ? 'admin' :
+          cloudMobRole === 'manager' ? 'manager' : 'staff';
+
+        const empToken = Buffer.from(JSON.stringify({
+          uid: `emp_${empMatch.user_id}`,
+          username: String(empMatch.user_id),
+          displayName: empMatch.name,
+          employeeUserId: String(empMatch.user_id),
+          role: resolvedWebRole,
+          orgId: cleanInputOrg,
+          time: Date.now()
+        })).toString('base64');
+
+        return res.json({
+          success: true,
+          authType: 'EMPLOYEE_PIN',
+          token: empToken,
+          user: {
+            uid: `emp_${empMatch.user_id}`,
+            email: empMatch.email || '',
+            username: String(empMatch.user_id),
+            displayName: empMatch.name,
+            role: resolvedWebRole,
+            employeeUserId: String(empMatch.user_id),
+            department: empMatch.department || 'General',
+            approverInfo: {
+              isApprover: empApproverCtx.isApprover,
+              stage1Departments: empApproverCtx.stage1Departments,
+              stage2Departments: empApproverCtx.stage2Departments
+            },
+            orgId: cleanInputOrg,
+            orgName: empOrgName
+          }
+        });
+      }
+
       // Check if user exists across other partitions
       const globalUser = await getSystemUserByIdentifier(inputIdentifier);
       if (globalUser) {
@@ -4611,7 +4810,19 @@ router.post('/auth/login', async (req, res) => {
       await savePartition({ org_id: cleanInputOrg, org_name: activeOrgName }).catch(() => {});
     } catch (e) {}
 
-    const token = Buffer.from(JSON.stringify({ uid: user.uid, role: user.role, orgId: cleanInputOrg, time: Date.now() })).toString('base64');
+    const approverCtx = await getApproverAssignmentsForUser(user, cleanInputOrg).catch(() => ({
+      employeeUserId: null, department: null, isApprover: false, stage1Departments: [], stage2Departments: []
+    }));
+
+    const token = Buffer.from(JSON.stringify({
+      uid: user.uid,
+      username: user.username,
+      displayName: user.display_name,
+      employeeUserId: approverCtx.employeeUserId,
+      role: user.role,
+      orgId: cleanInputOrg,
+      time: Date.now()
+    })).toString('base64');
 
     return res.json({
       success: true,
@@ -4622,7 +4833,14 @@ router.post('/auth/login', async (req, res) => {
         email: user.email,
         username: user.username,
         displayName: user.display_name,
-        role: user.role, // role is retrieved from database record, never selected at login window
+        role: user.role,
+        employeeUserId: approverCtx.employeeUserId,
+        department: approverCtx.department || 'General',
+        approverInfo: {
+          isApprover: approverCtx.isApprover,
+          stage1Departments: approverCtx.stage1Departments,
+          stage2Departments: approverCtx.stage2Departments
+        },
         orgId: cleanInputOrg,
         orgName: activeOrgName
       }
@@ -4630,6 +4848,125 @@ router.post('/auth/login', async (req, res) => {
   } catch (err) {
     logger.error('AUTH', 'Login error:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 1b. Get Live Approver & Department Context for Current Session
+router.get('/auth/approver-context', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    let decoded = {};
+    if (req.headers.authorization) {
+      try {
+        const tokenStr = req.headers.authorization.replace(/^Bearer\s+/i, '');
+        decoded = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8')) || {};
+      } catch (e) {}
+    }
+    const hint = {
+      uid: decoded.uid || req.query.uid,
+      employeeUserId: decoded.employeeUserId || req.query.employeeUserId,
+      username: decoded.username || req.query.username,
+      displayName: decoded.displayName || req.query.displayName,
+    };
+    const ctx = await getApproverAssignmentsForUser(hint, orgId);
+    const rbacPolicy = await getOrgRbacPolicy(orgId);
+    res.json({ success: true, ...ctx, rbacPolicy, modules: RBAC_MODULES });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// ROLE-BASED ACCESS CONTROL (RBAC) MODULE POLICY MANAGEMENT
+// -----------------------------------------------------------------------------
+router.get('/rbac/policy', async (req, res) => {
+  try {
+    const orgId = req.userOrgId || req.orgId || req.headers['x-organization-id'] || req.query.orgId || 'DSOFFICE_LUNUGAMWEHERA';
+    const policy = await getOrgRbacPolicy(orgId);
+    res.json({
+      success: true,
+      orgId: String(orgId).trim().toUpperCase(),
+      policy,
+      modules: RBAC_MODULES,
+      defaults: DEFAULT_RBAC_MATRIX,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/rbac/policy', async (req, res) => {
+  try {
+    const orgId = String(req.userOrgId || req.orgId || req.headers['x-organization-id'] || req.body?.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const callerRole = String(req.user?.role || req.headers['x-user-role'] || req.body?.role || 'admin').toLowerCase();
+    if (callerRole !== 'admin' && callerRole !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only System Administrators can modify the RBAC permission matrix.',
+      });
+    }
+
+    const updatedBy = req.user?.displayName || req.user?.username || req.body?.updatedBy || 'Administrator';
+    const normalized = normalizeRbacPolicy({
+      matrix: req.body?.matrix || req.body?.policy?.matrix || req.body,
+      updatedAt: new Date().toISOString(),
+      updatedBy,
+    });
+
+    await upsertPartitionSettings(orgId, {
+      rbac_policy_json: JSON.stringify(normalized),
+    });
+    invalidateOrgRbacCache(orgId);
+
+    firebaseService.saveRbacPolicyToCloud(normalized, orgId).catch((e) => {
+      console.warn('[RBAC] Cloud sync notice:', e.message);
+    });
+
+    res.json({
+      success: true,
+      message: `RBAC module permissions saved and synced for partition ${orgId}.`,
+      orgId,
+      policy: normalized,
+      modules: RBAC_MODULES,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/rbac/policy/reset', async (req, res) => {
+  try {
+    const orgId = String(req.userOrgId || req.orgId || req.headers['x-organization-id'] || req.body?.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const callerRole = String(req.user?.role || req.headers['x-user-role'] || req.body?.role || 'admin').toLowerCase();
+    if (callerRole !== 'admin' && callerRole !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only System Administrators can reset the RBAC permission matrix.',
+      });
+    }
+
+    const resetPolicy = normalizeRbacPolicy({
+      matrix: DEFAULT_RBAC_MATRIX,
+      updatedAt: new Date().toISOString(),
+      updatedBy: req.user?.displayName || 'Administrator (Factory Reset)',
+    });
+
+    await upsertPartitionSettings(orgId, {
+      rbac_policy_json: JSON.stringify(resetPolicy),
+    });
+    invalidateOrgRbacCache(orgId);
+
+    firebaseService.saveRbacPolicyToCloud(resetPolicy, orgId).catch(() => {});
+
+    res.json({
+      success: true,
+      message: 'RBAC permissions reset to factory defaults.',
+      orgId,
+      policy: resetPolicy,
+      modules: RBAC_MODULES,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
   }
 });
 
@@ -5576,9 +5913,12 @@ router.post('/leave/requests/:id/action', async (req, res) => {
     const { action, remarks } = req.body;
     const orgId = req.headers['x-organization-id'] || req.body.orgId || 'DSOFFICE_LUNUGAMWEHERA';
 
-    // Verify caller role: Admin or Manager only
+    // Verify caller identity & role (Admins, Managers, OR designated Department Stage 1 / Stage 2 Approvers)
     let callerRole = (req.headers['x-user-role'] || '').toLowerCase();
     let callerName = req.body.actionBy || '';
+    let callerUid = req.body.actionById || '';
+    let callerUsername = '';
+    let callerEmpIdHint = req.body.employeeUserId || '';
 
     // Check token if provided
     if (req.headers.authorization) {
@@ -5586,37 +5926,154 @@ router.post('/leave/requests/:id/action', async (req, res) => {
         const tokenStr = req.headers.authorization.replace(/^Bearer\s+/i, '');
         const decoded = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8'));
         if (decoded?.role) callerRole = decoded.role.toLowerCase();
-        if (decoded?.displayName || decoded?.username) callerName = decoded.displayName || decoded.username;
+        if (decoded?.displayName || decoded?.username) callerName = callerName || decoded.displayName || decoded.username;
+        if (decoded?.uid) callerUid = callerUid || decoded.uid;
+        if (decoded?.username) callerUsername = decoded.username;
+        if (decoded?.employeeUserId) callerEmpIdHint = callerEmpIdHint || decoded.employeeUserId;
       } catch (e) {}
     }
 
     // Fallback to body role
     if (!callerRole && req.body.role) callerRole = req.body.role.toLowerCase();
 
-    if (callerRole !== 'super_admin' && callerRole !== 'admin' && callerRole !== 'manager') {
+    const existingReq = await getLeaveRequestById(id);
+    if (!existingReq) {
+      return res.status(404).json({ success: false, error: `Leave request #${id} not found.` });
+    }
+
+    const reqDeptName = String(existingReq.employee_department || existingReq.department || 'General').trim();
+    const deptRecord = await getDepartmentByName(reqDeptName, orgId);
+    const a1Ids = Array.isArray(deptRecord?.approver_1_ids)
+      ? deptRecord.approver_1_ids
+      : String(deptRecord?.approver_1_id || '')
+          .split(',')
+          .map((s) => s.replace(/^emp_/, '').trim())
+          .filter(Boolean);
+    const a2Ids = Array.isArray(deptRecord?.approver_2_ids)
+      ? deptRecord.approver_2_ids
+      : String(deptRecord?.approver_2_id || '')
+          .split(',')
+          .map((s) => s.replace(/^emp_/, '').trim())
+          .filter(Boolean);
+    const hasStage1Approver = a1Ids.length > 0;
+    const hasStage2Confirmer = a2Ids.length > 0;
+
+    const approverCtx = await getApproverAssignmentsForUser(
+      { uid: callerUid, employeeUserId: callerEmpIdHint, username: callerUsername, displayName: callerName },
+      orgId
+    );
+
+    const isSystemAdmin = callerRole === 'super_admin' || callerRole === 'admin';
+    const isManager = callerRole === 'manager';
+    const isStage1ForDept =
+      approverCtx.stage1Departments.some((d) => d.toLowerCase() === reqDeptName.toLowerCase()) ||
+      (hasStage1Approver && approverCtx.employeeUserId && a1Ids.includes(String(approverCtx.employeeUserId)));
+    const isStage2ForDept =
+      approverCtx.stage2Departments.some((d) => d.toLowerCase() === reqDeptName.toLowerCase()) ||
+      (hasStage2Confirmer && approverCtx.employeeUserId && a2Ids.includes(String(approverCtx.employeeUserId)));
+
+    if (!isSystemAdmin && !isManager && !isStage1ForDept && !isStage2ForDept) {
       return res.status(403).json({
         success: false,
-        error: 'Permission denied: Only Administrators and Managers can approve or reject leave requests.'
+        error: `Permission denied: You are not assigned as a Leave Approver or Confirmer for the "${reqDeptName}" department.`
       });
     }
 
     let targetStatus = 'PENDING';
     const act = (action || '').toLowerCase();
-    if (act === 'approve') targetStatus = 'APPROVED';
-    else if (act === 'reject') targetStatus = 'REJECTED';
-    else if (act === 'cancel') targetStatus = 'CANCELLED';
-    else {
-      return res.status(400).json({ success: false, error: `Invalid action "${action}". Allowed: approve, reject, cancel.` });
+
+    // Prevent any user from approving or confirming their own personal leave request
+    if (act !== 'cancel' && approverCtx.employeeUserId && String(approverCtx.employeeUserId) === String(existingReq.user_id)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Self-approval restricted: You cannot approve or confirm your own leave request.'
+      });
     }
 
-    const reviewerDisplayName = callerName || (callerRole === 'admin' ? 'Administrator' : 'Attendance Manager');
+    let stage = null;
+    const curReqStatus = String(existingReq.status || 'PENDING').toUpperCase();
+    if (act === 'approve') {
+      if (hasStage1Approver) {
+        if (!isStage1ForDept) {
+          return res.status(403).json({
+            success: false,
+            error: `Only the assigned Stage 1 Approver (${deptRecord.approver_1_name || 'Employee #' + deptRecord.approver_1_id}) can approve leave requests for "${reqDeptName}".`
+          });
+        }
+      } else if (!isSystemAdmin && !isManager) {
+        return res.status(403).json({
+          success: false,
+          error: `Stage 1 Approval for "${reqDeptName}" requires an assigned Stage 1 Approver or Administrator.`
+        });
+      }
+      stage = 'approve';
+      if (curReqStatus === 'PENDING' && hasStage2Confirmer) {
+        targetStatus = 'AWAITING_CONFIRMATION';
+      } else {
+        targetStatus = 'APPROVED';
+      }
+    } else if (act === 'confirm') {
+      if (hasStage2Confirmer) {
+        if (!isStage2ForDept) {
+          return res.status(403).json({
+            success: false,
+            error: `Only the assigned Stage 2 Confirmer (${deptRecord.approver_2_name || 'Employee #' + deptRecord.approver_2_id}) can confirm leave requests for "${reqDeptName}".`
+          });
+        }
+      } else if (!isSystemAdmin && !isManager) {
+        return res.status(403).json({
+          success: false,
+          error: `Stage 2 Confirmation for "${reqDeptName}" requires an assigned Stage 2 Confirmer or Administrator.`
+        });
+      }
+      stage = 'confirm';
+      targetStatus = 'APPROVED';
+    } else if (act === 'reject') {
+      if (curReqStatus === 'PENDING') {
+        if (hasStage1Approver && !isStage1ForDept) {
+          return res.status(403).json({
+            success: false,
+            error: `Only the assigned Stage 1 Approver (${deptRecord.approver_1_name || 'Employee #' + deptRecord.approver_1_id}) can reject this Stage 1 request.`
+          });
+        }
+        if (!hasStage1Approver && !isSystemAdmin && !isManager) {
+          return res.status(403).json({ success: false, error: 'Only an authorized Stage 1 Approver can reject a Stage 1 pending request.' });
+        }
+      } else if (curReqStatus === 'AWAITING_CONFIRMATION') {
+        if (hasStage2Confirmer && !isStage2ForDept) {
+          return res.status(403).json({
+            success: false,
+            error: `Only the assigned Stage 2 Confirmer (${deptRecord.approver_2_name || 'Employee #' + deptRecord.approver_2_id}) can reject this Stage 2 request.`
+          });
+        }
+        if (!hasStage2Confirmer && !isSystemAdmin && !isManager) {
+          return res.status(403).json({ success: false, error: 'Only an authorized Stage 2 Confirmer can reject a Stage 2 request.' });
+        }
+      }
+      targetStatus = 'REJECTED';
+    } else if (act === 'cancel') {
+      if (!isSystemAdmin && !isManager) {
+        return res.status(403).json({ success: false, error: 'Only System Administrators or Managers can revoke approved leave requests.' });
+      }
+      targetStatus = 'CANCELLED';
+    } else {
+      return res.status(400).json({ success: false, error: `Invalid action "${action}". Allowed: approve, confirm, reject, cancel.` });
+    }
+
+    const reviewerDisplayName =
+      approverCtx.employeeName ||
+      callerName ||
+      (isSystemAdmin ? 'System Administrator' : isStage2ForDept ? 'Stage 2 Confirmer' : isStage1ForDept ? 'Stage 1 Approver' : 'Attendance Manager');
+    const callerId = approverCtx.employeeUserId || callerUid || (req.user && (req.user.uid || req.user.userId)) || null;
 
     const updated = await updateLeaveRequestStatus({
       id,
       status: targetStatus,
       actionBy: reviewerDisplayName,
+      actionById: callerId,
       actionRemarks: remarks || '',
-      orgId
+      orgId,
+      stage
     });
 
     if (updated) {
@@ -5641,6 +6098,84 @@ router.post('/leave/requests/:id/action', async (req, res) => {
       request: updated,
       aiModel: aiLeaveModel.getModel(orgId)
     });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// DEPARTMENT MANAGEMENT & EMPLOYEE DEPARTMENT ASSIGNMENT
+// -----------------------------------------------------------------------------
+router.get('/departments', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    const includeMembers = req.query.includeMembers === 'true' || req.query.includeMembers === '1';
+    const departments = await getDepartments(orgId, { includeMembers });
+    res.json({ success: true, departments });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/departments', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    const {
+      id, name, code, description, color,
+      approver1Id, approver1Name, approver1Ids, approver1Names,
+      approver2Id, approver2Name, approver2Ids, approver2Names,
+      approver_1_id, approver_1_name, approver_1_ids, approver_1_names,
+      approver_2_id, approver_2_name, approver_2_ids, approver_2_names
+    } = req.body || {};
+
+    const saved = await saveDepartment({
+      id: id ? parseInt(id, 10) : null,
+      orgId,
+      name,
+      code,
+      description,
+      color,
+      approver1Id: approver1Id ?? approver_1_id ?? null,
+      approver1Name: approver1Name ?? approver_1_name ?? null,
+      approver1Ids: approver1Ids ?? approver_1_ids ?? null,
+      approver1Names: approver1Names ?? approver_1_names ?? null,
+      approver2Id: approver2Id ?? approver_2_id ?? null,
+      approver2Name: approver2Name ?? approver_2_name ?? null,
+      approver2Ids: approver2Ids ?? approver_2_ids ?? null,
+      approver2Names: approver2Names ?? approver_2_names ?? null,
+    });
+
+    if (saved) {
+      firebaseService.saveDepartmentToCloud(saved, orgId).catch(() => {});
+    }
+    res.json({ success: true, department: saved });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/departments/:id', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    const id = parseInt(req.params.id, 10);
+    const deleted = await deleteDepartment(id, orgId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: `Department #${id} not found.` });
+    }
+    firebaseService.deleteDepartmentFromCloud(id, orgId).catch(() => {});
+    res.json({ success: true, message: `Department #${id} deleted.` });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/departments/assign-employees', async (req, res) => {
+  try {
+    const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
+    const { departmentName, userIds } = req.body || {};
+    const result = await assignDepartmentToEmployees({ departmentName, userIds, orgId });
+    firebaseService.syncEmployeeDepartmentToCloud(userIds, departmentName, orgId).catch(() => {});
+    res.json({ success: true, ...result });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
