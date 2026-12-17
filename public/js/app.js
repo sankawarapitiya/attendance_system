@@ -361,13 +361,52 @@ function syncAllPartitionBadges(targetOrgId, orgName = null) {
   }
 }
 
+let recordsRequestSeq = 0;
+
 function resetFrontendPartitionCaches(targetOrgId, orgName = null) {
   const cleanOrg = String(targetOrgId || getActiveOrgFilter()).trim().toUpperCase();
   const displayName = orgName || cleanOrg.replace(/_/g, ' ');
 
-  // Reset pagination & registry caches immediately so old partition data never flashes
-  if (state.records) state.records.page = 1;
-  if (state.daily) state.daily.page = 1;
+  // Invalidate any in-flight attendance records requests from the previous partition
+  recordsRequestSeq++;
+
+  // Reset pagination, search, & registry caches immediately so old partition data never flashes
+  if (state.records) {
+    state.records.page = 1;
+    state.records.total = 0;
+    state.records.totalPages = 1;
+    state.records.search = '';
+  }
+  if (state.daily) {
+    state.daily.page = 1;
+    state.daily.total = 0;
+    state.daily.totalPages = 1;
+    state.daily.statusFilter = 'all';
+  }
+  const recSearchEl = document.getElementById('recordSearchInput');
+  if (recSearchEl) recSearchEl.value = '';
+  const dailyBody = document.getElementById('dailyTableBody');
+  if (dailyBody) {
+    dailyBody.innerHTML = `<tr><td colspan="12" class="text-center py-4 text-muted">Loading attendance records for ${escapeHtml(displayName)}...</td></tr>`;
+  }
+  const punchesBody = document.getElementById('recordsTableBody');
+  if (punchesBody) {
+    punchesBody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">Loading punch records for ${escapeHtml(displayName)}...</td></tr>`;
+  }
+  const empBody = document.getElementById('employeesTableBody');
+  if (empBody) {
+    empBody.innerHTML = `<tr><td colspan="18" class="text-center py-4 text-muted">Loading employees for ${escapeHtml(displayName)}...</td></tr>`;
+  }
+  const liveFeed = document.getElementById('liveFeedList');
+  if (liveFeed) {
+    liveFeed.innerHTML = `<div class="feed-empty">Loading live activity for ${escapeHtml(displayName)}...</div>`;
+  }
+  ['countTotal', 'countPresent', 'countAbsent', 'countLate'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '0';
+  });
+  const pagInfo = document.getElementById('paginationInfo');
+  if (pagInfo) pagInfo.textContent = 'Showing 0 to 0 of 0';
   if (state.empRegistry) {
     state.empRegistry.rawList = [];
     state.empRegistry.filteredList = [];
@@ -1322,6 +1361,8 @@ function buildQueryString() {
   if (state.records.endDate) q.set('endDate', state.records.endDate);
   if (state.records.verifyMode !== 'all') q.set('verifyMode', state.records.verifyMode);
   if (state.records.punchState !== 'all') q.set('punchState', state.records.punchState);
+  const org = getActiveOrgFilter();
+  if (org && org !== 'ALL') q.set('orgId', org);
   return q.toString();
 }
 
@@ -1335,7 +1376,9 @@ async function loadRecords() {
 
 async function loadDailyRecords() {
   const tbody = document.getElementById('dailyTableBody');
-  tbody.innerHTML = `<tr><td colspan="12" class="text-center py-4">Loading daily attendance records for all users...</td></tr>`;
+  const reqSeq = ++recordsRequestSeq;
+  const reqOrg = getActiveOrgFilter();
+  if (tbody) tbody.innerHTML = `<tr><td colspan="12" class="text-center py-4">Loading daily attendance records for all users...</td></tr>`;
 
   try {
     const q = new URLSearchParams();
@@ -1347,10 +1390,10 @@ async function loadDailyRecords() {
       q.set('statusFilter', state.daily.statusFilter);
     }
 
-    const org = getActiveOrgFilter();
-    if (org && org !== 'ALL') q.set('orgId', org);
+    if (reqOrg && reqOrg !== 'ALL') q.set('orgId', reqOrg);
     const res = await fetch(`/api/records/daily?${q.toString()}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
+    if (reqSeq !== recordsRequestSeq || getActiveOrgFilter() !== reqOrg) return;
     if (!data.success) throw new Error(data.error);
 
     state.daily.total = data.pagination.total;
@@ -1454,11 +1497,14 @@ function renderDailyTable(records) {
 
 async function loadPunchRecords() {
   const tbody = document.getElementById('recordsTableBody');
-  tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4">Loading punch records...</td></tr>`;
+  const reqSeq = ++recordsRequestSeq;
+  const reqOrg = getActiveOrgFilter();
+  if (tbody) tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4">Loading punch records...</td></tr>`;
 
   try {
     const res = await fetch(`/api/records?${buildQueryString()}`, { headers: getApiAuthHeaders() });
     const data = await res.json();
+    if (reqSeq !== recordsRequestSeq || getActiveOrgFilter() !== reqOrg) return;
     if (!data.success) throw new Error(data.error);
 
     state.records.total = data.pagination.total;
@@ -15320,6 +15366,10 @@ function initSystemAuth() {
             window.PartitionManager.populateDropdowns(null, data.user.orgName || cleanOrgId);
           }
         } catch (e) {}
+
+        // Immediately wipe previous partition's cached DOM rows BEFORE unlocking the UI
+        resetFrontendPartitionCaches(cleanOrgId, data.user.orgName || cleanOrgId);
+        syncAllPartitionBadges(cleanOrgId, data.user.orgName || cleanOrgId);
 
         unlockSystem();
         applyRolePermissions(data.user);

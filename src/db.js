@@ -109,7 +109,7 @@ async function initDatabase() {
 
   await dbRun(`
     CREATE TABLE IF NOT EXISTS employees (
-      user_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
       name TEXT,
       department TEXT DEFAULT 'General',
       role TEXT DEFAULT 'Staff',
@@ -117,9 +117,10 @@ async function initDatabase() {
       email TEXT,
       phone TEXT,
       photo TEXT,
-      org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+      org_id TEXT NOT NULL DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (user_id, org_id)
     )
   `);
 
@@ -171,6 +172,82 @@ async function initDatabase() {
 
   // Ensure is_active is 1 for all existing records
   await dbRun(`UPDATE employees SET is_active = 1 WHERE is_active IS NULL`);
+
+  // One-time safe migration: upgrade single-column PRIMARY KEY (user_id) -> composite PRIMARY KEY (user_id, org_id)
+  // so multiple organization partitions can share overlapping biometric user_ids without overwriting each other.
+  try {
+    const empTableInfo = await dbGet(`SELECT sql FROM sqlite_master WHERE type='table' AND name='employees'`);
+    const empDdl = String(empTableInfo?.sql || '');
+    if (empDdl && !/PRIMARY\s+KEY\s*\(\s*user_id\s*,\s*org_id\s*\)/i.test(empDdl)) {
+      console.log('[DB] Migrating employees table to composite PRIMARY KEY (user_id, org_id) for multi-tenant isolation...');
+      await dbRun(`BEGIN IMMEDIATE TRANSACTION`);
+      try {
+        await dbRun(`
+          CREATE TABLE employees_v2 (
+            user_id TEXT NOT NULL,
+            name TEXT,
+            department TEXT DEFAULT 'General',
+            role TEXT DEFAULT 'Staff',
+            card_no TEXT,
+            email TEXT,
+            phone TEXT,
+            photo TEXT,
+            org_id TEXT NOT NULL DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            shift_id INTEGER DEFAULT 1,
+            employee_service_id TEXT,
+            nic TEXT,
+            title TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            gender TEXT,
+            birthday TEXT,
+            appointment_date TEXT,
+            employment_status TEXT,
+            order_by_id TEXT,
+            is_active INTEGER DEFAULT 1,
+            synced_to_cloud INTEGER DEFAULT 0,
+            cloud_synced_at DATETIME DEFAULT NULL,
+            leave_category_id INTEGER DEFAULT 1,
+            user_group TEXT DEFAULT '',
+            PRIMARY KEY (user_id, org_id)
+          )
+        `);
+        await dbRun(`
+          INSERT OR REPLACE INTO employees_v2 (
+            user_id, name, department, role, card_no, email, phone, photo, org_id,
+            created_at, updated_at, shift_id, employee_service_id, nic, title,
+            first_name, last_name, gender, birthday, appointment_date, employment_status,
+            order_by_id, is_active, synced_to_cloud, cloud_synced_at, leave_category_id, user_group
+          )
+          SELECT
+            TRIM(user_id), name, department, role, card_no, email, phone, photo,
+            UPPER(TRIM(COALESCE(NULLIF(TRIM(org_id), ''), 'DSOFFICE_LUNUGAMWEHERA'))),
+            created_at, updated_at, COALESCE(shift_id, 1), employee_service_id, nic, title,
+            first_name, last_name, gender, birthday, appointment_date, employment_status,
+            order_by_id, COALESCE(is_active, 1), COALESCE(synced_to_cloud, 0), cloud_synced_at,
+            COALESCE(leave_category_id, 1), COALESCE(user_group, '')
+          FROM employees
+          WHERE user_id IS NOT NULL AND TRIM(user_id) != ''
+        `);
+        await dbRun(`DROP TABLE employees`);
+        await dbRun(`ALTER TABLE employees_v2 RENAME TO employees`);
+        await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_org ON employees(org_id)`);
+        await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_leave_category ON employees(leave_category_id)`);
+        await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_user_org ON employees(user_id, org_id)`);
+        await dbRun(`COMMIT`);
+        console.log('[DB] Successfully migrated employees table to PRIMARY KEY (user_id, org_id).');
+      } catch (migErr) {
+        await dbRun(`ROLLBACK`).catch(() => {});
+        console.error('[DB] Failed to migrate employees table:', migErr.message);
+      }
+    } else {
+      await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_user_org ON employees(user_id, org_id)`);
+    }
+  } catch (chkErr) {
+    console.warn('[DB] Employees schema migration check notice:', chkErr.message);
+  }
 
   // User Defined Employee Groups Table
   await dbRun(`
@@ -468,9 +545,8 @@ async function initDatabase() {
       sync_status TEXT DEFAULT 'PENDING',
       cloud_synced_at DATETIME DEFAULT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY(user_id) REFERENCES employees(user_id) ON DELETE CASCADE,
       FOREIGN KEY(leave_type_id) REFERENCES leave_types(id) ON DELETE CASCADE,
-      UNIQUE(user_id, leave_type_id, year)
+      UNIQUE(user_id, leave_type_id, year, org_id)
     )
   `);
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_leave_bal ON employee_leave_balances(user_id, year)`);
@@ -540,7 +616,6 @@ async function initDatabase() {
       cloud_synced_at DATETIME DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY(user_id) REFERENCES employees(user_id) ON DELETE CASCADE,
       FOREIGN KEY(leave_type_id) REFERENCES leave_types(id) ON DELETE RESTRICT
     )
   `);
@@ -559,6 +634,137 @@ async function initDatabase() {
   ];
   for (const sql of leaveReqMigrations) {
     try { await dbRun(sql); } catch (e) {}
+  }
+
+  // One-time safe migration: remove single-column FK REFERENCES employees(user_id) from employee_leave_balances & leave_requests
+  // because employees now uses composite PRIMARY KEY (user_id, org_id) for multi-tenant isolation.
+  try {
+    const elbInfo = await dbGet(`SELECT sql FROM sqlite_master WHERE type='table' AND name='employee_leave_balances'`);
+    if (elbInfo && /REFERENCES\s+employees\s*\(\s*user_id\s*\)/i.test(elbInfo.sql || '')) {
+      console.log('[DB] Migrating employee_leave_balances to remove legacy single-column employee FK...');
+      await dbRun(`PRAGMA foreign_keys = OFF`);
+      await dbRun(`BEGIN IMMEDIATE TRANSACTION`);
+      try {
+        await dbRun(`
+          CREATE TABLE employee_leave_balances_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            leave_type_id INTEGER NOT NULL,
+            year INTEGER NOT NULL,
+            allocated_days REAL NOT NULL DEFAULT 0.0,
+            used_days REAL NOT NULL DEFAULT 0.0,
+            remaining_days REAL NOT NULL DEFAULT 0.0,
+            org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+            sync_status TEXT DEFAULT 'PENDING',
+            cloud_synced_at DATETIME DEFAULT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            carried_forward_days REAL DEFAULT 0.0,
+            notes TEXT DEFAULT '',
+            carried_fwd_cutoff_date DATE DEFAULT NULL,
+            no_pay_days REAL DEFAULT 0.0,
+            auto_deducted_days REAL DEFAULT 0.0,
+            request_deducted_days REAL DEFAULT 0.0,
+            FOREIGN KEY(leave_type_id) REFERENCES leave_types(id) ON DELETE CASCADE,
+            UNIQUE(user_id, leave_type_id, year, org_id)
+          )
+        `);
+        await dbRun(`
+          INSERT OR REPLACE INTO employee_leave_balances_v2 (
+            id, user_id, leave_type_id, year, allocated_days, used_days, remaining_days,
+            org_id, sync_status, cloud_synced_at, updated_at, carried_forward_days, notes,
+            carried_fwd_cutoff_date, no_pay_days, auto_deducted_days, request_deducted_days
+          )
+          SELECT
+            id, user_id, leave_type_id, year, allocated_days, used_days, remaining_days,
+            UPPER(TRIM(COALESCE(NULLIF(TRIM(org_id), ''), 'DSOFFICE_LUNUGAMWEHERA'))),
+            sync_status, cloud_synced_at, updated_at,
+            COALESCE(carried_forward_days, 0.0), COALESCE(notes, ''),
+            carried_fwd_cutoff_date, COALESCE(no_pay_days, 0.0),
+            COALESCE(auto_deducted_days, 0.0), COALESCE(request_deducted_days, 0.0)
+          FROM employee_leave_balances
+        `);
+        await dbRun(`DROP TABLE employee_leave_balances`);
+        await dbRun(`ALTER TABLE employee_leave_balances_v2 RENAME TO employee_leave_balances`);
+        await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_leave_bal ON employee_leave_balances(user_id, year)`);
+        await dbRun(`CREATE INDEX IF NOT EXISTS idx_emp_leave_bal_org ON employee_leave_balances(org_id)`);
+        await dbRun(`COMMIT`);
+        console.log('[DB] Migrated employee_leave_balances cleanly.');
+      } catch (e) {
+        await dbRun(`ROLLBACK`).catch(() => {});
+        console.error('[DB] Failed migrating employee_leave_balances:', e.message);
+      }
+      await dbRun(`PRAGMA foreign_keys = ON`);
+    }
+
+    const lrInfo = await dbGet(`SELECT sql FROM sqlite_master WHERE type='table' AND name='leave_requests'`);
+    if (lrInfo && /REFERENCES\s+employees\s*\(\s*user_id\s*\)/i.test(lrInfo.sql || '')) {
+      console.log('[DB] Migrating leave_requests to remove legacy single-column employee FK...');
+      await dbRun(`PRAGMA foreign_keys = OFF`);
+      await dbRun(`BEGIN IMMEDIATE TRANSACTION`);
+      try {
+        await dbRun(`
+          CREATE TABLE leave_requests_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            leave_type_id INTEGER NOT NULL,
+            start_date DATE NOT NULL,
+            end_date DATE NOT NULL,
+            days_requested REAL NOT NULL DEFAULT 1.0,
+            day_type TEXT DEFAULT 'FULL_DAY',
+            reason TEXT,
+            emergency_contact TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            action_by TEXT,
+            action_at DATETIME,
+            action_remarks TEXT,
+            qualifying_date DATE DEFAULT NULL,
+            compensatory_source_type TEXT DEFAULT NULL,
+            org_id TEXT DEFAULT 'DSOFFICE_LUNUGAMWEHERA',
+            sync_status TEXT DEFAULT 'PENDING',
+            cloud_synced_at DATETIME DEFAULT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            approved_by_id TEXT DEFAULT NULL,
+            approved_by TEXT DEFAULT NULL,
+            approved_at DATETIME DEFAULT NULL,
+            approval_remarks TEXT DEFAULT NULL,
+            confirmed_by_id TEXT DEFAULT NULL,
+            confirmed_by TEXT DEFAULT NULL,
+            confirmed_at DATETIME DEFAULT NULL,
+            confirmation_remarks TEXT DEFAULT NULL,
+            FOREIGN KEY(leave_type_id) REFERENCES leave_types(id) ON DELETE RESTRICT
+          )
+        `);
+        await dbRun(`
+          INSERT INTO leave_requests_v2 (
+            id, user_id, leave_type_id, start_date, end_date, days_requested, day_type,
+            reason, emergency_contact, status, action_by, action_at, action_remarks,
+            qualifying_date, compensatory_source_type, org_id, sync_status, cloud_synced_at,
+            created_at, updated_at, approved_by_id, approved_by, approved_at, approval_remarks,
+            confirmed_by_id, confirmed_by, confirmed_at, confirmation_remarks
+          )
+          SELECT
+            id, user_id, leave_type_id, start_date, end_date, days_requested, day_type,
+            reason, emergency_contact, status, action_by, action_at, action_remarks,
+            qualifying_date, compensatory_source_type,
+            UPPER(TRIM(COALESCE(NULLIF(TRIM(org_id), ''), 'DSOFFICE_LUNUGAMWEHERA'))),
+            sync_status, cloud_synced_at, created_at, updated_at,
+            approved_by_id, approved_by, approved_at, approval_remarks,
+            confirmed_by_id, confirmed_by, confirmed_at, confirmation_remarks
+          FROM leave_requests
+        `);
+        await dbRun(`DROP TABLE leave_requests`);
+        await dbRun(`ALTER TABLE leave_requests_v2 RENAME TO leave_requests`);
+        await dbRun(`COMMIT`);
+        console.log('[DB] Migrated leave_requests cleanly.');
+      } catch (e) {
+        await dbRun(`ROLLBACK`).catch(() => {});
+        console.error('[DB] Failed migrating leave_requests:', e.message);
+      }
+      await dbRun(`PRAGMA foreign_keys = ON`);
+    }
+  } catch (fkMigErr) {
+    console.warn('[DB] Leave tables FK migration check notice:', fkMigErr.message);
   }
 
   // Departments Table (supports Manage Departments + 2-member Leave Approval & Confirmation workflow)
@@ -1133,7 +1339,7 @@ async function upsertEmployees(users, defaultOrgId = null) {
       const stmt = db.prepare(`
         INSERT INTO employees (user_id, name, card_no, org_id)
         VALUES (?, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
+        ON CONFLICT(user_id, org_id) DO UPDATE SET
           name = CASE
             WHEN (employees.name IS NULL OR TRIM(employees.name) = '' OR TRIM(employees.name) = TRIM(employees.user_id))
                  AND (excluded.name IS NOT NULL AND TRIM(excluded.name) != '')
@@ -1145,12 +1351,6 @@ async function upsertEmployees(users, defaultOrgId = null) {
                  AND (employees.card_no IS NULL OR TRIM(employees.card_no) = '' OR TRIM(employees.card_no) = '0')
             THEN excluded.card_no
             ELSE employees.card_no
-          END,
-          org_id = CASE
-            WHEN (employees.org_id IS NULL OR TRIM(employees.org_id) = '')
-                 AND (excluded.org_id IS NOT NULL AND TRIM(excluded.org_id) != '')
-            THEN excluded.org_id
-            ELSE employees.org_id
           END,
           updated_at = CURRENT_TIMESTAMP
       `);
@@ -1277,6 +1477,7 @@ async function getUnsyncedAttendance(limit = 500, orgId = null, dateRange = null
            e.card_no
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE (a.synced_to_cloud = 0 OR a.synced_to_cloud IS NULL)
   `;
   const params = [];
@@ -1336,14 +1537,20 @@ async function getUnsyncedEmployees(limit = 500, orgId = null) {
 }
 
 // Mark employees as synced to cloud
-async function markEmployeesCloudSynced(userIds = []) {
+async function markEmployeesCloudSynced(userIds = [], orgId = null) {
   if (!userIds || userIds.length === 0) return 0;
   const placeholders = userIds.map(() => '?').join(',');
-  const res = await dbRun(`
+  let sql = `
     UPDATE employees
     SET synced_to_cloud = 1, cloud_synced_at = CURRENT_TIMESTAMP
     WHERE user_id IN (${placeholders})
-  `, userIds);
+  `;
+  const params = [...userIds];
+  if (orgId && orgId !== 'ALL') {
+    sql += ` AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`;
+    params.push(String(orgId).trim().toUpperCase());
+  }
+  const res = await dbRun(sql, params);
   return res.changes || 0;
 }
 
@@ -1360,6 +1567,7 @@ async function getAttendanceByDateRange(startDate, endDate, onlyUnsynced = false
            e.card_no
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE a.punch_time >= ? AND a.punch_time <= ?
   `;
   const params = [startStr, endStr];
@@ -3999,7 +4207,7 @@ async function upsertEmployeesFromCloud(employeesList = [], targetOrgId = 'DSOFF
           shift_id, user_group,
           synced_to_cloud, cloud_synced_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
+        ON CONFLICT(user_id, org_id) DO UPDATE SET
           name = CASE WHEN excluded.name IS NOT NULL AND TRIM(excluded.name) != '' THEN excluded.name ELSE employees.name END,
           department = CASE WHEN excluded.department IS NOT NULL AND TRIM(excluded.department) != '' AND (employees.department IS NULL OR TRIM(employees.department) IN ('', 'General') OR excluded.department != 'General') THEN excluded.department ELSE employees.department END,
           role = CASE WHEN excluded.role IS NOT NULL AND TRIM(excluded.role) != '' AND (employees.role IS NULL OR TRIM(employees.role) IN ('', 'Staff') OR excluded.role != 'Staff') THEN excluded.role ELSE employees.role END,
@@ -4757,8 +4965,8 @@ async function markEmployeeGroupsCloudSynced(groupIds = []) {
 async function getOrganizationPartitions() {
   const partitions = await dbAll(`
     SELECT p.*,
-      (SELECT COUNT(*) FROM employees e WHERE COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = p.org_id) as employee_count,
-      (SELECT COUNT(*) FROM attendance_records a LEFT JOIN employees e ON a.user_id = e.user_id WHERE COALESCE(e.org_id, a.org_id, 'DSOFFICE_LUNUGAMWEHERA') = p.org_id) as record_count
+      (SELECT COUNT(*) FROM employees e WHERE UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(p.org_id))) as employee_count,
+      (SELECT COUNT(*) FROM attendance_records a WHERE UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(p.org_id))) as record_count
     FROM organization_partitions p
     ORDER BY p.is_active DESC, p.created_at ASC
   `);
@@ -4880,13 +5088,14 @@ async function getPrunableAttendanceCount(cutoffDate, orgId = 'ALL', requireSync
     SELECT COUNT(a.id) as count 
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE a.punch_time <= ?
   `;
   const params = [cutoffDate];
 
   if (orgId && orgId !== 'ALL') {
-    query += ` AND (COALESCE(e.org_id, a.org_id) = ? OR a.org_id IS NULL)`;
-    params.push(orgId);
+    query += ` AND (UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`;
+    params.push(String(orgId).trim().toUpperCase());
   }
 
   if (requireSynced) {
@@ -4903,17 +5112,18 @@ async function getPrunableAttendanceRecords(cutoffDate, orgId = 'ALL', requireSy
       a.id, a.user_sn, a.user_id, a.punch_time, a.verify_mode, a.verify_name,
       a.punch_state, a.punch_state_name, a.work_code, a.temperature, a.mask_status,
       a.device_ip, a.device_sn, a.source, a.synced_to_cloud, a.cloud_synced_at,
-      COALESCE(e.org_id, a.org_id) as org_id,
+      COALESCE(a.org_id, e.org_id) as org_id,
       e.user_id as emp_code, e.name, e.first_name, e.last_name, e.department, e.role
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     WHERE a.punch_time <= ?
   `;
   const params = [cutoffDate];
 
   if (orgId && orgId !== 'ALL') {
-    query += ` AND (COALESCE(e.org_id, a.org_id) = ? OR a.org_id IS NULL)`;
-    params.push(orgId);
+    query += ` AND (UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`;
+    params.push(String(orgId).trim().toUpperCase());
   }
 
   if (requireSynced) {

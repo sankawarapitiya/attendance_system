@@ -1807,7 +1807,7 @@ class FirebaseService {
         }
 
         await this._commitRestWrites(writes);
-        await markEmployeesCloudSynced(syncedUserIds);
+        await markEmployeesCloudSynced(syncedUserIds, orgId);
         totalSynced += syncedUserIds.length;
       }
 

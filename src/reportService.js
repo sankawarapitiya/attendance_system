@@ -121,6 +121,7 @@ async function generateDailyReport(targetDate, { userId = null, search = '', sta
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
     WHERE ${conds.join(' AND ')}
     ORDER BY a.punch_time ASC
@@ -263,6 +264,7 @@ async function generateWeeklyReport(startDateStr, endDateStr, { userId = null, s
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
     WHERE ${conds.join(' AND ')}
     ORDER BY a.punch_time ASC
@@ -475,6 +477,7 @@ async function generateMonthlyReport(yearMonthStr, { userId = null, search = '',
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
     WHERE ${conds.join(' AND ')}
     ORDER BY a.punch_time ASC
@@ -989,6 +992,7 @@ async function generateMultiMonthReport(monthsInput, { userId = null, search = '
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
     WHERE ${conds.join(' AND ')}
     ORDER BY a.punch_time ASC
@@ -1537,8 +1541,19 @@ async function getUserCalculatedAttendance(userId, options = {}) {
   const contextStartStr = startDateStr.slice(0, 7) + '-01';
 
   // 5. Query punches and holidays
-  const targetOrg = (query && query.orgId) || (employee && employee.org_id) || null;
+  const targetOrg = (options && options.orgId) || (emp && emp.org_id) || null;
   const holidays = await getHolidaysByOrg(targetOrg);
+
+  const punchConds = [
+    `a.user_id = ?`,
+    `strftime('%Y-%m-%d', a.punch_time) >= ?`,
+    `strftime('%Y-%m-%d', a.punch_time) <= ?`
+  ];
+  const punchParams = [uid, contextStartStr, endDateStr];
+  if (targetOrg && targetOrg !== 'ALL' && targetOrg !== 'all') {
+    punchConds.push(`UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`);
+    punchParams.push(String(targetOrg).trim().toUpperCase());
+  }
 
   const punchSql = `
     SELECT 
@@ -1554,13 +1569,12 @@ async function getUserCalculatedAttendance(userId, options = {}) {
       s.work_days, s.color as shift_color
     FROM attendance_records a
     LEFT JOIN employees e ON a.user_id = e.user_id
+      AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
     LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
-    WHERE a.user_id = ?
-      AND strftime('%Y-%m-%d', a.punch_time) >= ?
-      AND strftime('%Y-%m-%d', a.punch_time) <= ?
+    WHERE ${punchConds.join(' AND ')}
     ORDER BY a.punch_time ASC
   `;
-  const contextRecords = await dbAll(punchSql, [uid, contextStartStr, endDateStr]);
+  const contextRecords = await dbAll(punchSql, punchParams);
 
   // 6. Compute daily attendance summary using shiftEngine
   const leaveSql = `

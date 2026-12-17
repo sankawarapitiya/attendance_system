@@ -261,13 +261,22 @@
       } catch (err) {
         console.error('[PARTITION] Error switching partition:', err.message);
         if (window.showToast) {
-          window.showToast(`Error switching partition: ${err.message}`, 'error');
-        } else {
-          alert('Error switching partition: ' + err.message);
+          window.showToast(`Partition sync notice: ${err.message}`, 'warning');
         }
-        // Revert to previous org on failure
-        this.setActivePartition(currentOrg);
-        this.populateDropdowns();
+        // If this was a forced login/tenant switch (or user is bound to cleanOrgId),
+        // NEVER revert back to another partition's data — keep cleanOrgId and load local data!
+        const isTenantLocked = window.RBAC && window.RBAC.getUser() && !window.RBAC.isSuperAdmin();
+        if (force || isTenantLocked) {
+          this.setActivePartition(cleanOrgId);
+          this.populateDropdowns(null, hintOrgName || cleanOrgId);
+          if (typeof window.triggerPartitionReload === 'function') {
+            await window.triggerPartitionReload(cleanOrgId, hintOrgName || cleanOrgId, null).catch(() => {});
+          }
+        } else {
+          // Revert to previous org on interactive super_admin switch failure
+          this.setActivePartition(currentOrg);
+          this.populateDropdowns();
+        }
       } finally {
         isSwitching = false;
       }

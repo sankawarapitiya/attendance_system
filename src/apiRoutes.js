@@ -239,6 +239,7 @@ const LICENSE_EXEMPT_EXACT = new Set([
   '/license/sync',
   '/license/download',
   '/partition/list',
+  '/partition/switch',
   '/auth/login',
   '/auth/logout',
   '/auth/me',
@@ -372,15 +373,19 @@ router.get(['/health', '/status'], async (req, res) => {
 // 1. Dashboard summary stats
 router.get('/stats', async (req, res) => {
   try {
-    const orgId = req.query.orgId || req.headers['x-organization-id'];
+    const rawOrg = (req.user && req.user.role !== 'super_admin')
+      ? req.user.orgId
+      : (req.query.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req));
+    const orgId = rawOrg ? String(rawOrg).trim().toUpperCase() : '';
     let totalRecordsRow, todayRecordsRow, totalEmployeesRow, latestPunch, dataCoverageRow;
 
-    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+    if (orgId && orgId !== 'ALL') {
       totalRecordsRow = await dbGet(`
         SELECT COUNT(*) as count 
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
-        WHERE COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
+        WHERE UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?
       `, [orgId]);
 
       dataCoverageRow = await dbGet(`
@@ -393,24 +398,27 @@ router.get('/stats', async (req, res) => {
           COUNT(DISTINCT strftime('%Y-%m-%d', a.punch_time)) as total_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
-        WHERE COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
+        WHERE UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?
       `, [orgId]);
 
       todayRecordsRow = await dbGet(`
         SELECT COUNT(*) as count, COUNT(DISTINCT a.user_id) as unique_users
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
         WHERE strftime('%Y-%m-%d', a.punch_time) = strftime('%Y-%m-%d', 'now', 'localtime')
-          AND COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
+          AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?
       `, [orgId]);
 
-      totalEmployeesRow = await dbGet(`SELECT COUNT(*) as count FROM employees WHERE COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?`, [orgId]);
+      totalEmployeesRow = await dbGet(`SELECT COUNT(*) as count FROM employees WHERE UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [orgId]);
 
       latestPunch = await dbGet(`
         SELECT a.*, e.name as employee_name
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
-        WHERE COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
+        WHERE UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?
         ORDER BY a.punch_time DESC LIMIT 1
       `, [orgId]);
     } else {
@@ -435,6 +443,7 @@ router.get('/stats', async (req, res) => {
         SELECT a.*, e.name as employee_name
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
         ORDER BY a.punch_time DESC LIMIT 1
       `);
     }
@@ -517,8 +526,8 @@ function buildRecordsQuery(query) {
     queryParams.push(term, term, term, term, term, term);
   }
   if (query.orgId && query.orgId !== 'ALL' && query.orgId !== 'all') {
-    conditions.push(`(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?)`);
-    queryParams.push(query.orgId);
+    conditions.push(`(UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`);
+    queryParams.push(String(query.orgId).trim().toUpperCase());
   }
 
   const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -532,9 +541,11 @@ router.get('/records', async (req, res) => {
     const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 50));
     const offset = (page - 1) * limit;
 
-    const orgId = req.query.orgId || req.headers['x-organization-id'];
-    const queryParamsObj = { ...req.query };
-    if (orgId && !queryParamsObj.orgId) queryParamsObj.orgId = orgId;
+    const rawOrg = (req.user && req.user.role !== 'super_admin')
+      ? req.user.orgId
+      : (req.query.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req));
+    const orgId = rawOrg ? String(rawOrg).trim().toUpperCase() : '';
+    const queryParamsObj = { ...req.query, orgId };
 
     const { whereSql, queryParams } = buildRecordsQuery(queryParamsObj);
 
@@ -542,6 +553,7 @@ router.get('/records', async (req, res) => {
       SELECT COUNT(*) as total
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       ${whereSql}
     `;
     const countRow = await dbGet(countSql, queryParams);
@@ -563,6 +575,7 @@ router.get('/records', async (req, res) => {
         s.work_days, s.color as shift_color
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       ${whereSql}
       ORDER BY a.punch_time DESC
@@ -580,8 +593,8 @@ router.get('/records', async (req, res) => {
       const dates = [...new Set(records.map(r => String(r.punch_time).slice(0, 10)))];
       const months = [...new Set(dates.map(d => d.slice(0, 7)))];
 
-      const contextOrgClause = (orgId && orgId !== 'ALL' && orgId !== 'all')
-        ? ` AND COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?`
+      const contextOrgClause = (orgId && orgId !== 'ALL')
+        ? ` AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`
         : '';
       const contextSql = `
         SELECT 
@@ -594,6 +607,7 @@ router.get('/records', async (req, res) => {
           s.work_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
         LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
         WHERE strftime('%Y-%m', a.punch_time) IN (${months.map(() => '?').join(',')})
           AND a.user_id IN (${userIds.map(() => '?').join(',')})
@@ -680,9 +694,11 @@ router.get('/records', async (req, res) => {
 router.get('/records/export', async (req, res) => {
   try {
     const format = (req.query.format || 'xlsx').toLowerCase();
-    const orgId = req.query.orgId || req.headers['x-organization-id'];
-    const queryParamsObj = { ...req.query };
-    if (orgId && !queryParamsObj.orgId) queryParamsObj.orgId = orgId;
+    const rawOrg = (req.user && req.user.role !== 'super_admin')
+      ? req.user.orgId
+      : (req.query.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req));
+    const orgId = rawOrg ? String(rawOrg).trim().toUpperCase() : '';
+    const queryParamsObj = { ...req.query, orgId };
 
     const { whereSql, queryParams } = buildRecordsQuery(queryParamsObj);
 
@@ -701,6 +717,7 @@ router.get('/records/export', async (req, res) => {
         s.work_days
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       ${whereSql}
       ORDER BY a.punch_time DESC
@@ -712,7 +729,10 @@ router.get('/records/export', async (req, res) => {
     let graceHelper;
     if (records.length > 0) {
       const userIds = [...new Set(records.map(r => r.user_id))];
-      const todayYm = String(todayStr).slice(0, 7);
+      const months = [...new Set(records.map(r => String(r.punch_time).slice(0, 7)))];
+      const contextOrgClause = (orgId && orgId !== 'ALL')
+        ? ` AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`
+        : '';
       const contextSql = `
         SELECT 
           a.id, a.user_id, a.punch_time, a.punch_state,
@@ -724,12 +744,16 @@ router.get('/records/export', async (req, res) => {
           s.work_days
         FROM attendance_records a
         LEFT JOIN employees e ON a.user_id = e.user_id
+          AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
         LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
-        WHERE strftime('%Y-%m', a.punch_time) = ?
+        WHERE strftime('%Y-%m', a.punch_time) IN (${months.map(() => '?').join(',')})
           AND a.user_id IN (${userIds.map(() => '?').join(',')})
+          ${contextOrgClause}
         ORDER BY a.punch_time ASC
       `;
-      const contextRecords = await dbAll(contextSql, [todayYm, ...userIds]);
+      const contextParams = [...months, ...userIds];
+      if (contextOrgClause) contextParams.push(orgId);
+      const contextRecords = await dbAll(contextSql, contextParams);
       graceHelper = buildMonthlyGraceAndLateMap(contextRecords, holidays);
     } else {
       graceHelper = buildMonthlyGraceAndLateMap([], holidays);
@@ -808,7 +832,10 @@ router.get('/records/daily', async (req, res) => {
     let startDate = req.query.startDate || '';
     let endDate = req.query.endDate || '';
     const quickDate = req.query.quickDate || '';
-    const orgId = req.query.orgId || req.headers['x-organization-id'];
+    const rawOrg = (req.user && req.user.role !== 'super_admin')
+      ? req.user.orgId
+      : (req.query.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req));
+    const orgId = rawOrg ? String(rawOrg).trim().toUpperCase() : '';
 
     // If quickDate is 'all', show across all records
     const isAllRecords = (quickDate === 'all' && !startDate && !endDate && !targetDate);
@@ -822,8 +849,8 @@ router.get('/records/daily', async (req, res) => {
     const conditions = [];
     const queryParams = [];
 
-    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
-      conditions.push(`(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?)`);
+    if (orgId && orgId !== 'ALL') {
+      conditions.push(`(UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`);
       queryParams.push(orgId);
     }
 
@@ -864,6 +891,7 @@ router.get('/records/daily', async (req, res) => {
         s.work_days, s.color as shift_color
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       ${whereSql}
       ORDER BY a.punch_time ASC
@@ -875,8 +903,8 @@ router.get('/records/daily', async (req, res) => {
     // Fetch all employees to include all enrolled users
     const empConditions = [];
     const empParams = [];
-    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
-      empConditions.push(`(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?)`);
+    if (orgId && orgId !== 'ALL') {
+      empConditions.push(`(UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`);
       empParams.push(orgId);
     }
     if (req.query.userId) {
@@ -968,7 +996,10 @@ router.get('/records/daily/export', async (req, res) => {
     let startDate = req.query.startDate || '';
     let endDate = req.query.endDate || '';
     const quickDate = req.query.quickDate || '';
-    const orgId = req.query.orgId || req.headers['x-organization-id'];
+    const rawOrg = (req.user && req.user.role !== 'super_admin')
+      ? req.user.orgId
+      : (req.query.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req));
+    const orgId = rawOrg ? String(rawOrg).trim().toUpperCase() : '';
 
     const isAllRecords = (quickDate === 'all' && !startDate && !endDate && !targetDate);
 
@@ -979,8 +1010,8 @@ router.get('/records/daily/export', async (req, res) => {
     const conditions = [];
     const queryParams = [];
 
-    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
-      conditions.push(`(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?)`);
+    if (orgId && orgId !== 'ALL') {
+      conditions.push(`(UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`);
       queryParams.push(orgId);
     }
 
@@ -1021,6 +1052,7 @@ router.get('/records/daily/export', async (req, res) => {
         s.work_days
       FROM attendance_records a
       LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
       ${whereSql}
       ORDER BY a.punch_time ASC
@@ -1032,8 +1064,8 @@ router.get('/records/daily/export', async (req, res) => {
 
     const empConditions = [];
     const empParams = [];
-    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
-      empConditions.push(`(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA') = ?)`);
+    if (orgId && orgId !== 'ALL') {
+      empConditions.push(`(UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?)`);
       empParams.push(orgId);
     }
     if (req.query.userId) {
@@ -2141,7 +2173,7 @@ router.get('/employees/export', async (req, res) => {
       LEFT JOIN attendance_records a ON e.user_id = a.user_id
         AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       ${whereClause}
-      GROUP BY e.user_id
+      GROUP BY e.user_id, e.org_id
       ORDER BY CAST(e.user_id AS INTEGER) ASC, e.user_id ASC
     `, params);
 
@@ -2329,7 +2361,7 @@ router.post('/employees/upload', async (req, res) => {
           user_id, name, department, role, email, phone, shift_id,
           employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, card_no, user_group, org_id, synced_to_cloud, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
+        ON CONFLICT(user_id, org_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
           role = excluded.role,
@@ -2473,7 +2505,7 @@ router.get('/employees', async (req, res) => {
       LEFT JOIN attendance_records a ON e.user_id = a.user_id
         AND UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
       ${whereClause}
-      GROUP BY e.user_id
+      GROUP BY e.user_id, e.org_id
       ORDER BY CAST(e.user_id AS INTEGER) ASC, e.user_id ASC
     `, params);
 
@@ -2555,13 +2587,21 @@ router.get(['/employees/:id', '/v1/users/:id', '/users/:id', '/v1/users/:userId'
 router.post('/employees/:id/toggle-active', async (req, res) => {
   try {
     const userId = req.params.id;
-    const emp = await dbGet(`SELECT user_id, name, is_active FROM employees WHERE user_id = ?`, [userId]);
+    const reqOrgId = (req.user && req.user.role !== 'super_admin')
+      ? String(req.user.orgId || '').trim().toUpperCase()
+      : String(req.body?.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req) || '').trim().toUpperCase();
+    const emp = (reqOrgId && reqOrgId !== 'ALL')
+      ? await dbGet(`SELECT user_id, name, is_active, org_id FROM employees WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [userId, reqOrgId])
+      : await dbGet(`SELECT user_id, name, is_active, org_id FROM employees WHERE user_id = ?`, [userId]);
     if (!emp) {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
     const current = emp.is_active !== undefined && emp.is_active !== null ? emp.is_active : 1;
     const newStatus = current === 1 ? 0 : 1;
-    await dbRun(`UPDATE employees SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`, [newStatus, userId]);
+    await dbRun(
+      `UPDATE employees SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`,
+      [newStatus, userId, String(emp.org_id || reqOrgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase()]
+    );
     res.json({
       success: true,
       user_id: userId,
@@ -2581,9 +2621,6 @@ const handleEmployeeSave = async (req, res) => {
     }
     const user_id = String(rawUserId).trim();
 
-    // Fetch existing employee to preserve omitted fields on partial updates
-    const existing = await dbGet(`SELECT * FROM employees WHERE user_id = ?`, [user_id]);
-
     const {
       name, department, role, email, phone, photo, shift_id, syncToDevice = true,
       employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active,
@@ -2594,7 +2631,15 @@ const handleEmployeeSave = async (req, res) => {
     const cleanHeaderOrg = (req.headers['x-organization-id'] && String(req.headers['x-organization-id']).trim().toUpperCase() !== 'ALL')
       ? String(req.headers['x-organization-id']).trim().toUpperCase()
       : '';
-    const employeeOrgId = cleanBodyOrg || (existing && existing.org_id ? String(existing.org_id).trim().toUpperCase() : '') || cleanHeaderOrg || await resolveActiveOrgId(req);
+    const employeeOrgId = (req.user && req.user.role !== 'super_admin')
+      ? String(req.user.orgId || '').trim().toUpperCase()
+      : (cleanBodyOrg || cleanHeaderOrg || await resolveActiveOrgId(req));
+
+    // Fetch existing employee strictly within this organization partition
+    const existing = await dbGet(
+      `SELECT * FROM employees WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`,
+      [user_id, employeeOrgId]
+    );
     const activeVal = is_active !== undefined ? (is_active ? 1 : 0) : (existing ? existing.is_active : 1);
     const leaveCatId = (req.body.leave_category_id ?? req.body.leaveCategoryId) !== undefined
       ? (parseInt(req.body.leave_category_id ?? req.body.leaveCategoryId, 10) || 1)
@@ -2648,7 +2693,7 @@ const handleEmployeeSave = async (req, res) => {
           user_id, name, department, role, email, phone, photo, shift_id,
           employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, card_no, org_id, synced_to_cloud, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
+        ON CONFLICT(user_id, org_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
           role = excluded.role,
@@ -2681,7 +2726,7 @@ const handleEmployeeSave = async (req, res) => {
           user_id, name, department, role, email, phone, shift_id,
           employee_service_id, nic, title, first_name, last_name, gender, birthday, appointment_date, employment_status, order_by_id, is_active, leave_category_id, user_group, card_no, org_id, synced_to_cloud, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
+        ON CONFLICT(user_id, org_id) DO UPDATE SET
           name = excluded.name,
           department = excluded.department,
           role = excluded.role,
@@ -2809,24 +2854,36 @@ router.delete(['/employees/:id', '/v1/users/:id', '/users/:id'], async (req, res
     const deleteFromDevice = req.body?.deleteFromDevice !== false && req.query?.deleteFromDevice !== 'false';
     const deleteAttendance = req.body?.deleteAttendance === true || req.query?.deleteAttendance === 'true';
 
-    // 1. Verify employee exists in database
-    const emp = await dbGet(`SELECT user_id, name, employee_service_id, department, role, org_id FROM employees WHERE user_id = ?`, [userId]);
+    const reqOrgId = (req.user && req.user.role !== 'super_admin')
+      ? String(req.user.orgId || '').trim().toUpperCase()
+      : String(req.body?.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req) || '').trim().toUpperCase();
+
+    // 1. Verify employee exists in database (scoped to partition)
+    const emp = (reqOrgId && reqOrgId !== 'ALL')
+      ? await dbGet(`SELECT user_id, name, employee_service_id, department, role, org_id FROM employees WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`, [userId, reqOrgId])
+      : await dbGet(`SELECT user_id, name, employee_service_id, department, role, org_id FROM employees WHERE user_id = ?`, [userId]);
     if (!emp) {
       return res.status(404).json({ success: false, error: `Employee with User ID ${userId} not found` });
     }
+    const orgId = String(emp.org_id || reqOrgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
 
-    // 2. Optionally purge historical attendance punch records
+    // 2. Optionally purge historical attendance punch records (scoped to partition)
     let recordsDeleted = 0;
     if (deleteAttendance) {
-      const attResult = await dbRun(`DELETE FROM attendance_records WHERE user_id = ?`, [userId]);
+      const attResult = await dbRun(
+        `DELETE FROM attendance_records WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`,
+        [userId, orgId]
+      );
       recordsDeleted = attResult.changes || 0;
     }
 
-    // 3. Delete from employees registry
-    await dbRun(`DELETE FROM employees WHERE user_id = ?`, [userId]);
+    // 3. Delete from employees registry (scoped to partition)
+    await dbRun(
+      `DELETE FROM employees WHERE user_id = ? AND UPPER(TRIM(COALESCE(org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = ?`,
+      [userId, orgId]
+    );
 
     // 3b. Delete from Cloud Firestore (employee profile + optional cloud attendance records)
-    const orgId = emp.org_id || req.body?.orgId || req.headers['x-organization-id'] || await resolveActiveOrgId(req);
     firebaseService.deleteEmployeeFromCloud(userId, orgId, deleteAttendance).catch(e => {
       console.warn(`[FIREBASE] Background delete employee ${userId} notice:`, e.message);
     });
