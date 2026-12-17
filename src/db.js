@@ -1643,12 +1643,21 @@ async function saveSystemUser(userData) {
   const role = userData.role || 'staff';
   const orgId = (userData.org_id || userData.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
   const phone = userData.phone || '';
-  const passwordHash = userData.password || userData.password_hash || 'password123';
+  const rawPassword =
+    userData.password !== undefined && userData.password !== null
+      ? String(userData.password).trim()
+      : userData.password_hash !== undefined && userData.password_hash !== null
+      ? String(userData.password_hash).trim()
+      : '';
+  const existing = userData.uid
+    ? await dbGet(`SELECT uid FROM system_users WHERE uid = ? LIMIT 1`, [uid])
+    : null;
+  const passwordHash = existing ? rawPassword : (rawPassword || '123456');
   const firebaseUid = userData.firebase_uid || userData.firebaseUid || null;
 
   await dbRun(`
     INSERT INTO system_users (uid, email, username, password_hash, display_name, role, org_id, phone, firebase_uid, is_active)
-    VALUES (?, ?, ?, COALESCE(NULLIF(?, ''), '123456'), ?, ?, ?, ?, ?, 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     ON CONFLICT(uid) DO UPDATE SET
       email = excluded.email,
       username = excluded.username,
@@ -1659,7 +1668,7 @@ async function saveSystemUser(userData) {
       phone = excluded.phone,
       firebase_uid = COALESCE(excluded.firebase_uid, system_users.firebase_uid),
       updated_at = CURRENT_TIMESTAMP
-  `, [uid, email, username, passwordHash, passwordHash, displayName, role, orgId, phone, firebaseUid]);
+  `, [uid, email, username, passwordHash, displayName, role, orgId, phone, firebaseUid]);
 
   return getSystemUserByUid(uid, orgId);
 }

@@ -198,7 +198,7 @@ function resolveRouteRbacRequirement(method, reqPath) {
   if (p.startsWith('/shifts') || p.startsWith('/holidays')) {
     return { moduleKey: 'shifts_holidays', minLevel: 'manage' };
   }
-  if (p.startsWith('/settings') || p.startsWith('/system-users') || p.startsWith('/users') || p.startsWith('/maintenance') || p.startsWith('/rbac/policy')) {
+  if (p.startsWith('/settings') || p.startsWith('/system-users') || p === '/auth/users' || p.startsWith('/auth/users/') || p.startsWith('/users') || p.startsWith('/maintenance') || p.startsWith('/rbac/policy')) {
     return { moduleKey: 'api_settings', minLevel: 'manage' };
   }
   return null;
@@ -208,7 +208,8 @@ router.use(async (req, res, next) => {
   const requirement = resolveRouteRbacRequirement(req.method, req.path);
   if (!requirement) return next();
 
-  const headerRole = String(req.headers['x-user-role'] || req.body?.role || '').trim().toLowerCase();
+  const isUserMgmtRoute = req.path === '/auth/users' || req.path.startsWith('/auth/users/');
+  const headerRole = String(req.headers['x-user-role'] || (isUserMgmtRoute ? '' : req.body?.role) || '').trim().toLowerCase();
   if (!req.user && !headerRole) {
     return next();
   }
@@ -5059,10 +5060,11 @@ router.post('/auth/users', async (req, res) => {
       console.warn('[AUTH] Error syncing saved user to cloud:', err.message);
     });
 
+    const { password_hash: _hiddenPasswordHash, ...safeUser } = saved || {};
     res.json({
       success: true,
       message: `User "${saved.display_name}" created/updated with role "${saved.role}" under organization "${targetOrg}" in system_users`,
-      user: saved
+      user: safeUser
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
