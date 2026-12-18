@@ -1768,7 +1768,8 @@ router.post('/device/test', async (req, res) => {
 
     // If an explicit IP was requested (e.g. from the Add/Edit Terminal modal), probe directly to auto-identify model
     if (body.ip) {
-      const client = new SpeedFaceClient(ip, port, 6000, localAddress);
+      const commKey = body.comm_key !== undefined ? body.comm_key : (body.commKey !== undefined ? body.commKey : null);
+      const client = new SpeedFaceClient(ip, port, 6000, localAddress, commKey);
       const connInfo = await client.testConnection({ retries: 2 });
       return res.json({
         success: Boolean(connInfo && connInfo.success),

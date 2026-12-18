@@ -62,11 +62,26 @@ async function getOrDetectLocalAddress(preferredIp, targetDeviceIp = '192.168.10
 }
 
 let isSyncing = false;
+let syncStartedAt = 0;
 let isHealthChecking = false;
 let isFleetHealthChecking = false;
 let activeSyncIp = null;
 let activeClient = null;
 let stopSyncRequested = false;
+
+const SYNC_STALE_LOCK_MS = 180000;
+function resetStaleDeviceSyncLockIfNeeded() {
+  if (isSyncing && syncStartedAt && (Date.now() - syncStartedAt > SYNC_STALE_LOCK_MS)) {
+    console.warn(`[SYNC] Detected stale device sync lock (>${Math.round(SYNC_STALE_LOCK_MS / 1000)}s); aborting and resetting isSyncing.`);
+    if (activeClient) {
+      try { activeClient.abort(); } catch (e) {}
+    }
+    isSyncing = false;
+    syncStartedAt = 0;
+    activeSyncIp = null;
+    activeClient = null;
+  }
+}
 let syncTimer = null;
 let healthCheckTimer = null;
 let cloudSyncTimer = null;
@@ -183,7 +198,7 @@ async function checkTerminalHealth(termOrId, localAddress = null, options = {}) 
       } catch (e) {}
     }
     localAddress = await getOrDetectLocalAddress(localAddress, deviceIp);
-    const client = new SpeedFaceClient(deviceIp, devicePort, 6000, localAddress);
+    const client = new SpeedFaceClient(deviceIp, devicePort, 6000, localAddress, terminal.comm_key);
     const hasFullIdentity = Boolean(
       terminal.model &&
       terminal.model !== 'Auto-Detect' &&
@@ -455,6 +470,7 @@ async function syncTerminal(termId) {
  * Synchronize all enabled terminals in the fleet where auto_sync = 1.
  */
 async function syncAllTerminals(orgIdOrOpts = null) {
+  resetStaleDeviceSyncLockIfNeeded();
   if (isSyncing) return { success: false, message: 'A synchronization is already in progress' };
   const opts = (orgIdOrOpts && typeof orgIdOrOpts === 'object') ? orgIdOrOpts : { orgId: orgIdOrOpts };
   let targetOrg = (opts.orgId && opts.orgId !== 'ALL' && opts.orgId !== 'all') ? String(opts.orgId).trim().toUpperCase() : null;
@@ -679,12 +695,14 @@ async function clearTerminalLogs(terminalId, overrideLocalAddress = null) {
 }
 
 async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, localAddress = null, terminalId = null, terminalName = null, options = {}) {
+  resetStaleDeviceSyncLockIfNeeded();
   if (isSyncing) {
     return { success: false, message: 'A synchronization is already in progress' };
   }
 
   const isAutoCycle = Boolean(options && options.auto);
   isSyncing = true;
+  syncStartedAt = Date.now();
   activeSyncIp = deviceIp;
   stopSyncRequested = false;
   lastSyncStatus.status = 'SYNCING';
@@ -697,8 +715,11 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
     } catch (e) {}
   }
 
+  const existingTermEarly = terminalId
+    ? await getTerminalById(terminalId).catch(() => null)
+    : await getTerminalByIp(deviceIp).catch(() => null);
   localAddress = await getOrDetectLocalAddress(localAddress, deviceIp);
-  const client = new SpeedFaceClient(deviceIp, devicePort, 10000, localAddress);
+  const client = new SpeedFaceClient(deviceIp, devicePort, 10000, localAddress, existingTermEarly?.comm_key ?? null);
   activeClient = client;
   const startTime = Date.now();
 
@@ -810,7 +831,7 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
         console.log(`[SYNC] Synced ${users.length} users into employee registry (${targetOrgId}).`);
       }
     } catch (uErr) {
-      console.warn('[SYNC] Notice: User list retrieval:', uErr.message);
+      console.warn('[SYNC] Notice: User list retrieval:', uErr?.message || uErr?.err?.message || String(uErr));
     }
 
     if (stopSyncRequested) {
@@ -935,20 +956,21 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
       };
     }
 
+    const errMsg = err?.message || err?.err?.message || String(err || 'Unknown sync error');
     lastSyncStatus.status = 'ERROR';
     lastSyncStatus.deviceOnline = false;
-    lastSyncStatus.error = err.message;
+    lastSyncStatus.error = errMsg;
 
-    console.error(`[SYNC] Sync failed:`, err.message);
+    console.error(`[SYNC] Sync failed:`, errMsg);
 
     await dbRun(
       `INSERT INTO sync_logs (sync_type, status, records_synced, total_records, message) VALUES (?, ?, ?, ?, ?)`,
-      ['DIRECT_SYNC', 'FAILED', 0, 0, err.message]
+      ['DIRECT_SYNC', 'FAILED', 0, 0, errMsg]
     );
 
     notifyWs('SYNC_STATUS', {
       status: 'ERROR',
-      error: err.message,
+      error: errMsg,
       deviceOnline: false
     });
 
@@ -956,15 +978,16 @@ async function syncFromDevice(deviceIp = '192.168.10.15', devicePort = 4370, loc
       online: false,
       ip: deviceIp,
       port: devicePort,
-      error: err.message
+      error: errMsg
     });
 
     return {
       success: false,
-      error: err.message
+      error: errMsg
     };
   } finally {
     isSyncing = false;
+    syncStartedAt = 0;
     activeSyncIp = null;
     activeClient = null;
   }

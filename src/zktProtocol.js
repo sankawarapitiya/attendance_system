@@ -3,7 +3,57 @@ const os = require('os');
 const ZKLib = require('node-zklib');
 const { COMMANDS, REQUEST_DATA, MAX_CHUNK } = require('node-zklib/constants');
 const { createTCPHeader, decodeTCPHeader, checkNotEventTCP } = require('node-zklib/utils');
-const { getVerifyModeName, getPunchStateName } = require('./db');
+const { getVerifyModeName, getPunchStateName, getTerminalByIp } = require('./db');
+
+/**
+ * Generates the 4-byte ZKTeco CMD_AUTH payload from a numeric Comm Key and active sessionId.
+ * Standard ZKTeco protocol algorithm: reverse 32 bits of key, add sessionId, XOR with 'ZKSO',
+ * swap 16-bit halves, and obfuscate with ticks byte.
+ */
+function makeCommKey(key, sessionId, ticks = 50) {
+  const numKey = parseInt(key, 10) || 0;
+  const numSession = parseInt(sessionId, 10) || 0;
+  let k = 0;
+  for (let i = 0; i < 32; i++) {
+    if (numKey & (1 << i)) {
+      k = ((k << 1) | 1) >>> 0;
+    } else {
+      k = (k << 1) >>> 0;
+    }
+  }
+  k = (k + numSession) >>> 0;
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(k, 0);
+  buf[0] ^= 0x5a; // 'Z'
+  buf[1] ^= 0x4b; // 'K'
+  buf[2] ^= 0x53; // 'S'
+  buf[3] ^= 0x4f; // 'O'
+  const h0 = buf.readUInt16LE(0);
+  const h1 = buf.readUInt16LE(2);
+  buf.writeUInt16LE(h1, 0);
+  buf.writeUInt16LE(h0, 2);
+  const b = ticks & 0xff;
+  buf[0] ^= b;
+  buf[1] ^= b;
+  buf[2] = b;
+  buf[3] ^= b;
+  return buf;
+}
+
+function formatZkError(err) {
+  if (!err) return 'Unknown ZKTeco error';
+  if (typeof err === 'string') return err;
+  if (err.message) return err.message;
+  if (err.err && err.err.message) return err.err.message;
+  if (err.err && typeof err.err === 'string') return err.err;
+  if (err.command) return `ZKTeco command failed (${err.command})`;
+  try {
+    const s = JSON.stringify(err);
+    return s && s !== '{}' ? s : 'ZKTeco protocol error';
+  } catch (_) {
+    return String(err);
+  }
+}
 
 // Per-IP TCP serialization lock so two requests never collide on a single-session ZKTeco device
 const _deviceLocks = new Map();
@@ -209,11 +259,14 @@ function encodeZKTime(date = new Date()) {
 }
 
 class SpeedFaceClient {
-  constructor(ip = '192.168.10.15', port = 4370, timeout = 7000, localAddress = null) {
+  constructor(ip = '192.168.10.15', port = 4370, timeout = 7000, localAddress = null, commKey = null) {
     this.ip = ip;
     this.port = parseInt(port, 10) || 4370;
     this.timeout = timeout;
     this.localAddress = localAddress;
+    this.commKey = (commKey !== undefined && commKey !== null && String(commKey).trim() !== '')
+      ? String(commKey).trim()
+      : null;
   }
 
   createInstance() {
@@ -277,6 +330,40 @@ class SpeedFaceClient {
 
         connectWith(validBindAddr);
       });
+    };
+
+    // Support ZKTeco Comm Key authentication (CMD_ACK_UNAUTH -> CMD_AUTH) automatically
+    const self = this;
+    zk.zklibTcp.connect = async function() {
+      const reply = await this.executeCmd(COMMANDS.CMD_CONNECT, '');
+      if (!reply || reply.length < 2) {
+        throw new Error('NO_REPLY_ON_CMD_CONNECT');
+      }
+      const cmdId = reply.readUInt16LE(0);
+      if (cmdId === COMMANDS.CMD_ACK_OK) {
+        return true;
+      }
+      if (cmdId === COMMANDS.CMD_ACK_UNAUTH) {
+        let resolvedKey = self.commKey;
+        if (resolvedKey === null) {
+          try {
+            const term = await getTerminalByIp(self.ip);
+            if (term && term.comm_key !== null && term.comm_key !== undefined && String(term.comm_key).trim() !== '') {
+              resolvedKey = String(term.comm_key).trim();
+            }
+          } catch (e) {}
+        }
+        const authBuf = makeCommKey(resolvedKey || 0, this.sessionId);
+        const authReply = await this.executeCmd(COMMANDS.CMD_AUTH, authBuf);
+        const authCmd = (authReply && authReply.length >= 2) ? authReply.readUInt16LE(0) : null;
+        if (authCmd !== COMMANDS.CMD_ACK_OK) {
+          const authErr = new Error(`Terminal authentication failed (CMD_ACK_UNAUTH -> ${authCmd || 'NO_REPLY'}). Check Comm Key for ${self.ip}:${self.port}`);
+          authErr.code = 'ZK_UNAUTH';
+          throw authErr;
+        }
+        return true;
+      }
+      throw new Error(`Unexpected CMD_CONNECT reply: ${cmdId}`);
     };
 
     this.activeZk = zk;
@@ -372,7 +459,7 @@ class SpeedFaceClient {
           try {
             info = await zk.getInfo();
           } catch (err) {
-            console.warn('Could not get full info:', err.message);
+            console.warn('Could not get full info:', formatZkError(err));
           }
 
           // Query device time
@@ -427,7 +514,7 @@ class SpeedFaceClient {
         success: false,
         ip: this.ip,
         port: this.port,
-        error: (lastErr && lastErr.message) || 'Connection failed'
+        error: formatZkError(lastErr) || 'Connection failed'
       };
     });
   }
