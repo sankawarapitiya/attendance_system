@@ -116,3 +116,94 @@ AttendanceV5L/
 | `/api/settings` | `GET/POST` | Read or update device IP, port, and sync interval |
 | `/api/network-ips` | `GET` | List host machine local IP addresses |
 | `/ws` | `WebSocket`| Real-time live punch events (`LIVE_PUNCH`) |
+
+
+---
+
+# 📖 Complete User Guide (Web App & Mobile App)
+
+This guide covers every workflow across the **Attendance System Web Dashboard** (`http://localhost:8088`) and the companion **Mobile App** (Android, iOS & Web at `http://localhost:8081`), synchronized in real time via Cloud Firestore.
+
+## 1. User Roles & Permissions Overview
+
+| Role | Web App Access | Mobile App Access | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Super Admin / Admin** | Full access | Full access | System Settings, Licensing, Cloud Sync, RBAC Matrix, Departments & Approvers, Leave Policies, Bulk Delete, Overrides |
+| **Manager** | Operations & Reports | Org-wide view | Reports, Team Calendar (all departments), Leave Pipeline, Work Cover overlap override |
+| **Stage 1 Approver** | Assigned Dept Approvals | Assigned Dept Approvals | Approve/Reject Stage 1 (`Pending`) requests for assigned department(s). Own leave requests bypass Stage 1 straight to Stage 2 |
+| **Stage 2 Confirmer** | Assigned Dept Confirmations | Assigned Dept Confirmations | Final Confirm/Reject (`Awaiting Confirmation`) requests; triggers final leave balance deduction |
+| **Staff Member** | Personal / Restricted | Personal + Own Department | Apply for leave, view own balances & biometric attendance, view own department & Work Cover duties |
+
+## 2. End-to-End Leave & Work Cover Workflow
+
+```mermaid
+flowchart TD
+  A["Employee Applies for Leave<br/>(Web or Mobile)"] --> B{"Work Cover Policy<br/>on Leave Type"}
+  B -- "Mandatory" --> C["Must select Work Cover Person<br/>(Own Dept first + Search)"]
+  B -- "Optional" --> D["Optional Work Cover selection"]
+  B -- "Not Required" --> E["Work Cover hidden"]
+  C --> F{"Applicant is Stage 1<br/>Approver?"}
+  D --> F
+  E --> F
+  F -- "No (Regular Staff)" --> G["Status: PENDING<br/>Notifies Stage 1 Approver + Work Cover"]
+  G --> H["Stage 1 Approves"]
+  H --> I["Status: AWAITING CONFIRMATION<br/>Notifies Stage 2 Confirmer"]
+  F -- "Yes (Stage 1 Approver)" --> J["Stage 1 Bypassed<br/>Straight to AWAITING CONFIRMATION"]
+  J --> I
+  I --> K["Stage 2 Confirms"]
+  K --> L["Status: APPROVED<br/>Balance Deducted & Synced"]
+```
+
+**Key Built-In Business Rules:**
+- **No Self-Approval**: No user can approve or confirm their own leave request.
+- **Stage 1 Approver Direct-to-Stage-2**: When a Stage 1 Approver applies for leave, Stage 1 is automatically marked **Skipped** and the request routes straight to the **Stage 2 Confirmer** (or Admin/Manager fallback if no Stage 2 Confirmer is assigned).
+- **Work Cover Same-Day Protection**: An employee assigned as **Work Cover** on an active leave cannot apply for leave on overlapping dates themselves — only a **Manager or Admin** can submit overlapping leave on their behalf.
+
+## 3. Attendance System Web App Guide (`http://localhost:8088`)
+
+### 3.1 Biometric Terminals, Records & Reports
+- **Device / Terminals**: Configure ZKTeco SpeedFace IP/Port (`4370`) and **Comm Key** (automatic `CMD_AUTH` handshake), run **Test Connection**, and sync logs with stale-lock protection.
+- **Working Shifts**: Configure shift start/end times, Full-Day Hours, Morning Grace, **Late Cover End**, Short Leaves, Half-Day, and Overtime rules, then **Push to Cloud**.
+- **Reports**: Generate single-month or paginated **Multi-Month Reports** with custom organization letterhead and Excel/CSV export.
+
+### 3.2 Leave Management
+1. **Leave Requests**:
+   - Click **Apply for Leave** and select a **Work Cover Person** (visibility/requirement controlled per Leave Type).
+   - Review 2-stage approvals (clicking the stage column opens the full timeline modal, showing `Skipped (Stage 1 Approver)` when bypassed).
+   - **Bulk Select & Delete (Admin/Manager)**: Use the header **Select All** or row checkboxes and click **`🗑️ Delete Selected (N)`** to delete requests from SQLite & Firestore and automatically refund approved days.
+2. **Departments, Members & Approvers**:
+   - View live KPI counts (**Departments**, **Total Members**, **General / Unassigned**) and full member lists per department.
+   - Click **`+ Assign Members to Department`** (or **`+ Assign`** on any department card) for bulk member assignment with filters (*Not in Target*, *General / Unassigned*, *All Staff*).
+   - Use the inline **`⇄ Move to...`** dropdown on any member row for 1-click re-assignment between departments.
+   - Click **`⚙️ Manage Departments & Approvers`** to add/edit departments and Stage 1 / Stage 2 approvers.
+3. **Employee Leave Balances**:
+   - Run **Calculate Yearly Leave** or use **Manual Adjustment** — edits sync immediately to Cloud Firestore via single-employee push so the mobile app updates right away.
+4. **Leave Policies & Categories**:
+   - Edit any Leave Type to set its **Work Cover Person Policy** (`Optional`, `Mandatory`, or `Not Required`) and click **Push to Cloud**.
+
+### 3.3 Categorized System Settings
+Organized into 5 tabbed categories (plus **View All**):
+1. **User Management & Security**: Organization User Management, Mobile App Users Management, RBAC Permissions Matrix, Session Idle Timeout.
+2. **Cloud Settings**: Firebase Firestore Cloud Sync & Partition management.
+3. **Licensing & Organization**: System Licensing & Activation, Organization & Report Letterhead Details.
+4. **System Monitoring & Updates**: Production System Health & Diagnostics (uptime, memory, WAL, WebSockets, live logs), Git Software Updates.
+5. **Backup, Maintenance & Reset**: System Backup & Snapshots, Automated SQLite Pruning & Cold Storage Export, Data Management & System Reset.
+
+## 4. Mobile App Guide (`http://localhost:8081` & Android/iOS)
+
+- **Intro Video**: Plays the short 9:16 intro video on first launch with an end-of-video logo reveal (`splash-logo.png`), Sound On/Off toggle, and Skip Intro. Replay anytime via **Profile → Watch App Intro Video**.
+- **Dashboard**:
+  - Live **Leave Balance Rings** (pull down to refresh).
+  - **Biometric Attendance**: Live **Full-Day Cover Time Countdown** with completion chime/notification (auto-hides after check-out punch or on a new day). **Double-tap `Daily`** to switch to **Monthly** view, and **swipe right** (or tap **‹ Prev**) for previous months.
+- **Apply Leave**: Searchable **Work Cover Person** dropdown listing **own department members first**, then other departments; Stage 1 Approver direct-to-Stage-2 notice; same-day Work Cover overlap protection.
+- **Approvals & Notifications**: Leave Type & Work Cover badges on all cards; Header Notification Bell for all users combining **Approvals** and **Work Cover** assignments.
+- **Departments & Team**: Staff members see only **My Dept** (Managers/Admins see all departments); dedicated **`Cover` (Work Covered For)** tab lists all active work cover duties.
+
+## 5. Quick Troubleshooting
+
+| Issue | Resolution |
+| :--- | :--- |
+| **Balance edited on Web not showing on Mobile** | Ensure `node server.js` is running and Firebase Cloud Sync is connected; pull down to refresh on Mobile Dashboard. |
+| **Cannot apply for leave on a specific date** | Check **Team → Cover** on mobile to see if you are assigned as Work Cover on that date. Ask a Manager/Admin for an override if needed. |
+| **Work Cover dropdown is required / missing** | Configure **Work Cover Person Policy** under **Web → Leave Management → Leave Policies**, then click **Push to Cloud**. |
+| **Intro video does not play in Expo Go** | `expo-video` requires a development/release build (`eas build --profile development` or `npx expo run:android`). |

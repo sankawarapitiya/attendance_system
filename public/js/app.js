@@ -19663,6 +19663,11 @@ function renderLeaveRequestsTable(requests) {
 
     return `
       <tr>
+        <td style="text-align: center;">
+          ${canDeleteWeb
+            ? `<input type="checkbox" class="chk-leave-req-row" value="${r.id}" onchange="updateBulkDeleteLeaveButton()" style="width: 15px; height: 15px; accent-color: #dc2626; cursor: pointer;" title="Select Request #${r.id}">`
+            : ''}
+        </td>
         <td style="text-align: center; font-family: monospace; font-size: 0.76rem; color: #64748b;">#${r.id}</td>
         <td>
           <div style="display: flex; align-items: center; gap: 8px;">
@@ -19718,7 +19723,100 @@ function renderLeaveRequestsTable(requests) {
       </tr>
     `;
   }).join('');
+
+  const chkAll = document.getElementById('chkSelectAllLeaveRequests');
+  if (chkAll) {
+    chkAll.checked = false;
+    chkAll.indeterminate = false;
+  }
+  updateBulkDeleteLeaveButton();
 }
+
+function toggleSelectAllLeaveRequests(masterCb) {
+  const checked = Boolean(masterCb && masterCb.checked);
+  document.querySelectorAll('.chk-leave-req-row').forEach(cb => {
+    cb.checked = checked;
+  });
+  updateBulkDeleteLeaveButton();
+}
+
+function updateBulkDeleteLeaveButton() {
+  const allBoxes = Array.from(document.querySelectorAll('.chk-leave-req-row'));
+  const checkedBoxes = allBoxes.filter(cb => cb.checked);
+  const btn = document.getElementById('btnBulkDeleteLeaveRequests');
+  const countEl = document.getElementById('bulkDeleteLeaveCount');
+  const chkAll = document.getElementById('chkSelectAllLeaveRequests');
+
+  if (countEl) countEl.textContent = String(checkedBoxes.length);
+  if (btn) btn.style.display = checkedBoxes.length > 0 ? 'inline-flex' : 'none';
+  if (chkAll) {
+    chkAll.checked = allBoxes.length > 0 && checkedBoxes.length === allBoxes.length;
+    chkAll.indeterminate = checkedBoxes.length > 0 && checkedBoxes.length < allBoxes.length;
+  }
+}
+
+async function bulkDeleteSelectedLeaveRequests() {
+  const selectedIds = Array.from(document.querySelectorAll('.chk-leave-req-row:checked'))
+    .map(cb => parseInt(cb.value, 10))
+    .filter(id => !isNaN(id));
+
+  if (selectedIds.length === 0) return;
+
+  if (!confirm(`Are you sure you want to permanently delete ${selectedIds.length} selected leave request(s)?\n\nApproved leave days will be automatically refunded to employees' leave balances and removed from Cloud Firestore.`)) {
+    return;
+  }
+
+  const btn = document.getElementById('btnBulkDeleteLeaveRequests');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = `Deleting ${selectedIds.length}...`;
+  }
+
+  let deletedCount = 0;
+  let failedCount = 0;
+  const authHeaders = typeof getApiAuthHeaders === 'function' ? getApiAuthHeaders() : {};
+  const org = typeof getActiveOrgFilter === 'function' ? getActiveOrgFilter() : '';
+
+  for (const reqId of selectedIds) {
+    try {
+      const res = await fetch(`/api/leave/requests/${reqId}`, {
+        method: 'DELETE',
+        headers: {
+          ...authHeaders,
+          ...(org ? { 'x-organization-id': org } : {})
+        }
+      });
+      const data = await res.json();
+      if (data && data.success) deletedCount++;
+      else failedCount++;
+    } catch (_) {
+      failedCount++;
+    }
+  }
+
+  if (btn) {
+    btn.disabled = false;
+    btn.innerHTML = `🗑️ Delete Selected (<span id="bulkDeleteLeaveCount">0</span>)`;
+  }
+
+  if (deletedCount > 0) {
+    showToast(
+      failedCount > 0
+        ? `Deleted ${deletedCount} leave request(s); ${failedCount} failed.`
+        : `Deleted ${deletedCount} leave request(s) successfully.`,
+      failedCount > 0 ? 'warning' : 'success'
+    );
+  } else {
+    showToast('Failed to delete selected leave requests.', 'error');
+  }
+
+  await loadLeaveRequests();
+  await loadLeaveRequestStats();
+}
+
+window.toggleSelectAllLeaveRequests = toggleSelectAllLeaveRequests;
+window.updateBulkDeleteLeaveButton = updateBulkDeleteLeaveButton;
+window.bulkDeleteSelectedLeaveRequests = bulkDeleteSelectedLeaveRequests;
 
 // Open Create Leave Request Modal
 async function openCreateLeaveRequestModal(defaultUserId) {

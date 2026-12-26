@@ -5685,8 +5685,12 @@ router.post('/leave/balances/adjust', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Either balances array or leave_type_id is required' });
     }
 
-    // Background push to Firebase Cloud
-    if (firebaseService && typeof firebaseService.syncEmployeeLeaves === 'function') {
+    // Immediate single-employee push to Firebase Cloud so mobile app updates instantly
+    if (firebaseService && typeof firebaseService.syncSingleEmployeeBalance === 'function') {
+      await firebaseService.syncSingleEmployeeBalance(targetUserId, yr, orgId).catch(e => {
+        console.warn('[FIREBASE] Single employee leave balance push notice:', e.message);
+      });
+    } else if (firebaseService && typeof firebaseService.syncEmployeeLeaves === 'function') {
       firebaseService.syncEmployeeLeaves({ orgId, year: yr }).catch(e => {
         console.warn('[FIREBASE] Background employee leave balance push notice:', e.message);
       });
@@ -5790,7 +5794,11 @@ router.put('/leave/balances/:userId', async (req, res) => {
       orgId
     });
 
-    if (firebaseService && typeof firebaseService.syncEmployeeLeaves === 'function') {
+    if (firebaseService && typeof firebaseService.syncSingleEmployeeBalance === 'function') {
+      await firebaseService.syncSingleEmployeeBalance(userId, yr, orgId).catch(e => {
+        console.warn('[FIREBASE] Single employee leave balance push notice:', e.message);
+      });
+    } else if (firebaseService && typeof firebaseService.syncEmployeeLeaves === 'function') {
       firebaseService.syncEmployeeLeaves({ orgId, year: yr }).catch(e => {
         console.warn('[FIREBASE] Background employee leave balance push notice:', e.message);
       });

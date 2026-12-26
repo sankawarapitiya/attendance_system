@@ -85,6 +85,7 @@ async function main() {
   const payload = {
     version: opts.version,
     versionCode: opts.versionCode,
+    minVersion: opts.forceUpdate ? opts.version : undefined,
     apkUrl: opts.apkUrl,
     folderUrl: opts.folderUrl,
     directDownloadUrl: driveInfo.directDownloadUrl,
@@ -92,9 +93,11 @@ async function main() {
     releaseDate: new Date().toISOString().slice(0, 10),
     releaseNotes: opts.releaseNotes,
     forceUpdate: opts.forceUpdate,
+    strictLatestOnly: opts.forceUpdate,
     updatedAt: new Date().toISOString(),
     updatedBy: 'Admin (AttendanceApp_Releases CLI)',
   };
+  if (!payload.minVersion) delete payload.minVersion;
 
   console.log(`Publishing update v${payload.version} (Build ${payload.versionCode}) to org "${opts.orgId}"...`);
 
