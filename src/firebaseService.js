@@ -2761,7 +2761,9 @@ class FirebaseService {
                 carryForwardDays: t.carry_forward_days,
                 isPaid: Boolean(t.is_paid),
                 color: t.color,
-                description: t.description || ''
+                description: t.description || '',
+                workCoverMode: t.work_cover_mode || 'optional',
+                work_cover_mode: t.work_cover_mode || 'optional'
               })),
               syncedAt: nowIso
             };
@@ -2862,7 +2864,8 @@ class FirebaseService {
             pendingDays,
             notes: b.notes || '',
             color: b.leave_type_color,
-            isPaid: Boolean(b.type_is_paid)
+            isPaid: Boolean(b.type_is_paid),
+            workCoverMode: b.work_cover_mode || 'optional'
           };
         }),
         updatedAt: nowIso
@@ -3111,7 +3114,9 @@ class FirebaseService {
         carryForwardDays: t.carry_forward_days,
         isPaid: Boolean(t.is_paid),
         color: t.color,
-        description: t.description || ''
+        description: t.description || '',
+        workCoverMode: t.work_cover_mode || 'optional',
+        work_cover_mode: t.work_cover_mode || 'optional'
       })),
       syncedAt: nowIso
     };
@@ -3240,6 +3245,8 @@ class FirebaseService {
     const emergencyContact = request.emergency_contact || request.emergencyContact || '';
     const qualifyingDate = request.qualifying_date || request.qualifyingDate || null;
     const compSource = request.compensatory_source_type || request.compensatorySourceType || null;
+    const workCoverUserId = request.work_cover_user_id || request.workCoverUserId || null;
+    const workCoverUserName = request.work_cover_user_name || request.workCoverUserName || null;
     const actionBy = request.action_by || request.actionBy || '';
     const actionAt = request.action_at || request.actionAt || null;
     const actionRemarks = request.action_remarks || request.actionRemarks || '';
@@ -3282,6 +3289,12 @@ class FirebaseService {
         qualifying_date: qualifyingDate,
         compensatorySourceType: compSource,
         compensatory_source_type: compSource,
+        workCoverUserId,
+        work_cover_user_id: workCoverUserId,
+        workCoverUserName,
+        work_cover_user_name: workCoverUserName,
+        stage1Bypassed: Boolean(request.stage1_bypassed || request.stage1Bypassed),
+        stage1_bypassed: (request.stage1_bypassed || request.stage1Bypassed) ? 1 : 0,
         status: statusRaw.toLowerCase(),
         status_upper: statusRaw.toUpperCase(),
         actionBy,

@@ -586,6 +586,9 @@ async function initDatabase() {
     await dbRun(`ALTER TABLE leave_types ADD COLUMN is_compensatory_leave INTEGER DEFAULT 0`);
   } catch (e) {}
   try {
+    await dbRun(`ALTER TABLE leave_types ADD COLUMN work_cover_mode TEXT DEFAULT 'optional'`);
+  } catch (e) {}
+  try {
     await dbRun(`UPDATE leave_types SET deduction_priority = 1 WHERE UPPER(code) = 'CAS' AND (deduction_priority IS NULL OR deduction_priority = 1)`);
     await dbRun(`UPDATE leave_types SET deduction_priority = 2 WHERE UPPER(code) = 'MED' AND (deduction_priority IS NULL OR deduction_priority = 1)`);
     await dbRun(`UPDATE leave_types SET deduction_priority = 3 WHERE UPPER(code) = 'ANN' AND (deduction_priority IS NULL OR deduction_priority = 1)`);
@@ -631,6 +634,9 @@ async function initDatabase() {
     `ALTER TABLE leave_requests ADD COLUMN confirmed_by TEXT DEFAULT NULL`,
     `ALTER TABLE leave_requests ADD COLUMN confirmed_at DATETIME DEFAULT NULL`,
     `ALTER TABLE leave_requests ADD COLUMN confirmation_remarks TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN work_cover_user_id TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN work_cover_user_name TEXT DEFAULT NULL`,
+    `ALTER TABLE leave_requests ADD COLUMN stage1_bypassed INTEGER DEFAULT 0`,
   ];
   for (const sql of leaveReqMigrations) {
     try { await dbRun(sql); } catch (e) {}
@@ -2213,6 +2219,8 @@ async function saveLeaveType(typeData) {
   const description = typeData.description || (isDutyLeave ? 'Official Duty Leave (No quota - approved requests are not counted as leave)' : (isCompensatoryLeave ? 'Compensatory Leave (Earned Comp-Off - No Quota)' : ''));
   const deductionPriority = isQuotaExempt ? 99 : parseInt(typeData.deduction_priority ?? 1, 10);
   const enableAutoDeduct = isQuotaExempt ? 0 : (typeData.enable_auto_deduct !== undefined ? (typeData.enable_auto_deduct ? 1 : 0) : 1);
+  const rawWorkCoverMode = String(typeData.work_cover_mode ?? typeData.workCoverMode ?? 'optional').trim().toLowerCase();
+  const workCoverMode = ['none', 'optional', 'mandatory'].includes(rawWorkCoverMode) ? rawWorkCoverMode : 'optional';
   const rawId = parseInt(typeData.id, 10);
 
   // Mark parent category as pending sync
@@ -2223,28 +2231,30 @@ async function saveLeaveType(typeData) {
       UPDATE leave_types SET
         name = ?, code = ?, days_allowed = ?, carry_forward_days = ?,
         is_paid = ?, color = ?, description = ?, deduction_priority = ?,
-        enable_auto_deduct = ?, is_duty_leave = ?, is_compensatory_leave = ?, updated_at = CURRENT_TIMESTAMP
+        enable_auto_deduct = ?, is_duty_leave = ?, is_compensatory_leave = ?, work_cover_mode = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `, [name, code, daysAllowed, carryForwardDays, isPaid, color, description, deductionPriority, enableAutoDeduct, isDutyLeave, isCompensatoryLeave, rawId]);
+    `, [name, code, daysAllowed, carryForwardDays, isPaid, color, description, deductionPriority, enableAutoDeduct, isDutyLeave, isCompensatoryLeave, workCoverMode, rawId]);
     return {
       id: rawId, category_id: categoryId, name, code, days_allowed: daysAllowed,
       carry_forward_days: carryForwardDays, is_paid: isPaid, color, description,
       deduction_priority: deductionPriority, enable_auto_deduct: enableAutoDeduct,
-      is_duty_leave: isDutyLeave, is_compensatory_leave: isCompensatoryLeave
+      is_duty_leave: isDutyLeave, is_compensatory_leave: isCompensatoryLeave,
+      work_cover_mode: workCoverMode
     };
   } else {
     const res = await dbRun(`
       INSERT INTO leave_types (
         category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description,
-        deduction_priority, enable_auto_deduct, is_duty_leave, is_compensatory_leave
+        deduction_priority, enable_auto_deduct, is_duty_leave, is_compensatory_leave, work_cover_mode
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [categoryId, name, code, daysAllowed, carryForwardDays, isPaid, color, description, deductionPriority, enableAutoDeduct, isDutyLeave, isCompensatoryLeave]);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [categoryId, name, code, daysAllowed, carryForwardDays, isPaid, color, description, deductionPriority, enableAutoDeduct, isDutyLeave, isCompensatoryLeave, workCoverMode]);
     return {
       id: res.lastID, category_id: categoryId, name, code, days_allowed: daysAllowed,
       carry_forward_days: carryForwardDays, is_paid: isPaid, color, description,
       deduction_priority: deductionPriority, enable_auto_deduct: enableAutoDeduct,
-      is_duty_leave: isDutyLeave, is_compensatory_leave: isCompensatoryLeave
+      is_duty_leave: isDutyLeave, is_compensatory_leave: isCompensatoryLeave,
+      work_cover_mode: workCoverMode
     };
   }
 }
@@ -2362,7 +2372,8 @@ async function getEmployeeLeaveBalances(userId, year) {
       COALESCE(t.deduction_priority, 1) as deduction_priority,
       COALESCE(t.enable_auto_deduct, 1) as enable_auto_deduct,
       COALESCE(t.is_duty_leave, 0) as is_duty_leave,
-      COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave
+      COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave,
+      COALESCE(NULLIF(TRIM(t.work_cover_mode), ''), 'optional') as work_cover_mode
     FROM employee_leave_balances b
     JOIN leave_types t ON b.leave_type_id = t.id
     WHERE b.user_id = ? AND b.year = ? AND t.category_id = ?
@@ -2383,7 +2394,8 @@ async function getEmployeeLeaveBalances(userId, year) {
         COALESCE(t.deduction_priority, 1) as deduction_priority,
         COALESCE(t.enable_auto_deduct, 1) as enable_auto_deduct,
         COALESCE(t.is_duty_leave, 0) as is_duty_leave,
-        COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave
+        COALESCE(t.is_compensatory_leave, 0) as is_compensatory_leave,
+        COALESCE(NULLIF(TRIM(t.work_cover_mode), ''), 'optional') as work_cover_mode
       FROM employee_leave_balances b
       JOIN leave_types t ON b.leave_type_id = t.id
       WHERE b.user_id = ? AND b.year = ? AND t.category_id = ?
@@ -2743,19 +2755,21 @@ async function upsertLeaveCategoryFromCloud(data, orgId) {
       const ltPaid = (lt.isPaid !== undefined ? lt.isPaid : lt.is_paid) ? 1 : 0;
       const ltColor = lt.color || '#10b981';
       const ltDesc = lt.description || '';
+      const rawWcMode = String(lt.workCoverMode ?? lt.work_cover_mode ?? 'optional').trim().toLowerCase();
+      const ltWorkCoverMode = ['none', 'optional', 'mandatory'].includes(rawWcMode) ? rawWcMode : 'optional';
 
       const existLt = await dbGet(`SELECT id FROM leave_types WHERE category_id = ? AND name = ?`, [categoryId, ltName]);
       if (existLt) {
         await dbRun(`
           UPDATE leave_types SET
-            code = ?, days_allowed = ?, carry_forward_days = ?, is_paid = ?, color = ?, description = ?, updated_at = CURRENT_TIMESTAMP
+            code = ?, days_allowed = ?, carry_forward_days = ?, is_paid = ?, color = ?, description = ?, work_cover_mode = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `, [ltCode, ltDays, ltCarry, ltPaid, ltColor, ltDesc, existLt.id]);
+        `, [ltCode, ltDays, ltCarry, ltPaid, ltColor, ltDesc, ltWorkCoverMode, existLt.id]);
       } else {
         await dbRun(`
-          INSERT INTO leave_types (category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [categoryId, ltName, ltCode, ltDays, ltCarry, ltPaid, ltColor, ltDesc]);
+          INSERT INTO leave_types (category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description, work_cover_mode)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [categoryId, ltName, ltCode, ltDays, ltCarry, ltPaid, ltColor, ltDesc, ltWorkCoverMode]);
       }
     }
   }
@@ -2833,7 +2847,7 @@ async function markEmployeeBalancesCloudSynced(balanceIds = []) {
 // -------------------------------------------------------------
 
 // Create Leave Request (defaults to PENDING)
-async function createLeaveRequest({ userId, leaveTypeId, startDate, endDate, daysRequested, dayType = 'FULL_DAY', reason = '', emergencyContact = '', qualifyingDate = null, compensatorySourceType = null, orgId }) {
+async function createLeaveRequest({ userId, leaveTypeId, startDate, endDate, daysRequested, dayType = 'FULL_DAY', reason = '', emergencyContact = '', qualifyingDate = null, compensatorySourceType = null, workCoverUserId = null, workCoverUserName = null, allowEmptyMandatoryCover = false, allowWorkCoverOverlapOverride = false, orgId }) {
   const targetOrg = (orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
   const uId = String(userId).trim();
   const ltId = parseInt(leaveTypeId, 10);
@@ -2843,19 +2857,83 @@ async function createLeaveRequest({ userId, leaveTypeId, startDate, endDate, day
   const contact = (emergencyContact || '').trim();
   const qDate = qualifyingDate ? String(qualifyingDate).trim().slice(0, 10) : null;
   const cSource = compensatorySourceType ? String(compensatorySourceType).trim() : null;
+  let wcId = workCoverUserId ? String(workCoverUserId).replace(/^emp_/, '').trim() : null;
+  let wcName = workCoverUserName ? String(workCoverUserName).trim() : null;
 
-  const emp = await dbGet(`SELECT user_id, name, org_id FROM employees WHERE user_id = ?`, [uId]);
+  const emp = await dbGet(`SELECT user_id, name, department, org_id FROM employees WHERE user_id = ?`, [uId]);
   if (!emp) throw new Error(`Employee User #${uId} not found`);
 
-  const lt = await dbGet(`SELECT id, name, days_allowed FROM leave_types WHERE id = ?`, [ltId]);
+  const lt = await dbGet(`SELECT id, name, days_allowed, COALESCE(NULLIF(TRIM(work_cover_mode), ''), 'optional') as work_cover_mode FROM leave_types WHERE id = ?`, [ltId]);
   if (!lt) throw new Error(`Leave type ID ${ltId} not found`);
+
+  // Enforce: a work cover person cannot request leave on overlapping dates unless applied by a Manager or Admin
+  if (!allowWorkCoverOverlapOverride) {
+    const coverConflict = await dbGet(`
+      SELECT r.id, r.start_date, r.end_date, r.status, e.name as applicant_name
+      FROM leave_requests r
+      LEFT JOIN employees e ON r.user_id = e.user_id
+      WHERE TRIM(COALESCE(r.work_cover_user_id, '')) = ?
+        AND UPPER(TRIM(COALESCE(r.status, 'PENDING'))) IN ('PENDING', 'AWAITING_CONFIRMATION', 'APPROVED')
+        AND r.start_date <= ?
+        AND r.end_date >= ?
+      LIMIT 1
+    `, [uId, endDate || startDate, startDate]);
+    if (coverConflict) {
+      const coveredFor = coverConflict.applicant_name || 'a colleague';
+      const rangeStr = coverConflict.start_date === coverConflict.end_date
+        ? coverConflict.start_date
+        : `${coverConflict.start_date} to ${coverConflict.end_date}`;
+      throw new Error(
+        `You are assigned as Work Cover for ${coveredFor} (${rangeStr}). Only a Manager or Admin can apply leave for you on these dates.`
+      );
+    }
+  }
+
+  const wcMode = String(lt.work_cover_mode || 'optional').toLowerCase();
+  if (wcMode === 'none') {
+    wcId = null;
+    wcName = null;
+  } else {
+    if (wcId && wcId === uId) {
+      throw new Error('Work cover person cannot be the same employee applying for leave.');
+    }
+    if (wcId && !wcName) {
+      const wcEmp = await dbGet(`SELECT name FROM employees WHERE user_id = ? LIMIT 1`, [wcId]);
+      if (wcEmp?.name) wcName = wcEmp.name;
+    }
+    if (wcMode === 'mandatory' && !wcId && !allowEmptyMandatoryCover) {
+      throw new Error(`Work cover person is mandatory for "${lt.name}". Please select a colleague from your department.`);
+    }
+  }
+
+  // Check if applicant is an assigned Stage 1 Approver for their department -> bypass Stage 1 directly to Stage 2
+  const empDeptName = String(emp.department || 'General').trim() || 'General';
+  let initialStatus = 'PENDING';
+  let stage1Bypassed = 0;
+  let initialApprovalRemarks = null;
+  try {
+    const deptRec = await getDepartmentByName(empDeptName, targetOrg);
+    const a1Ids = Array.isArray(deptRec?.approver_1_ids)
+      ? deptRec.approver_1_ids.map((id) => String(id).replace(/^emp_/, '').trim()).filter(Boolean)
+      : String(deptRec?.approver_1_id || '')
+          .split(',')
+          .map((s) => s.replace(/^emp_/, '').trim())
+          .filter(Boolean);
+    const cleanApplicantId = uId.replace(/^emp_/, '').trim();
+    if (cleanApplicantId && a1Ids.includes(cleanApplicantId)) {
+      initialStatus = 'AWAITING_CONFIRMATION';
+      stage1Bypassed = 1;
+      initialApprovalRemarks = 'Stage 1 bypassed — applicant is a Stage 1 Approver';
+    }
+  } catch (_) {}
 
   const res = await dbRun(`
     INSERT INTO leave_requests (
       user_id, leave_type_id, start_date, end_date, days_requested, day_type, reason, emergency_contact,
-      qualifying_date, compensatory_source_type, status, org_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
-  `, [uId, ltId, startDate, endDate, days, dType, rsn, contact, qDate, cSource, targetOrg]);
+      qualifying_date, compensatory_source_type, work_cover_user_id, work_cover_user_name,
+      stage1_bypassed, approval_remarks, status, org_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [uId, ltId, startDate, endDate, days, dType, rsn, contact, qDate, cSource, wcId, wcName, stage1Bypassed, initialApprovalRemarks, initialStatus, targetOrg]);
 
   return getLeaveRequestById(res.lastID);
 }
@@ -4390,6 +4468,9 @@ async function upsertLeaveRequestsFromCloud(requestsList = [], targetOrgId = 'DS
     const contact = r.emergencyContact || r.emergency_contact || '';
     const qDate = r.qualifyingDate || r.qualifying_date || null;
     const cSource = r.compensatorySourceType || r.compensatory_source_type || null;
+    const wcId = (r.workCoverUserId || r.work_cover_user_id) ? String(r.workCoverUserId || r.work_cover_user_id).replace(/^emp_/, '').trim() : null;
+    const wcName = (r.workCoverUserName || r.work_cover_user_name) ? String(r.workCoverUserName || r.work_cover_user_name).trim() : null;
+    const stage1Bypassed = (r.stage1Bypassed || r.stage1_bypassed) ? 1 : 0;
     const status = String(r.status || 'PENDING').trim().toUpperCase();
     const reqOrg = (r.organizationId || r.org_id || org).trim().toUpperCase();
     const actionBy = r.actionBy || r.action_by || r.reviewedBy || null;
@@ -4418,9 +4499,9 @@ async function upsertLeaveRequestsFromCloud(requestsList = [], targetOrgId = 'DS
       await dbRun(`
         INSERT INTO leave_requests (
           id, user_id, leave_type_id, start_date, end_date, days_requested, day_type, reason,
-          emergency_contact, qualifying_date, compensatory_source_type, status, org_id,
+          emergency_contact, qualifying_date, compensatory_source_type, work_cover_user_id, work_cover_user_name, stage1_bypassed, status, org_id,
           action_by, action_remarks, action_at, sync_status, cloud_synced_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT(id) DO UPDATE SET
           user_id = excluded.user_id,
           leave_type_id = excluded.leave_type_id,
@@ -4432,6 +4513,9 @@ async function upsertLeaveRequestsFromCloud(requestsList = [], targetOrgId = 'DS
           emergency_contact = excluded.emergency_contact,
           qualifying_date = excluded.qualifying_date,
           compensatory_source_type = excluded.compensatory_source_type,
+          work_cover_user_id = COALESCE(excluded.work_cover_user_id, leave_requests.work_cover_user_id),
+          work_cover_user_name = COALESCE(excluded.work_cover_user_name, leave_requests.work_cover_user_name),
+          stage1_bypassed = MAX(COALESCE(excluded.stage1_bypassed, 0), COALESCE(leave_requests.stage1_bypassed, 0)),
           status = excluded.status,
           org_id = excluded.org_id,
           action_by = COALESCE(excluded.action_by, leave_requests.action_by),
@@ -4440,13 +4524,17 @@ async function upsertLeaveRequestsFromCloud(requestsList = [], targetOrgId = 'DS
           sync_status = 'SYNCED',
           cloud_synced_at = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
-      `, [id, userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, status, reqOrg, actionBy, actionRemarks, actionAt]);
+      `, [id, userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, wcId, wcName, stage1Bypassed, status, reqOrg, actionBy, actionRemarks, actionAt]);
     } else if (existing) {
       await dbRun(`
         UPDATE leave_requests SET
           user_id = ?, leave_type_id = ?, start_date = ?, end_date = ?, days_requested = ?,
           day_type = ?, reason = ?, emergency_contact = ?, qualifying_date = ?,
-          compensatory_source_type = ?, status = ?, org_id = ?,
+          compensatory_source_type = ?,
+          work_cover_user_id = COALESCE(?, work_cover_user_id),
+          work_cover_user_name = COALESCE(?, work_cover_user_name),
+          stage1_bypassed = MAX(?, COALESCE(stage1_bypassed, 0)),
+          status = ?, org_id = ?,
           action_by = COALESCE(?, action_by),
           action_remarks = COALESCE(?, action_remarks),
           action_at = COALESCE(?, action_at),
@@ -4454,15 +4542,15 @@ async function upsertLeaveRequestsFromCloud(requestsList = [], targetOrgId = 'DS
           cloud_synced_at = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `, [userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, status, reqOrg, actionBy, actionRemarks, actionAt, existing.id]);
+      `, [userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, wcId, wcName, stage1Bypassed, status, reqOrg, actionBy, actionRemarks, actionAt, existing.id]);
     } else {
       await dbRun(`
         INSERT INTO leave_requests (
           user_id, leave_type_id, start_date, end_date, days_requested, day_type, reason,
-          emergency_contact, qualifying_date, compensatory_source_type, status, org_id,
+          emergency_contact, qualifying_date, compensatory_source_type, work_cover_user_id, work_cover_user_name, stage1_bypassed, status, org_id,
           action_by, action_remarks, action_at, sync_status, cloud_synced_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `, [userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, status, reqOrg, actionBy, actionRemarks, actionAt]);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      `, [userId, leaveTypeId, startDate, endDate, daysReq, dayType, reason, contact, qDate, cSource, wcId, wcName, stage1Bypassed, status, reqOrg, actionBy, actionRemarks, actionAt]);
     }
 
     // Reconcile employee_leave_balances only when transitioning into/out of APPROVED or inserting a new APPROVED request

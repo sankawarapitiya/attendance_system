@@ -14065,6 +14065,7 @@ function updateFirebaseStatusUI(status) {
     headerPill.dataset.hasListener = 'true';
     headerPill.addEventListener('click', () => {
       if (typeof switchTab === 'function') switchTab('tab-settings');
+      if (typeof switchSettingsCategory === 'function') switchSettingsCategory('cloud');
       const el = document.getElementById('firebaseSyncCard');
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
@@ -15153,6 +15154,7 @@ window.handleLicenseCardClick = function (e) {
   const role = user ? (user.role || 'staff').toLowerCase() : 'guest';
   if (role === 'admin') {
     switchTab('tab-settings');
+    if (typeof switchSettingsCategory === 'function') switchSettingsCategory('licensing');
     const card = document.getElementById('cardSystemLicense');
     if (card) {
       card.scrollIntoView({ behavior: 'smooth' });
@@ -15263,6 +15265,7 @@ function initSystemAuth() {
   // Hook sidebar Cloud Sync pill click -> navigate to System Settings / firebase section
   document.getElementById('sidebarCloudSyncPill')?.addEventListener('click', () => {
     if (typeof switchTab === 'function') switchTab('tab-settings');
+    if (typeof switchSettingsCategory === 'function') switchSettingsCategory('cloud');
     const el = document.getElementById('firebaseSyncCard');
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
@@ -15276,6 +15279,7 @@ function initSystemAuth() {
     const role = user ? (user.role || 'staff').toLowerCase() : 'guest';
     if (role === 'admin') {
       switchTab('tab-settings');
+      if (typeof switchSettingsCategory === 'function') switchSettingsCategory('licensing');
       const card = document.getElementById('cardSystemLicense');
       if (card) {
         card.scrollIntoView({ behavior: 'smooth' });
@@ -15594,7 +15598,56 @@ function applyRolePermissions(user) {
 
 let orgUsersList = [];
 
+const SETTINGS_CATEGORY_STORAGE_KEY = 'sf_settings_active_category';
+let _settingsCategoryNavInitialized = false;
+
+function switchSettingsCategory(categoryKey) {
+  const validKeys = ['users', 'cloud', 'licensing', 'monitoring', 'backup', 'all'];
+  const target = validKeys.includes(categoryKey) ? categoryKey : 'users';
+  const tabEl = document.getElementById('tab-settings');
+  const navEl = document.getElementById('settingsCategoryNav');
+  if (!tabEl || !navEl) return;
+
+  tabEl.classList.toggle('settings-show-all', target === 'all');
+
+  navEl.querySelectorAll('.settings-cat-btn').forEach((btn) => {
+    const isActive = btn.dataset.settingsCat === target;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
+
+  tabEl.querySelectorAll('.settings-category-pane').forEach((pane) => {
+    const isMatch = target === 'all' || pane.dataset.settingsPane === target;
+    pane.classList.toggle('active', isMatch);
+  });
+
+  try {
+    localStorage.setItem(SETTINGS_CATEGORY_STORAGE_KEY, target);
+  } catch (_) {}
+}
+
+function initSettingsCategoryNav() {
+  const navEl = document.getElementById('settingsCategoryNav');
+  if (!navEl) return;
+
+  if (!_settingsCategoryNavInitialized) {
+    _settingsCategoryNavInitialized = true;
+    navEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.settings-cat-btn');
+      if (!btn || !btn.dataset.settingsCat) return;
+      switchSettingsCategory(btn.dataset.settingsCat);
+    });
+  }
+
+  let savedCat = 'users';
+  try {
+    savedCat = localStorage.getItem(SETTINGS_CATEGORY_STORAGE_KEY) || 'users';
+  } catch (_) {}
+  switchSettingsCategory(savedCat);
+}
+
 async function initSettingsTab() {
+  initSettingsCategoryNav();
   await loadLicenseStatus();
   initLicenseManagement();
   await loadFirebaseStatus();
@@ -17105,6 +17158,7 @@ function initLicenseManagement() {
     const role = user ? (user.role || 'staff').toLowerCase() : 'guest';
     if (role === 'admin') {
       switchTab('tab-settings');
+      if (typeof switchSettingsCategory === 'function') switchSettingsCategory('licensing');
       const card = document.getElementById('cardSystemLicense');
       if (card) {
         card.scrollIntoView({ behavior: 'smooth' });
@@ -17724,7 +17778,15 @@ function renderLeaveTypesTable(cat) {
           </span>
         </td>
         <td style="font-size: 0.82rem; color: var(--text-muted); max-width: 250px;">
-          ${escapeHtml(t.description || '-')}
+          <div>${escapeHtml(t.description || '-')}</div>
+          <div style="margin-top: 4px;">
+            ${(String(t.work_cover_mode || 'optional').toLowerCase() === 'mandatory')
+              ? `<span class="badge" style="background:#fef3c7; color:#b45309; border:1px solid #fde68a; font-size:0.68rem; font-weight:700;">👤 Work Cover: Mandatory</span>`
+              : (String(t.work_cover_mode || 'optional').toLowerCase() === 'none'
+                  ? `<span class="badge" style="background:#f1f5f9; color:#64748b; font-size:0.68rem;">👤 Work Cover: Off</span>`
+                  : `<span class="badge" style="background:#e0f2fe; color:#0369a1; font-size:0.68rem; font-weight:600;">👤 Work Cover: Optional</span>`)
+            }
+          </div>
         </td>
         <td style="text-align: center;">
           <div style="display: inline-flex; gap: 4px;">
@@ -17897,6 +17959,8 @@ function openAddLeaveTypeModal() {
   document.getElementById('leaveTypeCarryForward').value = '0';
   document.getElementById('leaveTypeIsPaid').value = '1';
   document.getElementById('leaveTypePriority').value = '1';
+  const wcSelAdd = document.getElementById('leaveTypeWorkCoverMode');
+  if (wcSelAdd) wcSelAdd.value = 'optional';
   document.getElementById('leaveTypeColor').value = '#10b981';
   document.getElementById('leaveTypeColorHex').value = '#10b981';
   modal.style.display = 'flex';
@@ -17943,6 +18007,8 @@ function openEditLeaveTypeModal(typeId, catId) {
   document.getElementById('leaveTypeCarryForward').value = type.carry_forward_days || 0;
   document.getElementById('leaveTypeIsPaid').value = type.is_paid !== 0 ? '1' : '0';
   document.getElementById('leaveTypePriority').value = type.deduction_priority !== undefined ? String(type.deduction_priority) : '1';
+  const wcSelEdit = document.getElementById('leaveTypeWorkCoverMode');
+  if (wcSelEdit) wcSelEdit.value = (type.work_cover_mode || 'optional').toLowerCase();
   document.getElementById('leaveTypeColor').value = type.color || '#10b981';
   document.getElementById('leaveTypeColorHex').value = type.color || '#10b981';
   document.getElementById('leaveTypeDesc').value = type.description || '';
@@ -17967,6 +18033,7 @@ async function handleLeaveTypeFormSubmit(e) {
   const carry_forward_days = is_quota_exempt ? 0.0 : parseFloat(document.getElementById('leaveTypeCarryForward').value || 0);
   const is_paid = parseInt(document.getElementById('leaveTypeIsPaid').value, 10);
   const deduction_priority = is_quota_exempt ? 99 : parseInt(document.getElementById('leaveTypePriority')?.value || 1, 10);
+  const work_cover_mode = document.getElementById('leaveTypeWorkCoverMode')?.value || 'optional';
   const color = document.getElementById('leaveTypeColorHex').value.trim() || document.getElementById('leaveTypeColor').value;
   const description = document.getElementById('leaveTypeDesc').value.trim();
 
@@ -17981,7 +18048,8 @@ async function handleLeaveTypeFormSubmit(e) {
         color, description, deduction_priority,
         enable_auto_deduct: is_quota_exempt ? 0 : (deduction_priority > 0 ? 1 : 0),
         is_duty_leave,
-        is_compensatory_leave
+        is_compensatory_leave,
+        work_cover_mode
       })
     });
     const data = await res.json();
@@ -19510,18 +19578,23 @@ function renderLeaveRequestsTable(requests) {
     // Build Visual 2-Stage Approval Stepper
     const s1Assigned = r.dept_approver_1_name || 'Stage 1 Approver';
     const s2Assigned = r.dept_approver_2_name || (r.dept_approver_2_id ? `User #${r.dept_approver_2_id}` : 'Single-Stage / Admin');
-    const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION');
+    const a1IdsList = _parseApproverIdList(r.dept_approver_1_id);
+    const applicantCleanId = String(r.user_id || '').replace(/^emp_/, '').trim();
+    const s1Bypassed = Boolean(r.stage1_bypassed || r.stage1Bypassed)
+      || (st === 'AWAITING_CONFIRMATION' && !r.approved_by)
+      || (Boolean(applicantCleanId) && a1IdsList.includes(applicantCleanId));
+    const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION' || s1Bypassed);
 
-    const s1Done = Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED';
-    const s1Rejected = st === 'REJECTED' && !r.approved_by;
+    const s1Done = !s1Bypassed && (Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED');
+    const s1Rejected = !s1Bypassed && st === 'REJECTED' && !r.approved_by;
     const s2Done = st === 'APPROVED';
-    const s2Rejected = st === 'REJECTED' && Boolean(r.approved_by);
+    const s2Rejected = st === 'REJECTED' && (Boolean(r.approved_by) || s1Bypassed);
 
-    const s1Bg = s1Done ? '#ecfdf5' : s1Rejected ? '#fef2f2' : st === 'PENDING' ? '#fffbeb' : '#f8fafc';
-    const s1Border = s1Done ? '#6ee7b7' : s1Rejected ? '#fca5a5' : st === 'PENDING' ? '#fcd34d' : '#e2e8f0';
-    const s1Color = s1Done ? '#047857' : s1Rejected ? '#b91c1c' : st === 'PENDING' ? '#b45309' : '#64748b';
-    const s1Icon = s1Done ? '✅' : s1Rejected ? '❌' : '1️⃣';
-    const s1Label = r.approved_by ? escapeHtml(r.approved_by) : escapeHtml(s1Assigned);
+    const s1Bg = s1Bypassed ? '#f1f5f9' : s1Done ? '#ecfdf5' : s1Rejected ? '#fef2f2' : st === 'PENDING' ? '#fffbeb' : '#f8fafc';
+    const s1Border = s1Bypassed ? '#cbd5e1' : s1Done ? '#6ee7b7' : s1Rejected ? '#fca5a5' : st === 'PENDING' ? '#fcd34d' : '#e2e8f0';
+    const s1Color = s1Bypassed ? '#475569' : s1Done ? '#047857' : s1Rejected ? '#b91c1c' : st === 'PENDING' ? '#b45309' : '#64748b';
+    const s1Icon = s1Bypassed ? '⏭️' : s1Done ? '✅' : s1Rejected ? '❌' : '1️⃣';
+    const s1Label = s1Bypassed ? 'Skipped (Stage 1 Approver)' : (r.approved_by ? escapeHtml(r.approved_by) : escapeHtml(s1Assigned));
 
     const s2Bg = s2Done ? '#ecfdf5' : s2Rejected ? '#fef2f2' : st === 'AWAITING_CONFIRMATION' ? '#eff6ff' : '#f8fafc';
     const s2Border = s2Done ? '#6ee7b7' : s2Rejected ? '#fca5a5' : st === 'AWAITING_CONFIRMATION' ? '#93c5fd' : '#e2e8f0';
@@ -19608,6 +19681,13 @@ function renderLeaveRequestsTable(requests) {
         </td>
         <td>
           ${typePill}
+          ${r.work_cover_user_name ? `
+            <div style="margin-top: 3px;">
+              <span class="badge" style="background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; font-size: 0.68rem; padding: 1px 5px;" title="Work Cover Person">
+                👤 Cover: ${escapeHtml(r.work_cover_user_name)}
+              </span>
+            </div>
+          ` : ''}
           ${r.qualifying_date ? `
             <div style="margin-top: 3px;">
               <span class="badge" style="background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; font-size: 0.68rem; padding: 1px 5px;" title="Qualifying Worked/Duty Date: ${escapeHtml(r.qualifying_date)}">
@@ -19806,18 +19886,19 @@ async function onReqEmployeeSelected(userId) {
           typeSelect.innerHTML = data.balances.map(b => {
             const isDuty = b.is_duty_leave === 1 || (b.leave_type_code && b.leave_type_code.toUpperCase() === 'DUTY');
             const isComp = b.is_compensatory_leave === 1 || (b.leave_type_code && b.leave_type_code.toUpperCase() === 'COMP');
+            const wcMode = String(b.work_cover_mode || 'optional').toLowerCase();
             const rem = b.remaining_days ?? 0;
             if (isDuty) {
-              return `<option value="${b.leave_type_id}" data-rem="999" data-duty="1" data-comp="0" data-code="${b.leave_type_code || 'DUTY'}" data-name="${escapeHtml(b.leave_type_name || 'Duty Leave')}">
+              return `<option value="${b.leave_type_id}" data-rem="999" data-duty="1" data-comp="0" data-work-cover="${wcMode}" data-code="${b.leave_type_code || 'DUTY'}" data-name="${escapeHtml(b.leave_type_name || 'Duty Leave')}">
                 🏢 ${escapeHtml(b.leave_type_name || b.leave_type_code)} (${b.leave_type_code}) — Official Duty (No Quota)
               </option>`;
             }
             if (isComp) {
-              return `<option value="${b.leave_type_id}" data-rem="999" data-duty="0" data-comp="1" data-code="${b.leave_type_code || 'COMP'}" data-name="${escapeHtml(b.leave_type_name || 'Compensatory Leave')}">
+              return `<option value="${b.leave_type_id}" data-rem="999" data-duty="0" data-comp="1" data-work-cover="${wcMode}" data-code="${b.leave_type_code || 'COMP'}" data-name="${escapeHtml(b.leave_type_name || 'Compensatory Leave')}">
                 🔄 ${escapeHtml(b.leave_type_name || b.leave_type_code)} (${b.leave_type_code}) — Compensatory (Worked / Duty Date)
               </option>`;
             }
-            return `<option value="${b.leave_type_id}" data-rem="${rem}" data-duty="0" data-comp="0" data-code="${b.leave_type_code || ''}" data-name="${escapeHtml(b.leave_type_name || '')}">
+            return `<option value="${b.leave_type_id}" data-rem="${rem}" data-duty="0" data-comp="0" data-work-cover="${wcMode}" data-code="${b.leave_type_code || ''}" data-name="${escapeHtml(b.leave_type_name || '')}">
               ${escapeHtml(b.leave_type_name || b.leave_type_code)} (${b.leave_type_code}) — ${rem} days left
             </option>`;
           }).join('');
@@ -19832,6 +19913,74 @@ async function onReqEmployeeSelected(userId) {
   }
 }
 
+function refreshReqWorkCoverOptions() {
+  const section = document.getElementById('reqWorkCoverSection');
+  const select = document.getElementById('reqWorkCoverSelect');
+  const badge = document.getElementById('reqWorkCoverPolicyBadge');
+  const star = document.getElementById('reqWorkCoverRequiredStar');
+  const helper = document.getElementById('reqWorkCoverHelperText');
+  if (!section || !select) return;
+
+  const typeSelect = document.getElementById('reqLeaveTypeSelect');
+  const selectedOpt = typeSelect?.selectedOptions?.[0];
+  const wcMode = String(selectedOpt?.getAttribute('data-work-cover') || 'optional').toLowerCase();
+
+  if (wcMode === 'none') {
+    section.style.display = 'none';
+    select.required = false;
+    select.value = '';
+    return;
+  }
+
+  section.style.display = 'block';
+  const isMandatory = wcMode === 'mandatory';
+  const applicantId = String(document.getElementById('reqEmployeeSelect')?.value || '').trim();
+  const applicant = (leaveReqEmployeesList || []).find(e => String(e.user_id) === applicantId);
+  const deptName = String(applicant?.department || 'General').trim();
+  const deptNorm = deptName.toLowerCase();
+
+  const colleagues = (leaveReqEmployeesList || []).filter(e => {
+    const uid = String(e.user_id || '').trim();
+    const empDept = String(e.department || 'General').trim().toLowerCase();
+    return uid && uid !== applicantId && empDept === deptNorm;
+  });
+
+  const prevVal = select.value;
+  const placeholderText = isMandatory
+    ? (colleagues.length > 0 ? `-- Select Work Cover Person (${deptName}) --` : `-- No other colleagues in ${deptName} --`)
+    : `-- None Selected (Optional — ${deptName}) --`;
+
+  select.innerHTML = [
+    `<option value="">${escapeHtml(placeholderText)}</option>`,
+    ...colleagues.map(c => `<option value="${escapeHtml(String(c.user_id))}" data-name="${escapeHtml(c.name || `User #${c.user_id}`)}">${escapeHtml(c.name || `User #${c.user_id}`)} (#${escapeHtml(String(c.user_id))}${c.role ? ` • ${escapeHtml(c.role)}` : ''})</option>`)
+  ].join('');
+
+  if (prevVal && colleagues.some(c => String(c.user_id) === prevVal)) {
+    select.value = prevVal;
+  }
+
+  const actorRole = String(state.currentUser?.role || '').toLowerCase();
+  const isAdmin = actorRole === 'admin' || actorRole === 'super_admin';
+  // Allow admin override if no colleagues exist in department
+  select.required = isMandatory && (colleagues.length > 0 || !isAdmin);
+
+  if (star) star.style.display = isMandatory ? 'inline' : 'none';
+  if (badge) {
+    badge.textContent = isMandatory ? 'MANDATORY' : 'OPTIONAL';
+    badge.style.background = isMandatory ? '#fef3c7' : '#e0f2fe';
+    badge.style.color = isMandatory ? '#b45309' : '#0369a1';
+  }
+  if (helper) {
+    if (colleagues.length === 0) {
+      helper.textContent = isMandatory && isAdmin
+        ? `⚠️ No other employees found in "${deptName}". As Admin, you may still submit without a cover person.`
+        : `⚠️ No other employees found in "${deptName}".`;
+    } else {
+      helper.textContent = `Showing ${colleagues.length} colleague${colleagues.length === 1 ? '' : 's'} in "${deptName}" (excluding applicant).`;
+    }
+  }
+}
+
 async function onReqLeaveTypeChanged() {
   const typeSelect = document.getElementById('reqLeaveTypeSelect');
   const compSection = document.getElementById('reqCompensatorySection');
@@ -19839,6 +19988,7 @@ async function onReqLeaveTypeChanged() {
   const isComp = selectedOpt?.getAttribute('data-comp') === '1';
 
   calcReqDaysCount();
+  refreshReqWorkCoverOptions();
 
   if (!compSection) return;
 
@@ -20043,6 +20193,21 @@ async function handleCreateLeaveRequestSubmit(e) {
 
   const selectedOpt = document.getElementById('reqLeaveTypeSelect')?.selectedOptions?.[0];
   const isComp = selectedOpt?.getAttribute('data-comp') === '1';
+  const wcMode = String(selectedOpt?.getAttribute('data-work-cover') || 'optional').toLowerCase();
+  const wcSelect = document.getElementById('reqWorkCoverSelect');
+  const work_cover_user_id = wcMode === 'none' ? null : (wcSelect?.value?.trim() || null);
+  const work_cover_user_name = work_cover_user_id
+    ? (wcSelect?.selectedOptions?.[0]?.getAttribute('data-name') || wcSelect?.selectedOptions?.[0]?.textContent || '').trim()
+    : null;
+
+  const actorRole = String(state.currentUser?.role || '').toLowerCase();
+  const isAdmin = actorRole === 'admin' || actorRole === 'super_admin';
+  const hasColleagues = wcSelect && wcSelect.options.length > 1;
+  if (wcMode === 'mandatory' && !work_cover_user_id && (hasColleagues || !isAdmin)) {
+    showToast('Work cover person is mandatory for this leave type. Please select a department colleague.', 'warning');
+    return;
+  }
+
   let qualifying_date = null;
   let compensatory_source_type = null;
 
@@ -20087,6 +20252,9 @@ async function handleCreateLeaveRequestSubmit(e) {
         emergency_contact: emergencyContact,
         qualifying_date,
         compensatory_source_type,
+        work_cover_user_id,
+        work_cover_user_name,
+        allow_empty_mandatory_cover: isAdmin && !hasColleagues,
         orgId: org
       })
     });
@@ -20154,6 +20322,21 @@ async function openActionLeaveRequestModal(requestId, suggestedDecision) {
   if (elEmergency) elEmergency.textContent = req.emergency_contact || 'None provided';
   if (elDeductDays) elDeductDays.textContent = req.days_requested;
   if (remarksInput) remarksInput.value = '';
+
+  const elWorkCoverRow = document.getElementById('actionWorkCoverRow');
+  const elWorkCoverText = document.getElementById('actionWorkCoverText');
+  if (elWorkCoverRow) {
+    if (req.work_cover_user_name || req.work_cover_user_id) {
+      elWorkCoverRow.style.display = 'block';
+      if (elWorkCoverText) {
+        elWorkCoverText.textContent = req.work_cover_user_name
+          ? `${req.work_cover_user_name}${req.work_cover_user_id ? ` (#${req.work_cover_user_id})` : ''}`
+          : `User #${req.work_cover_user_id}`;
+      }
+    } else {
+      elWorkCoverRow.style.display = 'none';
+    }
+  }
 
   const elQualifyingRow = document.getElementById('actionQualifyingDateRow');
   const elQualifyingText = document.getElementById('actionQualifyingDateText');
@@ -20952,15 +21135,262 @@ async function assignSelectedEmployeesToDepartment() {
 }
 
 // First-Class Departments, Members & 2-Stage Approvers Directory View
+let _deptDirExpandAll = true;
+const _deptCollapsedSet = new Set();
+let _quickAssignFilter = 'not_in_target';
+const _quickAssignSelectedIds = new Set();
+
+function toggleQuickAssignPanel(forceState) {
+  const panel = document.getElementById('deptQuickAssignPanel');
+  if (!panel) return;
+  const shouldOpen = typeof forceState === 'boolean' ? forceState : panel.style.display === 'none';
+  panel.style.display = shouldOpen ? 'block' : 'none';
+  if (shouldOpen) {
+    renderQuickAssignEmployeesList();
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+function openQuickAssignForDept(deptName) {
+  const targetSel = document.getElementById('quickAssignTargetDept');
+  if (targetSel && deptName) {
+    targetSel.value = deptName;
+  }
+  _quickAssignSelectedIds.clear();
+  toggleQuickAssignPanel(true);
+}
+
+function setQuickAssignFilter(mode) {
+  _quickAssignFilter = mode || 'not_in_target';
+  document.querySelectorAll('.quick-assign-filter-btn').forEach(btn => {
+    const active = btn.dataset.qaFilter === _quickAssignFilter;
+    btn.classList.toggle('btn-primary', active);
+    btn.classList.toggle('btn-outline', !active);
+  });
+  renderQuickAssignEmployeesList();
+}
+
+function _updateQuickAssignSelectedCounter() {
+  const el = document.getElementById('quickAssignSelectedCount');
+  if (el) el.textContent = `${_quickAssignSelectedIds.size} selected`;
+}
+
+function renderQuickAssignEmployeesList() {
+  const container = document.getElementById('quickAssignEmpList');
+  if (!container) return;
+
+  const targetDept = String(document.getElementById('quickAssignTargetDept')?.value || '').trim();
+  const targetLower = targetDept.toLowerCase();
+  const q = String(document.getElementById('quickAssignEmpSearch')?.value || '').trim().toLowerCase();
+
+  let list = Array.isArray(_cachedDeptEmployees) ? [..._cachedDeptEmployees] : [];
+  list = list.filter(e => {
+    const curDept = String(e.department || 'General').trim();
+    const curLower = curDept.toLowerCase();
+    if (_quickAssignFilter === 'unassigned') {
+      if (curLower !== '' && curLower !== 'general' && curLower !== 'unassigned') return false;
+    } else if (_quickAssignFilter === 'not_in_target' && targetLower) {
+      if (curLower === targetLower) return false;
+    }
+    if (q) {
+      const hay = `${e.name || ''} ${e.user_id || ''} ${curDept} ${e.role || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+  if (list.length === 0) {
+    container.innerHTML = `<div style="grid-column: 1 / -1; text-align: center; padding: 18px; color: #64748b; font-size: 0.82rem;">No matching employees found for this filter.</div>`;
+    _updateQuickAssignSelectedCounter();
+    return;
+  }
+
+  container.innerHTML = list.map(e => {
+    const uid = String(e.user_id || '').trim();
+    const checked = _quickAssignSelectedIds.has(uid);
+    const curDept = String(e.department || 'General').trim() || 'General';
+    const isSameAsTarget = targetLower && curDept.toLowerCase() === targetLower;
+    return `
+      <label style="display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: ${checked ? '#ccfbf1' : '#ffffff'}; border: 1px solid ${checked ? '#0f766e' : '#e2e8f0'}; cursor: pointer; transition: all 0.12s ease;">
+        <input type="checkbox" class="qa-emp-cb" value="${escapeHtml(uid)}" ${checked ? 'checked' : ''} onchange="onQuickAssignCheckboxChange(this)" style="width: 15px; height: 15px; accent-color: #0f766e; flex-shrink: 0;">
+        <div style="min-width: 0; flex: 1;">
+          <div style="font-size: 0.8rem; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(e.name || 'Employee #' + uid)}</div>
+          <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px;">
+            <span style="font-size: 0.68rem; color: #64748b; font-family: monospace;">#${escapeHtml(uid)}</span>
+            <span class="badge" style="background: ${isSameAsTarget ? '#dcfce7' : '#f1f5f9'}; color: ${isSameAsTarget ? '#15803d' : '#475569'}; font-size: 0.65rem; padding: 1px 6px;">${escapeHtml(curDept)}</span>
+          </div>
+        </div>
+      </label>
+    `;
+  }).join('');
+
+  _updateQuickAssignSelectedCounter();
+}
+
+function onQuickAssignCheckboxChange(cb) {
+  if (!cb) return;
+  const uid = String(cb.value || '').trim();
+  if (!uid) return;
+  if (cb.checked) _quickAssignSelectedIds.add(uid);
+  else _quickAssignSelectedIds.delete(uid);
+  const lbl = cb.closest('label');
+  if (lbl) {
+    lbl.style.background = cb.checked ? '#ccfbf1' : '#ffffff';
+    lbl.style.borderColor = cb.checked ? '#0f766e' : '#e2e8f0';
+  }
+  _updateQuickAssignSelectedCounter();
+}
+
+function toggleSelectAllQuickAssign(selectAll) {
+  document.querySelectorAll('.qa-emp-cb').forEach(cb => {
+    cb.checked = Boolean(selectAll);
+    onQuickAssignCheckboxChange(cb);
+  });
+}
+
+async function submitQuickAssignMembers() {
+  const targetDept = String(document.getElementById('quickAssignTargetDept')?.value || '').trim();
+  if (!targetDept) {
+    if (typeof showToast === 'function') showToast('Please select a Target Department first.', 'warning');
+    else alert('Please select a Target Department first.');
+    return;
+  }
+  const userIds = Array.from(_quickAssignSelectedIds);
+  if (userIds.length === 0) {
+    if (typeof showToast === 'function') showToast('Please select at least one employee to assign.', 'warning');
+    else alert('Please select at least one employee to assign.');
+    return;
+  }
+
+  const btn = document.getElementById('btnSubmitQuickAssign');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Assigning...';
+  }
+  try {
+    const res = await fetch('/api/departments/assign-employees', {
+      method: 'POST',
+      headers: _getDeptAuthHeaders(),
+      body: JSON.stringify({ departmentName: targetDept, userIds })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to assign employees');
+    _quickAssignSelectedIds.clear();
+    if (typeof showToast === 'function') {
+      showToast(`Assigned ${data.updatedCount ?? userIds.length} member(s) to "${targetDept}".`, 'success');
+    }
+    await loadDepartmentsDirectoryView();
+  } catch (err) {
+    if (typeof showToast === 'function') showToast('Error assigning members: ' + err.message, 'error');
+    else alert('Error assigning members: ' + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '✅ Assign Selected Members';
+    }
+  }
+}
+
+async function reassignMemberToDepartment(userId, newDeptName, memberName, selectEl) {
+  const targetDept = String(newDeptName || '').trim();
+  if (!userId || !targetDept) return;
+  if (selectEl) selectEl.disabled = true;
+  try {
+    const res = await fetch('/api/departments/assign-employees', {
+      method: 'POST',
+      headers: _getDeptAuthHeaders(),
+      body: JSON.stringify({ departmentName: targetDept, userIds: [String(userId)] })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to re-assign member');
+    if (typeof showToast === 'function') {
+      showToast(`Moved ${memberName || 'Employee #' + userId} to "${targetDept}".`, 'success');
+    }
+    await loadDepartmentsDirectoryView();
+  } catch (err) {
+    if (typeof showToast === 'function') showToast('Re-assign failed: ' + err.message, 'error');
+    else alert('Re-assign failed: ' + err.message);
+    if (selectEl) selectEl.disabled = false;
+  }
+}
+
+function toggleExpandAllDeptCards() {
+  _deptDirExpandAll = !_deptDirExpandAll;
+  _deptCollapsedSet.clear();
+  if (!_deptDirExpandAll) {
+    (cachedDepartmentsDirectory || []).forEach(d => _deptCollapsedSet.add(String(d.id || d.name)));
+  }
+  const btn = document.getElementById('btnToggleExpandAllDepts');
+  if (btn) btn.textContent = _deptDirExpandAll ? '📂 Collapse All' : '📂 Expand All';
+  renderDepartmentsDirectoryGrid();
+}
+
+function toggleSingleDeptMembers(deptKey) {
+  const key = String(deptKey);
+  if (_deptCollapsedSet.has(key)) _deptCollapsedSet.delete(key);
+  else _deptCollapsedSet.add(key);
+  renderDepartmentsDirectoryGrid();
+}
+
 async function loadDepartmentsDirectoryView() {
   const grid = document.getElementById('departmentsDirectoryGrid');
   if (!grid) return;
   grid.innerHTML = `<div class="card" style="padding: 28px; text-align: center; color: #64748b; grid-column: 1 / -1;">Loading departments, members &amp; 2-stage approvers...</div>`;
   try {
-    const res = await fetch('/api/departments?includeMembers=true', { headers: _getDeptAuthHeaders() });
-    const data = await res.json();
+    const [deptRes, empRes] = await Promise.all([
+      fetch('/api/departments?includeMembers=true', { headers: _getDeptAuthHeaders() }),
+      fetch('/api/employees', { headers: _getDeptAuthHeaders() }).catch(() => null)
+    ]);
+    const data = await deptRes.json();
     cachedDepartmentsDirectory = (data && data.success && Array.isArray(data.departments)) ? data.departments : [];
+
+    if (empRes && empRes.ok) {
+      const empData = await empRes.json();
+      _cachedDeptEmployees = Array.isArray(empData) ? empData : (empData.employees || []);
+    }
+
+    // Populate KPI Stats
+    const statDepts = document.getElementById('deptDirStatDepts');
+    const statStaff = document.getElementById('deptDirStatStaff');
+    const statGen = document.getElementById('deptDirStatGeneral');
+    const totalMembers = cachedDepartmentsDirectory.reduce((acc, d) => acc + (Array.isArray(d.members) ? d.members.length : 0), 0);
+    const generalDept = cachedDepartmentsDirectory.find(d => String(d.name || '').trim().toLowerCase() === 'general');
+    if (statDepts) statDepts.textContent = String(cachedDepartmentsDirectory.length);
+    if (statStaff) statStaff.textContent = String(Math.max(totalMembers, (_cachedDeptEmployees || []).length));
+    if (statGen) statGen.textContent = String(generalDept && Array.isArray(generalDept.members) ? generalDept.members.length : 0);
+
+    // Populate Department Filter Dropdown & Quick Assign Target Dropdown
+    const filterSel = document.getElementById('deptDirectoryFilterSelect');
+    if (filterSel) {
+      const prevFilter = filterSel.value || 'ALL';
+      filterSel.innerHTML = [
+        `<option value="ALL">All Departments (${cachedDepartmentsDirectory.length})</option>`,
+        ...cachedDepartmentsDirectory.map(d => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)} (${(d.members || []).length})</option>`)
+      ].join('');
+      if (prevFilter === 'ALL' || cachedDepartmentsDirectory.some(d => d.name === prevFilter)) {
+        filterSel.value = prevFilter;
+      }
+    }
+
+    const qaSel = document.getElementById('quickAssignTargetDept');
+    if (qaSel) {
+      const prevQa = qaSel.value || '';
+      qaSel.innerHTML = [
+        `<option value="">-- Select Target Department --</option>`,
+        ...cachedDepartmentsDirectory.map(d => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)} (${(d.members || []).length} members)</option>`)
+      ].join('');
+      if (prevQa && cachedDepartmentsDirectory.some(d => d.name === prevQa)) {
+        qaSel.value = prevQa;
+      }
+    }
+
     renderDepartmentsDirectoryGrid();
+    const qaPanel = document.getElementById('deptQuickAssignPanel');
+    if (qaPanel && qaPanel.style.display !== 'none') {
+      renderQuickAssignEmployeesList();
+    }
   } catch (err) {
     grid.innerHTML = `<div class="card" style="padding: 24px; text-align: center; color: #dc2626; grid-column: 1 / -1;">Failed to load departments: ${escapeHtml(err.message)}</div>`;
   }
@@ -20971,7 +21401,11 @@ function renderDepartmentsDirectoryGrid() {
   if (!grid) return;
 
   const q = String(document.getElementById('deptDirectorySearchInput')?.value || '').trim().toLowerCase();
+  const filterDept = String(document.getElementById('deptDirectoryFilterSelect')?.value || 'ALL');
   const ctx = _resolveLeaveViewerContext();
+  const canManageDepts = window.RBAC ? window.RBAC.canManage('departments') : ctx.isSystemAdmin;
+
+  const allDeptNames = (cachedDepartmentsDirectory || []).map(d => d.name).filter(Boolean);
 
   let depts = [...(cachedDepartmentsDirectory || [])];
   // Pin logged-in user's own department first
@@ -20981,6 +21415,10 @@ function renderDepartmentsDirectoryGrid() {
     if (aMine !== bMine) return aMine - bMine;
     return String(a.name || '').localeCompare(String(b.name || ''));
   });
+
+  if (filterDept && filterDept !== 'ALL') {
+    depts = depts.filter(d => String(d.name || '').toLowerCase() === filterDept.toLowerCase());
+  }
 
   if (q) {
     depts = depts.filter(d => {
@@ -21002,6 +21440,8 @@ function renderDepartmentsDirectoryGrid() {
   }
 
   grid.innerHTML = depts.map(d => {
+    const deptKey = String(d.id || d.name);
+    const isCollapsed = _deptCollapsedSet.has(deptKey);
     const isMyDept = String(d.name || '').toLowerCase() === ctx.myDept.toLowerCase();
     const accent = d.color || '#4f46e5';
     const members = Array.isArray(d.members) ? d.members : [];
@@ -21014,24 +21454,34 @@ function renderDepartmentsDirectoryGrid() {
       ? d.approver_2_names
       : String(d.approver_2_name || '').split(',').map(s => s.trim()).filter(Boolean);
 
+    const otherDepts = allDeptNames.filter(nm => String(nm).toLowerCase() !== String(d.name || '').toLowerCase());
+
     const membersHtml = members.length === 0
-      ? `<div style="font-size: 0.78rem; color: #94a3b8; font-style: italic; padding: 6px 0;">No members assigned to this department yet.</div>`
+      ? `<div style="font-size: 0.78rem; color: #94a3b8; font-style: italic; padding: 8px 4px;">No members assigned to this department yet.</div>`
       : members.map(m => {
           const initials = String(m.name || 'U').trim().slice(0, 2).toUpperCase();
           const isA1 = a1IdSet.has(String(m.user_id));
           const isA2 = a2IdSet.has(String(m.user_id));
+          const safeMemberName = escapeHtml(m.name || 'Employee #' + m.user_id);
+          const reassignHtml = (canManageDepts && otherDepts.length > 0)
+            ? `<select class="form-control form-control-sm" title="Re-assign ${safeMemberName} to another department" style="width: 130px; font-size: 0.7rem; padding: 2px 6px; height: 26px; background: #ffffff; color: #334155;" onchange="if(this.value) reassignMemberToDepartment('${escapeHtml(String(m.user_id))}', this.value, '${safeMemberName.replace(/'/g, "\\'")}', this)">
+                <option value="">⇄ Move to...</option>
+                ${otherDepts.map(nm => `<option value="${escapeHtml(nm)}">${escapeHtml(nm)}</option>`).join('')}
+              </select>`
+            : '';
           return `
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; background: #f8fafc; border: 1px solid #f1f5f9;">
-              <div style="display: flex; align-items: center; gap: 7px; min-width: 0;">
-                <div style="width: 24px; height: 24px; border-radius: 50%; background: #e2e8f0; color: #334155; font-size: 0.68rem; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">${escapeHtml(initials)}</div>
-                <div style="min-width: 0;">
-                  <div style="font-size: 0.79rem; font-weight: 600; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(m.name || 'Employee #' + m.user_id)}</div>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 7px; background: #f8fafc; border: 1px solid #e2e8f0;">
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+                <div style="width: 26px; height: 26px; border-radius: 50%; background: #e2e8f0; color: #334155; font-size: 0.68rem; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">${escapeHtml(initials)}</div>
+                <div style="min-width: 0; flex: 1;">
+                  <div style="font-size: 0.8rem; font-weight: 600; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${safeMemberName}</div>
                   <div style="font-size: 0.68rem; color: #64748b;">#${escapeHtml(String(m.user_id))} ${m.role ? '• ' + escapeHtml(m.role) : ''}</div>
                 </div>
               </div>
-              <div style="display: flex; gap: 3px; flex-shrink: 0;">
+              <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
                 ${isA1 ? `<span class="badge" style="background: #dcfce7; color: #15803d; font-size: 0.65rem;">S1</span>` : ''}
                 ${isA2 ? `<span class="badge" style="background: #dbeafe; color: #1d4ed8; font-size: 0.65rem;">S2</span>` : ''}
+                ${reassignHtml}
               </div>
             </div>
           `;
@@ -21060,11 +21510,16 @@ function renderDepartmentsDirectoryGrid() {
             </div>
             <div style="font-size: 0.76rem; color: #64748b; margin-top: 2px;">${members.length} Department Member${members.length === 1 ? '' : 's'}</div>
           </div>
-          ${(window.RBAC ? window.RBAC.canManage('departments') : ctx.isSystemAdmin) ? `
-            <button type="button" class="btn btn-sm btn-outline" onclick="openManageDepartmentsForDept(${d.id})" style="padding: 3px 9px; font-size: 0.74rem; font-weight: 600;">
-              ✏️ Edit
-            </button>
-          ` : ''}
+          <div style="display: flex; align-items: center; gap: 5px; flex-shrink: 0;">
+            ${canManageDepts ? `
+              <button type="button" class="btn btn-sm btn-outline" onclick="openQuickAssignForDept('${escapeHtml(d.name).replace(/'/g, "\\'")}')" style="padding: 3px 8px; font-size: 0.72rem; font-weight: 700; color: #0f766e; border-color: #99f6e4; background: #f0fdfa;" title="Assign members into ${escapeHtml(d.name)}">
+                + Assign
+              </button>
+              <button type="button" class="btn btn-sm btn-outline" onclick="openManageDepartmentsForDept(${d.id})" style="padding: 3px 8px; font-size: 0.72rem; font-weight: 600;">
+                ✏️ Edit
+              </button>
+            ` : ''}
+          </div>
         </div>
 
         <!-- 2-Stage Leave Approvers Chain -->
@@ -21084,12 +21539,19 @@ function renderDepartmentsDirectoryGrid() {
           </div>
         </div>
 
-        <!-- Department Members Roster -->
+        <!-- Department Members Roster (Full View + Inline Re-Assign) -->
         <div>
-          <div style="font-size: 0.74rem; font-weight: 700; color: #334155; margin-bottom: 6px;">👥 Department Members (${members.length})</div>
-          <div style="max-height: 175px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px;">
-            ${membersHtml}
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
+            <div style="font-size: 0.75rem; font-weight: 700; color: #334155;">👥 All Department Members (${members.length})</div>
+            <button type="button" class="btn btn-sm btn-outline" onclick="toggleSingleDeptMembers('${escapeHtml(deptKey).replace(/'/g, "\\'")}')" style="padding: 1px 7px; font-size: 0.68rem;">
+              ${isCollapsed ? '▼ Show Members' : '▲ Hide'}
+            </button>
           </div>
+          ${isCollapsed ? '' : `
+            <div style="display: flex; flex-direction: column; gap: 5px;">
+              ${membersHtml}
+            </div>
+          `}
         </div>
       </div>
     `;
@@ -21113,12 +21575,17 @@ function openLeaveProcessDetailModal(requestId) {
   const st = String(r.status || 'PENDING').toUpperCase();
   const s1Assigned = r.dept_approver_1_name || 'Department Stage 1 Approver';
   const s2Assigned = r.dept_approver_2_name || (r.dept_approver_2_id ? `Employee #${r.dept_approver_2_id}` : 'Single-Stage / System Admin');
-  const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION');
+  const a1IdsList = _parseApproverIdList(r.dept_approver_1_id);
+  const applicantCleanId = String(r.user_id || '').replace(/^emp_/, '').trim();
+  const s1Bypassed = Boolean(r.stage1_bypassed || r.stage1Bypassed)
+    || (st === 'AWAITING_CONFIRMATION' && !r.approved_by)
+    || (Boolean(applicantCleanId) && a1IdsList.includes(applicantCleanId));
+  const hasStage2 = Boolean(r.dept_approver_2_id || r.confirmed_by || st === 'AWAITING_CONFIRMATION' || s1Bypassed);
 
-  const s1Complete = Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED';
-  const s1Rejected = st === 'REJECTED' && !r.approved_by;
+  const s1Complete = !s1Bypassed && (Boolean(r.approved_by) || st === 'AWAITING_CONFIRMATION' || st === 'APPROVED');
+  const s1Rejected = !s1Bypassed && st === 'REJECTED' && !r.approved_by;
   const s2Complete = st === 'APPROVED';
-  const s2Rejected = st === 'REJECTED' && Boolean(r.approved_by);
+  const s2Rejected = st === 'REJECTED' && (Boolean(r.approved_by) || s1Bypassed);
 
   body.innerHTML = `
     <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-bottom: 16px;">
@@ -21149,16 +21616,18 @@ function openLeaveProcessDetailModal(requestId) {
 
       <!-- Step 1: Stage 1 Approval -->
       <div style="display: flex; gap: 12px; align-items: flex-start;">
-        <div style="width: 28px; height: 28px; border-radius: 50%; background: ${s1Complete ? '#dcfce7' : s1Rejected ? '#fee2e2' : '#fef3c7'}; color: ${s1Complete ? '#15803d' : s1Rejected ? '#b91c1c' : '#b45309'}; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0;">
-          ${s1Complete ? '✓' : s1Rejected ? '✕' : '1'}
+        <div style="width: 28px; height: 28px; border-radius: 50%; background: ${s1Bypassed ? '#e2e8f0' : s1Complete ? '#dcfce7' : s1Rejected ? '#fee2e2' : '#fef3c7'}; color: ${s1Bypassed ? '#475569' : s1Complete ? '#15803d' : s1Rejected ? '#b91c1c' : '#b45309'}; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0;">
+          ${s1Bypassed ? '⏭' : s1Complete ? '✓' : s1Rejected ? '✕' : '1'}
         </div>
-        <div style="flex: 1; background: #fff; border: 1px solid ${s1Complete ? '#86efac' : s1Rejected ? '#fca5a5' : '#fde68a'}; border-radius: 8px; padding: 10px 12px;">
+        <div style="flex: 1; background: #fff; border: 1px solid ${s1Bypassed ? '#cbd5e1' : s1Complete ? '#86efac' : s1Rejected ? '#fca5a5' : '#fde68a'}; border-radius: 8px; padding: 10px 12px;">
           <div style="font-weight: 700; font-size: 0.84rem; color: #0f172a;">Stage 1: Department Approval</div>
           <div style="font-size: 0.77rem; color: #475569; margin-top: 2px;">
             Assigned Approver: <strong>${escapeHtml(s1Assigned)}</strong>
           </div>
-          <div style="font-size: 0.76rem; color: ${s1Complete ? '#047857' : s1Rejected ? '#b91c1c' : '#b45309'}; font-weight: 600; margin-top: 4px;">
-            ${s1Complete
+          <div style="font-size: 0.76rem; color: ${s1Bypassed ? '#475569' : s1Complete ? '#047857' : s1Rejected ? '#b91c1c' : '#b45309'}; font-weight: 600; margin-top: 4px;">
+            ${s1Bypassed
+              ? '⏭️ Skipped — Applicant is a Stage 1 Approver (routed directly to Stage 2)'
+              : s1Complete
               ? `✅ Approved by ${escapeHtml(r.approved_by || r.action_by || s1Assigned)} ${r.approved_at ? '(' + escapeHtml(r.approved_at) + ')' : ''}`
               : s1Rejected
               ? `❌ Rejected by ${escapeHtml(r.action_by || s1Assigned)}`
@@ -21309,6 +21778,16 @@ window.openManageDepartmentsModal = openManageDepartmentsModal;
 window.openManageDepartmentsForDept = openManageDepartmentsForDept;
 window.loadDepartmentsDirectoryView = loadDepartmentsDirectoryView;
 window.renderDepartmentsDirectoryGrid = renderDepartmentsDirectoryGrid;
+window.toggleQuickAssignPanel = toggleQuickAssignPanel;
+window.openQuickAssignForDept = openQuickAssignForDept;
+window.setQuickAssignFilter = setQuickAssignFilter;
+window.renderQuickAssignEmployeesList = renderQuickAssignEmployeesList;
+window.onQuickAssignCheckboxChange = onQuickAssignCheckboxChange;
+window.toggleSelectAllQuickAssign = toggleSelectAllQuickAssign;
+window.submitQuickAssignMembers = submitQuickAssignMembers;
+window.reassignMemberToDepartment = reassignMemberToDepartment;
+window.toggleExpandAllDeptCards = toggleExpandAllDeptCards;
+window.toggleSingleDeptMembers = toggleSingleDeptMembers;
 window.openLeaveProcessDetailModal = openLeaveProcessDetailModal;
 window.setLeaveRequestScope = setLeaveRequestScope;
 window.switchLeaveSubtab = switchLeaveSubtab;

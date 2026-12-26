@@ -5494,7 +5494,7 @@ router.get('/leave/categories/:id/types', async (req, res) => {
 // 7. Create Leave Type
 router.post('/leave/types', async (req, res) => {
   try {
-    const { category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description, deduction_priority, deductionPriority, enable_auto_deduct, enableAutoDeduct, is_duty_leave, isDutyLeave, is_compensatory_leave, isCompensatoryLeave } = req.body;
+    const { category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description, deduction_priority, deductionPriority, enable_auto_deduct, enableAutoDeduct, is_duty_leave, isDutyLeave, is_compensatory_leave, isCompensatoryLeave, work_cover_mode, workCoverMode } = req.body;
     if (!category_id) {
       return res.status(400).json({ success: false, error: 'Category ID is required' });
     }
@@ -5506,11 +5506,12 @@ router.post('/leave/types', async (req, res) => {
     const autoDeduct = enable_auto_deduct !== undefined ? (enable_auto_deduct ? 1 : 0) : (enableAutoDeduct !== undefined ? (enableAutoDeduct ? 1 : 0) : 1);
     const dutyLeave = is_duty_leave !== undefined ? (is_duty_leave ? 1 : 0) : (isDutyLeave !== undefined ? (isDutyLeave ? 1 : 0) : 0);
     const compLeave = is_compensatory_leave !== undefined ? (is_compensatory_leave ? 1 : 0) : (isCompensatoryLeave !== undefined ? (isCompensatoryLeave ? 1 : 0) : 0);
+    const wcMode = work_cover_mode ?? workCoverMode ?? 'optional';
 
     const saved = await saveLeaveType({
       category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description,
       deduction_priority: priority, enable_auto_deduct: autoDeduct, is_duty_leave: dutyLeave,
-      is_compensatory_leave: compLeave
+      is_compensatory_leave: compLeave, work_cover_mode: wcMode
     });
 
     const orgId = req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
@@ -5528,16 +5529,17 @@ router.post('/leave/types', async (req, res) => {
 router.put('/leave/types/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    const { category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description, deduction_priority, deductionPriority, enable_auto_deduct, enableAutoDeduct, is_duty_leave, isDutyLeave, is_compensatory_leave, isCompensatoryLeave } = req.body;
+    const { category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description, deduction_priority, deductionPriority, enable_auto_deduct, enableAutoDeduct, is_duty_leave, isDutyLeave, is_compensatory_leave, isCompensatoryLeave, work_cover_mode, workCoverMode } = req.body;
     const priority = deduction_priority ?? deductionPriority ?? 1;
     const autoDeduct = enable_auto_deduct !== undefined ? (enable_auto_deduct ? 1 : 0) : (enableAutoDeduct !== undefined ? (enableAutoDeduct ? 1 : 0) : 1);
     const dutyLeave = is_duty_leave !== undefined ? (is_duty_leave ? 1 : 0) : (isDutyLeave !== undefined ? (isDutyLeave ? 1 : 0) : 0);
     const compLeave = is_compensatory_leave !== undefined ? (is_compensatory_leave ? 1 : 0) : (isCompensatoryLeave !== undefined ? (isCompensatoryLeave ? 1 : 0) : 0);
+    const wcMode = work_cover_mode ?? workCoverMode ?? 'optional';
 
     const saved = await saveLeaveType({
       id, category_id, name, code, days_allowed, carry_forward_days, is_paid, color, description,
       deduction_priority: priority, enable_auto_deduct: autoDeduct, is_duty_leave: dutyLeave,
-      is_compensatory_leave: compLeave
+      is_compensatory_leave: compLeave, work_cover_mode: wcMode
     });
 
     const orgId = req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
@@ -5926,7 +5928,8 @@ router.post('/leave/requests', async (req, res) => {
     const orgId = req.headers['x-organization-id'] || req.body.orgId || 'DSOFFICE_LUNUGAMWEHERA';
     const {
       user_id, leave_type_id, start_date, end_date, days_requested, day_type, reason, emergency_contact,
-      qualifying_date, qualifyingDate, compensatory_source_type, compensatorySourceType
+      qualifying_date, qualifyingDate, compensatory_source_type, compensatorySourceType,
+      work_cover_user_id, workCoverUserId, work_cover_user_name, workCoverUserName, allow_empty_mandatory_cover
     } = req.body;
 
     if (!user_id || !leave_type_id || !start_date || !end_date) {
@@ -5935,6 +5938,10 @@ router.post('/leave/requests', async (req, res) => {
         error: 'Employee (user_id), Leave Type (leave_type_id), Start Date, and End Date are required.'
       });
     }
+
+    const actorRole = String(req.user?.role || req.headers['x-user-role'] || '').trim().toLowerCase();
+    const isAdminOverride = Boolean(allow_empty_mandatory_cover) && ['admin', 'super_admin'].includes(actorRole);
+    const canOverrideWorkCoverConflict = ['manager', 'admin', 'super_admin'].includes(actorRole);
 
     const created = await createLeaveRequest({
       userId: user_id,
@@ -5947,6 +5954,10 @@ router.post('/leave/requests', async (req, res) => {
       emergencyContact: emergency_contact || '',
       qualifyingDate: qualifying_date || qualifyingDate || null,
       compensatorySourceType: compensatory_source_type || compensatorySourceType || null,
+      workCoverUserId: work_cover_user_id || workCoverUserId || null,
+      workCoverUserName: work_cover_user_name || workCoverUserName || null,
+      allowEmptyMandatoryCover: isAdminOverride,
+      allowWorkCoverOverlapOverride: canOverrideWorkCoverConflict,
       orgId
     });
 
@@ -5958,7 +5969,10 @@ router.post('/leave/requests', async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: `Leave request #${created.id} submitted successfully (Pending Approval).`,
+      message:
+        String(created.status || '').toUpperCase() === 'AWAITING_CONFIRMATION'
+          ? `Leave request #${created.id} submitted — routed directly to Stage 2 Confirmation (Stage 1 bypassed).`
+          : `Leave request #${created.id} submitted successfully (Pending Approval).`,
       request: created
     });
   } catch (err) {
