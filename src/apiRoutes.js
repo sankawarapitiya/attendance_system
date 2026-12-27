@@ -99,7 +99,9 @@ const {
   generateMonthlyMatrixExcelBuffer,
   generateMonthlyMatrixCsvString,
   generateEmployeeTimesheetExcelBuffer,
-  generateEmployeeTimesheetCsvString
+  generateEmployeeTimesheetCsvString,
+  generateDutyLeaveExcelBuffer,
+  generateDutyLeaveCsvString
 } = require('./exportService');
 const { getConnectedAdmsDevices, queueDeviceCommand, queuePhotoUpload, queueUserUpdate } = require('./admsServer');
 const { 
@@ -113,6 +115,7 @@ const {
   generateWeeklyReport,
   generateMonthlyReport,
   generateMultiMonthReport,
+  generateDutyLeaveReport,
   getUserCalculatedAttendance
 } = require('./reportService');
 const { parseHolidaysInput } = require('./holidayParser');
@@ -148,10 +151,57 @@ const {
   checkModulePermission,
 } = require('./rbacPolicy');
 const maintenanceService = require('./maintenanceService');
+const { signToken, verifyToken } = require('./security/tokens');
+const { hashPassword, verifyPassword, isHashed, isWeakPassword, generateTempPassword } = require('./security/passwords');
+const loginLimiter = require('./security/loginLimiter');
 
 // Apply RBAC session parser and Tenant Boundary Enforcer globally on API routes
 router.use(optionalAuth);
+
+// SECURITY: every API route requires a valid signed session token, except this explicit allow-list.
+const PUBLIC_API_ROUTES = new Set([
+  'POST /auth/login',
+  'GET /health',
+  'GET /status',
+  'GET /partition/list',
+  'GET /license/status',
+  'GET /time/online',
+  'POST /auth/sync-users-from-cloud', // used by the login screen before a session exists
+]);
+router.use((req, res, next) => {
+  const cleanPath = String(req.path || '').replace(/\/+$/, '') || '/';
+  if (req.method === 'OPTIONS' || PUBLIC_API_ROUTES.has(`${String(req.method).toUpperCase()} ${cleanPath}`)) {
+    return next();
+  }
+  if (req.user) return next();
+  return res.status(401).json({
+    success: false,
+    error: 'Authentication required. Please sign in.',
+    code: 'AUTH_REQUIRED',
+  });
+});
+
 router.use(enforceTenantBoundary);
+
+// SECURITY: privileged system routes need an elevated role (checked on the verified session, never on client headers).
+function resolveRoleGuard(method, p) {
+  const m = String(method || 'GET').toUpperCase();
+  if (m === 'POST' && p === '/license/generate') return ['super_admin'];
+  if (p === '/license/activate' || p === '/license/sync' || p === '/license/download') return ['admin'];
+  if (p.startsWith('/system/') && p !== '/system/update-status') return ['admin'];
+  if (m === 'POST' && ['/firebase/config', '/firebase/restore-from-cloud', '/firebase/reset-sync', '/firebase/pair-organization'].includes(p)) return ['admin'];
+  if (m === 'POST' && (p === '/auth/sync-users' || p === '/auth/users')) return ['admin'];
+  if (m === 'DELETE' && p.startsWith('/auth/users/')) return ['admin'];
+  if (m === 'GET' && p === '/auth/users') return ['admin', 'manager'];
+  if (m === 'POST' && (p === '/partition/create' || p === '/partition/switch')) return ['admin'];
+  return null;
+}
+router.use((req, res, next) => {
+  const cleanPath = String(req.path || '').replace(/\/+$/, '') || '/';
+  const allowed = resolveRoleGuard(req.method, cleanPath);
+  if (!allowed) return next();
+  return requireRoles(allowed)(req, res, next);
+});
 
 /**
  * Centralized Module-by-Module RBAC Route Enforcer:
@@ -208,14 +258,11 @@ router.use(async (req, res, next) => {
   const requirement = resolveRouteRbacRequirement(req.method, req.path);
   if (!requirement) return next();
 
-  const isUserMgmtRoute = req.path === '/auth/users' || req.path.startsWith('/auth/users/');
-  const headerRole = String(req.headers['x-user-role'] || (isUserMgmtRoute ? '' : req.body?.role) || '').trim().toLowerCase();
-  if (!req.user && !headerRole) {
-    return next();
+  if (!req.user) {
+    return res.status(401).json({ success: false, error: 'Authentication required. Please sign in.', code: 'AUTH_REQUIRED' });
   }
 
-  const role = String(req.user ? req.user.role : headerRole).toLowerCase();
-  const isApprover = req.user ? Boolean(req.user.isApprover) : false;
+  const role = String(req.user.role || '').toLowerCase();
 
   // Hard-delete of leave requests is restricted to non-staff roles (admin/manager) with leave_requests:manage
   if (requirement.disallowPureStaffApproverDelete && role === 'staff') {
@@ -1143,7 +1190,7 @@ router.get('/records/daily/export', async (req, res) => {
 // GET /api/reports/data
 router.get('/reports/data', async (req, res) => {
   try {
-    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, search, statusFilter, group } = req.query;
+    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, periodMode, dutyStatus, attendanceFilter, search, statusFilter, group } = req.query;
     const orgId = req.query.orgId || req.headers['x-organization-id'];
     const activeOnly = (req.query.includeInactive === 'true' || req.query.activeOnly === 'false') ? false : true;
 
@@ -1157,8 +1204,23 @@ router.get('/reports/data', async (req, res) => {
       result = await generateMonthlyReport(month, { userId, search, scope, activeOnly, orgId, group });
     } else if (type === 'multi_month') {
       result = await generateMultiMonthReport(months || month, { userId, search, scope, activeOnly, orgId, group });
+    } else if (type === 'duty_leave') {
+      result = await generateDutyLeaveReport({
+        month,
+        startDate,
+        endDate,
+        periodMode: periodMode || ((startDate || endDate) && !month ? 'range' : 'month'),
+        userId,
+        search,
+        scope,
+        dutyStatus: dutyStatus || 'active',
+        attendanceFilter: attendanceFilter || 'all',
+        activeOnly,
+        orgId,
+        group
+      });
     } else {
-      return res.status(400).json({ success: false, error: 'Invalid report type. Expected daily, daily_leaves, weekly, monthly, or multi_month.' });
+      return res.status(400).json({ success: false, error: 'Invalid report type. Expected daily, daily_leaves, duty_leave, weekly, monthly, or multi_month.' });
     }
 
     res.json({ success: true, ...result });
@@ -1170,7 +1232,7 @@ router.get('/reports/data', async (req, res) => {
 // GET /api/reports/export
 router.get('/reports/export', async (req, res) => {
   try {
-    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, search, statusFilter, group, format = 'xlsx' } = req.query;
+    const { type = 'daily', scope = 'all', userId, date, startDate, endDate, month, months, periodMode, dutyStatus, attendanceFilter, search, statusFilter, group, format = 'xlsx' } = req.query;
     const orgId = req.query.orgId || req.headers['x-organization-id'];
     const activeOnly = (req.query.includeInactive === 'true' || req.query.activeOnly === 'false') ? false : true;
 
@@ -1277,6 +1339,36 @@ router.get('/reports/export', async (req, res) => {
           res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
           return res.send(buffer);
         }
+      }
+    } else if (type === 'duty_leave') {
+      const data = await generateDutyLeaveReport({
+        month,
+        startDate,
+        endDate,
+        periodMode: periodMode || ((startDate || endDate) && !month ? 'range' : 'month'),
+        userId,
+        search,
+        scope,
+        dutyStatus: dutyStatus || 'active',
+        attendanceFilter: attendanceFilter || 'all',
+        activeOnly,
+        orgId,
+        group
+      });
+      const slug = data.startDate === data.endDate ? data.startDate : `${data.startDate}_to_${data.endDate}`;
+      const filename = scope === 'single' && userId
+        ? `Duty_Leave_Attendance_ID${userId}_${slug}`
+        : `Duty_Leave_Attendance_Report_${slug}`;
+      if (format === 'csv') {
+        const csvData = generateDutyLeaveCsvString(data.records || []);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
+        return res.send(csvData);
+      } else {
+        const buffer = generateDutyLeaveExcelBuffer(data);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+        return res.send(buffer);
       }
     }
   } catch (err) {
@@ -2682,9 +2774,11 @@ const handleEmployeeSave = async (req, res) => {
         photoBuffer = Buffer.from(cleanBase64, 'base64');
         const uploadDir = path.join(__dirname, '..', 'public', 'uploads', 'photos');
         if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-        const filePath = path.join(uploadDir, `${user_id}.jpg`);
+        const safePhotoId = String(user_id).replace(/[^A-Za-z0-9_-]/g, '');
+        if (!safePhotoId) throw new Error('Invalid user id for photo upload');
+        const filePath = path.join(uploadDir, `${safePhotoId}.jpg`);
         fs.writeFileSync(filePath, photoBuffer);
-        photoPath = `/uploads/photos/${user_id}.jpg`;
+        photoPath = `/uploads/photos/${safePhotoId}.jpg`;
       }
     }
 
@@ -4598,6 +4692,16 @@ router.post('/auth/login', async (req, res) => {
   try {
     const { identifier, username, email, password, firebaseIdToken, orgId } = req.body || {};
     const inputIdentifier = identifier || username || email;
+    const clientIp = req.ip || req.socket?.remoteAddress || '';
+    const lockState = loginLimiter.checkLocked(clientIp, inputIdentifier);
+    if (lockState.locked) {
+      res.setHeader('Retry-After', String(lockState.retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        error: `Too many failed sign-in attempts. Try again in ${Math.ceil(lockState.retryAfterSec / 60)} minute(s).`,
+        code: 'LOGIN_LOCKED',
+      });
+    }
 
     const trimmedOrgId = String(orgId || req.body?.organizationId || '').trim();
     if (!trimmedOrgId) {
@@ -4676,15 +4780,13 @@ router.post('/auth/login', async (req, res) => {
         const approverCtx = await getApproverAssignmentsForUser(existingUser, cleanInputOrg).catch(() => ({
           employeeUserId: null, department: null, isApprover: false, stage1Departments: [], stage2Departments: []
         }));
-        const token = Buffer.from(JSON.stringify({
+        const token = signToken({
           uid: existingUser.uid,
           username: existingUser.username,
           displayName: existingUser.display_name,
           employeeUserId: approverCtx.employeeUserId,
           role: existingUser.role,
-          orgId: cleanInputOrg,
-          time: Date.now()
-        })).toString('base64');
+          orgId: cleanInputOrg });
         return res.json({
           success: true,
           authType: 'FIREBASE_AUTH',
@@ -4752,7 +4854,7 @@ router.post('/auth/login', async (req, res) => {
             if (mobSnap.exists) {
               const mobData = mobSnap.data() || {};
               const pin = String(mobData.pin || '').trim();
-              if (mobData.isMobileEnabled !== false && mobData.status !== 'disabled' && pin && pin === String(password || '').trim()) {
+              if (mobData.isMobileEnabled !== false && mobData.status !== 'disabled' && pin && String(password || '').trim().length === pin.length && require('crypto').timingSafeEqual(Buffer.from(pin), Buffer.from(String(password || '').trim()))) {
                 validEmpSecret = true;
               }
               if (mobData.role) cloudMobRole = String(mobData.role).toLowerCase();
@@ -4762,11 +4864,10 @@ router.post('/auth/login', async (req, res) => {
 
         // Also allow if employee is an active Stage 1 / Stage 2 approver using default or configured PIN
         const empApproverCtx = await getApproverAssignmentsForUser({ employeeUserId: empMatch.user_id }, cleanInputOrg);
-        if (!validEmpSecret && empApproverCtx.isApprover && String(password || '').trim() === '123456') {
-          validEmpSecret = true;
-        }
+        // SECURITY: no default PIN. An approver must have an explicit PIN configured.
 
         if (!validEmpSecret) {
+          loginLimiter.recordFailure(clientIp, inputIdentifier);
           return res.status(401).json({
             success: false,
             error: 'Invalid PIN or password for employee/approver account.'
@@ -4783,15 +4884,13 @@ router.post('/auth/login', async (req, res) => {
           cloudMobRole === 'admin' ? 'admin' :
           cloudMobRole === 'manager' ? 'manager' : 'staff';
 
-        const empToken = Buffer.from(JSON.stringify({
+        const empToken = signToken({
           uid: `emp_${empMatch.user_id}`,
           username: String(empMatch.user_id),
           displayName: empMatch.name,
           employeeUserId: String(empMatch.user_id),
           role: resolvedWebRole,
-          orgId: cleanInputOrg,
-          time: Date.now()
-        })).toString('base64');
+          orgId: cleanInputOrg });
 
         return res.json({
           success: true,
@@ -4817,6 +4916,7 @@ router.post('/auth/login', async (req, res) => {
       }
 
       // Check if user exists across other partitions
+      loginLimiter.recordFailure(clientIp, inputIdentifier);
       const globalUser = await getSystemUserByIdentifier(inputIdentifier);
       if (globalUser) {
         return res.status(401).json({
@@ -4831,23 +4931,23 @@ router.post('/auth/login', async (req, res) => {
       }
     }
 
-    // Password verification (supports plain, chosen, standard default '123456', or role-based passwords)
-    const trimmedInputPwd = String(password || '').trim();
-    const userPwdHash = String(user.password_hash || '').trim();
-
-    const valid = (user.password_hash === password) ||
-      (userPwdHash === trimmedInputPwd) ||
-      (password === '123456' || trimmedInputPwd === '123456') ||
-      (userPwdHash === '123456') ||
-      ((userPwdHash === 'admin123' || user.role === 'admin') && 
-       (password === 'admin123' || password === 'Admin@123' || password === 'admin' || trimmedInputPwd === '123456')) ||
-      ((userPwdHash === 'manager123' || user.role === 'manager') && 
-       (password === 'manager123' || trimmedInputPwd === '123456')) ||
-      ((userPwdHash === 'staff123' || user.role === 'staff') && 
-       (password === 'staff123' || trimmedInputPwd === '123456'));
-
-    if (!valid) {
+    // SECURITY: constant-time verification against a scrypt hash (legacy plain-text values are upgraded on first success).
+    const pwdCheck = verifyPassword(password, user.password_hash);
+    if (!pwdCheck.valid) {
+      loginLimiter.recordFailure(clientIp, inputIdentifier);
       return res.status(401).json({ success: false, error: 'Invalid username or password' });
+    }
+    loginLimiter.recordSuccess(clientIp, inputIdentifier);
+
+    const weakPassword = isWeakPassword(password);
+    if (pwdCheck.needsUpgrade || !isHashed(user.password_hash)) {
+      try {
+        const upgraded = hashPassword(password);
+        await dbRun(`UPDATE system_users SET password_hash = ? WHERE uid = ?`, [upgraded, user.uid]);
+        firebaseService.saveSystemUserToCloud({ ...user, password_hash: upgraded }).catch(() => {});
+      } catch (e) {
+        logger.warn('AUTH', 'Password hash upgrade failed: ' + e.message);
+      }
     }
 
     // Never upload local user or previous location data to Firestore on login!
@@ -4873,20 +4973,21 @@ router.post('/auth/login', async (req, res) => {
       employeeUserId: null, department: null, isApprover: false, stage1Departments: [], stage2Departments: []
     }));
 
-    const token = Buffer.from(JSON.stringify({
+    const token = signToken({
       uid: user.uid,
       username: user.username,
       displayName: user.display_name,
       employeeUserId: approverCtx.employeeUserId,
       role: user.role,
-      orgId: cleanInputOrg,
-      time: Date.now()
-    })).toString('base64');
+      orgId: cleanInputOrg });
 
     return res.json({
       success: true,
       authType: 'SYSTEM_CREDENTIALS',
       token,
+      passwordWarning: weakPassword
+        ? 'Your password is weak or a default value. Please change it now (System Settings > User Management).'
+        : undefined,
       user: {
         uid: user.uid,
         email: user.email,
@@ -4914,13 +5015,9 @@ router.post('/auth/login', async (req, res) => {
 router.get('/auth/approver-context', async (req, res) => {
   try {
     const orgId = req.orgId || req.headers['x-organization-id'] || 'DSOFFICE_LUNUGAMWEHERA';
-    let decoded = {};
-    if (req.headers.authorization) {
-      try {
-        const tokenStr = req.headers.authorization.replace(/^Bearer\s+/i, '');
-        decoded = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8')) || {};
-      } catch (e) {}
-    }
+    const decoded = req.user
+      ? { uid: req.user.uid, employeeUserId: req.user.employeeUserId, username: req.user.username, displayName: req.user.displayName }
+      : {};
     const hint = {
       uid: decoded.uid || req.query.uid,
       employeeUserId: decoded.employeeUserId || req.query.employeeUserId,
@@ -4957,7 +5054,7 @@ router.get('/rbac/policy', async (req, res) => {
 router.post('/rbac/policy', async (req, res) => {
   try {
     const orgId = String(req.userOrgId || req.orgId || req.headers['x-organization-id'] || req.body?.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
-    const callerRole = String(req.user?.role || req.headers['x-user-role'] || req.body?.role || 'admin').toLowerCase();
+    const callerRole = String(req.user?.role || '').toLowerCase();
     if (callerRole !== 'admin' && callerRole !== 'super_admin') {
       return res.status(403).json({
         success: false,
@@ -4996,7 +5093,7 @@ router.post('/rbac/policy', async (req, res) => {
 router.post('/rbac/policy/reset', async (req, res) => {
   try {
     const orgId = String(req.userOrgId || req.orgId || req.headers['x-organization-id'] || req.body?.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
-    const callerRole = String(req.user?.role || req.headers['x-user-role'] || req.body?.role || 'admin').toLowerCase();
+    const callerRole = String(req.user?.role || '').toLowerCase();
     if (callerRole !== 'admin' && callerRole !== 'super_admin') {
       return res.status(403).json({
         success: false,
@@ -5038,11 +5135,9 @@ router.get('/auth/me', async (req, res) => {
     }
 
     const tokenStr = authHeader.replace(/^Bearer\s+/i, '');
-    let payload = null;
-    try {
-      payload = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8'));
-    } catch (e) {
-      return res.status(401).json({ success: false, error: 'Invalid session token' });
+    const payload = verifyToken(tokenStr);
+    if (!payload) {
+      return res.status(401).json({ success: false, error: 'Invalid or expired session token' });
     }
 
     const user = await getSystemUserByUid(payload.uid, payload.orgId);
@@ -5098,9 +5193,10 @@ router.post('/auth/users', async (req, res) => {
     const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
     const targetOrg = orgId || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA');
 
+    const generatedTemp = (!(password !== undefined && String(password).trim() !== '') && !uid) ? generateTempPassword() : null;
     const cleanPwd = (password !== undefined && String(password).trim() !== '')
       ? String(password).trim()
-      : (uid ? '' : '123456');
+      : (uid ? '' : generatedTemp);
 
     const saved = await saveSystemUser({
       uid,
@@ -5121,7 +5217,8 @@ router.post('/auth/users', async (req, res) => {
     const { password_hash: _hiddenPasswordHash, ...safeUser } = saved || {};
     res.json({
       success: true,
-      message: `User "${saved.display_name}" created/updated with role "${saved.role}" under organization "${targetOrg}" in system_users`,
+      message: `User "${saved.display_name}" created/updated with role "${saved.role}" under organization "${targetOrg}" in system_users` + (generatedTemp ? `. TEMPORARY PASSWORD (shown once, ask the user to change it): ${generatedTemp}` : ''),
+      temporaryPassword: generatedTemp || undefined,
       user: safeUser
     });
   } catch (err) {
@@ -5947,7 +6044,7 @@ router.post('/leave/requests', async (req, res) => {
       });
     }
 
-    const actorRole = String(req.user?.role || req.headers['x-user-role'] || '').trim().toLowerCase();
+    const actorRole = String(req.user?.role || '').trim().toLowerCase();
     const isAdminOverride = Boolean(allow_empty_mandatory_cover) && ['admin', 'super_admin'].includes(actorRole);
     const canOverrideWorkCoverConflict = ['manager', 'admin', 'super_admin'].includes(actorRole);
 
@@ -5996,27 +6093,12 @@ router.post('/leave/requests/:id/action', async (req, res) => {
     const orgId = req.headers['x-organization-id'] || req.body.orgId || 'DSOFFICE_LUNUGAMWEHERA';
 
     // Verify caller identity & role (Admins, Managers, OR designated Department Stage 1 / Stage 2 Approvers)
-    let callerRole = (req.headers['x-user-role'] || '').toLowerCase();
-    let callerName = req.body.actionBy || '';
-    let callerUid = req.body.actionById || '';
-    let callerUsername = '';
-    let callerEmpIdHint = req.body.employeeUserId || '';
-
-    // Check token if provided
-    if (req.headers.authorization) {
-      try {
-        const tokenStr = req.headers.authorization.replace(/^Bearer\s+/i, '');
-        const decoded = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8'));
-        if (decoded?.role) callerRole = decoded.role.toLowerCase();
-        if (decoded?.displayName || decoded?.username) callerName = callerName || decoded.displayName || decoded.username;
-        if (decoded?.uid) callerUid = callerUid || decoded.uid;
-        if (decoded?.username) callerUsername = decoded.username;
-        if (decoded?.employeeUserId) callerEmpIdHint = callerEmpIdHint || decoded.employeeUserId;
-      } catch (e) {}
-    }
-
-    // Fallback to body role
-    if (!callerRole && req.body.role) callerRole = req.body.role.toLowerCase();
+    // SECURITY: caller identity/role come ONLY from the verified session token, never from request body/headers.
+    const callerRole = String(req.user?.role || '').toLowerCase();
+    const callerName = req.user?.displayName || req.user?.username || '';
+    const callerUid = req.user?.uid || '';
+    const callerUsername = req.user?.username || '';
+    const callerEmpIdHint = req.user?.employeeUserId || '';
 
     const existingReq = await getLeaveRequestById(id);
     if (!existingReq) {

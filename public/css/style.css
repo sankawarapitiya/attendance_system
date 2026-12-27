@@ -2895,7 +2895,10 @@ select.form-control {
 
   /* Hide screen-only interactive controls */
   .sidebar, .topbar, .card-header, .card-header-actions, .filter-bar,
+  .report-controls-bar, .report-controls-row, #reportScopeContainer,
+  #ctrlLeaveFilter, #ctrlDutyLeaveFilters, #ctrlReportGroupFilter,
   #reportPeriodNavigator, #ctrlEmployeeSelector, #ctrlReportSearch,
+  #reportTableScrollSentinel,
   .quick-status-filters, .pagination-bar, .toast-container,
   button, .btn, .btn-group, select, input, .badge-shift-dot,
   #reportSummaryCardsBanner, #dailyStatsBanner, .filter-toolbar, #viewModeHint,

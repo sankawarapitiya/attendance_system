@@ -146,6 +146,22 @@ const REPORT_COLUMNS_DEF = {
     { key: 'col-dept', label: 'Department', default: true },
     { key: 'col-shift', label: 'Shift Name', default: true },
     { key: 'col-totals', label: 'Month Summary & Totals', default: true }
+  ],
+  duty_leave: [
+    { key: 'col-idx', label: '# (Row Number)', default: true },
+    { key: 'col-date', label: 'Duty Date & Day', default: true },
+    { key: 'col-uid', label: 'User ID', default: true },
+    { key: 'col-emp', label: 'Employee Name', default: true },
+    { key: 'col-dept', label: 'Department', default: true },
+    { key: 'col-duty-type', label: 'Duty Type & Duration', default: true },
+    { key: 'col-reason', label: 'Duty Purpose & Work Cover', default: true },
+    { key: 'col-leave-stat', label: 'Approval Status', default: true },
+    { key: 'col-shift', label: 'Shift', default: true },
+    { key: 'col-checkin', label: 'Check-In (Biometric)', default: true },
+    { key: 'col-checkout', label: 'Check-Out (Biometric)', default: true },
+    { key: 'col-punches', label: 'Punches', default: true },
+    { key: 'col-worked', label: 'On-Site Worked Time', default: true },
+    { key: 'col-status', label: 'Attendance & Duty Remarks', default: true }
   ]
 };
 
@@ -219,7 +235,7 @@ const state = {
     totalPages: 1
   },
   report: {
-    type: 'daily', // 'daily' | 'daily_leaves' | 'weekly' | 'monthly' | 'multi_month'
+    type: 'daily', // 'daily' | 'daily_leaves' | 'weekly' | 'monthly' | 'multi_month' | 'duty_leave'
     scope: 'all',  // 'all' | 'single' | 'monthly_matrix' | 'monthly_book'
     userId: '',
     date: getLocalYmd(),
@@ -227,6 +243,11 @@ const state = {
     month: getLocalYm(),
     months: [getLocalYm()],
     multiMonthYear: new Date().getFullYear(),
+    dutyPeriodMode: 'month', // 'month' | 'range'
+    dutyStartDate: getLocalYm() + '-01',
+    dutyEndDate: getLocalYmd(),
+    dutyStatus: 'active',
+    dutyAttendanceFilter: 'all',
     search: '',
     group: 'all',
     activeOnly: true,
@@ -2659,10 +2680,20 @@ function prepareReportForPrint() {
   let badgeLabel = 'Daily Report';
   let periodLabel = state.report.date;
 
-  if (repType === 'daily') {
+  if (repType === 'daily' || repType === 'daily_leaves') {
     periodLabel = state.report.date;
-    badgeLabel = 'Daily Attendance';
-    mainTitle = repScope === 'single' ? 'DAILY EMPLOYEE TIMESHEET' : 'DAILY ATTENDANCE ROLL-CALL AUDIT REPORT';
+    badgeLabel = repType === 'daily_leaves' ? 'Daily Status & Leaves' : 'Daily Attendance';
+    mainTitle = repScope === 'single'
+      ? 'DAILY EMPLOYEE TIMESHEET'
+      : (repType === 'daily_leaves' ? 'DAILY ATTENDANCE & LEAVE STATUS REPORT' : 'DAILY ATTENDANCE ROLL-CALL AUDIT REPORT');
+  } else if (repType === 'duty_leave') {
+    periodLabel = repData.periodLabel || (state.report.dutyPeriodMode === 'range'
+      ? `${state.report.dutyStartDate} to ${state.report.dutyEndDate}`
+      : state.report.month);
+    badgeLabel = 'Duty Leave Report';
+    mainTitle = repScope === 'single'
+      ? 'EMPLOYEE DUTY LEAVE & ATTENDANCE RECONCILIATION REPORT'
+      : 'DUTY LEAVE & BIOMETRIC ATTENDANCE REPORT';
   } else if (repType === 'weekly') {
     periodLabel = repData.periodLabel || `${repData.startDate || state.report.weekDate} to ${repData.endDate || state.report.weekDate}`;
     badgeLabel = 'Weekly Summary';
@@ -2754,16 +2785,24 @@ async function initReports() {
   const monthInput = document.getElementById('inputReportMonth');
   if (monthInput) monthInput.value = state.report.month;
 
+  const dutyMonthInput = document.getElementById('inputDutyLeaveMonth');
+  if (dutyMonthInput) dutyMonthInput.value = state.report.month;
+  const dutyStartInput = document.getElementById('inputDutyLeaveStart');
+  if (dutyStartInput) dutyStartInput.value = state.report.dutyStartDate;
+  const dutyEndInput = document.getElementById('inputDutyLeaveEnd');
+  if (dutyEndInput) dutyEndInput.value = state.report.dutyEndDate;
+
   // Period / Report Type Switchers
   const btnDaily = document.getElementById('btnReportTypeDaily');
   const btnDailyLeaves = document.getElementById('btnReportTypeDailyLeaves');
   const btnWeekly = document.getElementById('btnReportTypeWeekly');
   const btnMonthly = document.getElementById('btnReportTypeMonthly');
   const btnMultiMonth = document.getElementById('btnReportTypeMultiMonth');
+  const btnDutyLeave = document.getElementById('btnReportTypeDutyLeave');
 
   function updateTypeUI(activeType) {
     state.report.type = activeType;
-    [btnDaily, btnDailyLeaves, btnWeekly, btnMonthly, btnMultiMonth].forEach(b => {
+    [btnDaily, btnDailyLeaves, btnWeekly, btnMonthly, btnMultiMonth, btnDutyLeave].forEach(b => {
       if (b) b.className = 'btn btn-sm btn-outline';
     });
     if (activeType === 'daily' && btnDaily) btnDaily.className = 'btn btn-sm btn-primary';
@@ -2771,27 +2810,33 @@ async function initReports() {
     if (activeType === 'weekly' && btnWeekly) btnWeekly.className = 'btn btn-sm btn-primary';
     if (activeType === 'monthly' && btnMonthly) btnMonthly.className = 'btn btn-sm btn-primary';
     if (activeType === 'multi_month' && btnMultiMonth) btnMultiMonth.className = 'btn btn-sm btn-primary';
+    if (activeType === 'duty_leave' && btnDutyLeave) btnDutyLeave.className = 'btn btn-sm btn-primary';
 
     const pDaily = document.getElementById('ctrlPeriodDaily');
     const pWeekly = document.getElementById('ctrlPeriodWeekly');
     const pMonthly = document.getElementById('ctrlPeriodMonthly');
     const pMultiMonth = document.getElementById('ctrlPeriodMultiMonth');
+    const pDutyLeave = document.getElementById('ctrlPeriodDutyLeave');
     const pLeaves = document.getElementById('ctrlLeaveFilter');
+    const pDutyFilters = document.getElementById('ctrlDutyLeaveFilters');
 
     const isDailyMode = (activeType === 'daily' || activeType === 'daily_leaves');
+    const isDutyMode = (activeType === 'duty_leave');
     const isMonthLike = (activeType === 'monthly' || activeType === 'multi_month');
     if (pDaily) pDaily.style.display = isDailyMode ? 'flex' : 'none';
     if (pWeekly) pWeekly.style.display = activeType === 'weekly' ? 'flex' : 'none';
     if (pMonthly) pMonthly.style.display = activeType === 'monthly' ? 'flex' : 'none';
     if (pMultiMonth) pMultiMonth.style.display = activeType === 'multi_month' ? 'flex' : 'none';
+    if (pDutyLeave) pDutyLeave.style.display = isDutyMode ? 'flex' : 'none';
     if (pLeaves) pLeaves.style.display = isDailyMode ? 'flex' : 'none';
+    if (pDutyFilters) pDutyFilters.style.display = isDutyMode ? 'flex' : 'none';
 
     const btnScopeMatrix = document.getElementById('btnReportScopeMatrix');
     const btnScopeMonthlyBook = document.getElementById('btnReportScopeMonthlyBook');
-    if (btnScopeMatrix) btnScopeMatrix.style.display = isDailyMode ? 'none' : 'inline-block';
+    if (btnScopeMatrix) btnScopeMatrix.style.display = (isDailyMode || isDutyMode) ? 'none' : 'inline-block';
     if (btnScopeMonthlyBook) btnScopeMonthlyBook.style.display = isMonthLike ? 'inline-block' : 'none';
 
-    if (isDailyMode && (state.report.scope === 'monthly_matrix' || state.report.scope === 'monthly_book')) {
+    if ((isDailyMode || isDutyMode) && (state.report.scope === 'monthly_matrix' || state.report.scope === 'monthly_book')) {
       updateScopeUI('all');
     }
 
@@ -2824,6 +2869,73 @@ async function initReports() {
       state.report.months = [state.report.month || getLocalYm()];
     }
     updateTypeUI('multi_month');
+    loadReportData();
+  });
+  btnDutyLeave?.addEventListener('click', () => {
+    if (dutyMonthInput && state.report.month) dutyMonthInput.value = state.report.month;
+    updateTypeUI('duty_leave');
+    loadReportData();
+  });
+
+  // Duty Leave Period & Filter Listeners
+  document.getElementById('selectDutyLeavePeriodMode')?.addEventListener('change', (e) => {
+    const mode = e.target.value === 'range' ? 'range' : 'month';
+    state.report.dutyPeriodMode = mode;
+    const mWrap = document.getElementById('ctrlDutyLeaveMonthWrap');
+    const rWrap = document.getElementById('ctrlDutyLeaveRangeWrap');
+    if (mWrap) mWrap.style.display = mode === 'month' ? 'inline-flex' : 'none';
+    if (rWrap) rWrap.style.display = mode === 'range' ? 'inline-flex' : 'none';
+    loadReportData();
+  });
+  dutyMonthInput?.addEventListener('change', (e) => {
+    if (e.target.value) {
+      state.report.month = e.target.value;
+      if (monthInput) monthInput.value = e.target.value;
+      loadReportData();
+    }
+  });
+  document.getElementById('btnDutyLeavePrevMonth')?.addEventListener('click', () => {
+    const [y, m] = (state.report.month || getLocalYm()).split('-').map(n => parseInt(n, 10));
+    const prev = new Date(y, m - 2, 1);
+    const ym = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+    state.report.month = ym;
+    if (dutyMonthInput) dutyMonthInput.value = ym;
+    if (monthInput) monthInput.value = ym;
+    loadReportData();
+  });
+  document.getElementById('btnDutyLeaveNextMonth')?.addEventListener('click', () => {
+    const [y, m] = (state.report.month || getLocalYm()).split('-').map(n => parseInt(n, 10));
+    const next = new Date(y, m, 1);
+    const ym = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
+    state.report.month = ym;
+    if (dutyMonthInput) dutyMonthInput.value = ym;
+    if (monthInput) monthInput.value = ym;
+    loadReportData();
+  });
+  document.getElementById('btnDutyLeaveCurrentMonth')?.addEventListener('click', () => {
+    const ym = getLocalYm();
+    state.report.month = ym;
+    if (dutyMonthInput) dutyMonthInput.value = ym;
+    if (monthInput) monthInput.value = ym;
+    loadReportData();
+  });
+  document.getElementById('btnDutyLeaveApplyRange')?.addEventListener('click', () => {
+    if (dutyStartInput?.value) state.report.dutyStartDate = dutyStartInput.value;
+    if (dutyEndInput?.value) state.report.dutyEndDate = dutyEndInput.value;
+    loadReportData();
+  });
+  dutyStartInput?.addEventListener('change', (e) => {
+    if (e.target.value) state.report.dutyStartDate = e.target.value;
+  });
+  dutyEndInput?.addEventListener('change', (e) => {
+    if (e.target.value) state.report.dutyEndDate = e.target.value;
+  });
+  document.getElementById('selectDutyLeaveStatus')?.addEventListener('change', (e) => {
+    state.report.dutyStatus = e.target.value || 'active';
+    loadReportData();
+  });
+  document.getElementById('selectDutyLeaveAttendance')?.addEventListener('change', (e) => {
+    state.report.dutyAttendanceFilter = e.target.value || 'all';
     loadReportData();
   });
 
@@ -3431,6 +3543,17 @@ async function loadReportData() {
         ? state.report.months
         : [state.report.month || getLocalYm()];
       q.set('months', selectedMonths.join(','));
+    } else if (state.report.type === 'duty_leave') {
+      const pMode = state.report.dutyPeriodMode || 'month';
+      q.set('periodMode', pMode);
+      if (pMode === 'range') {
+        q.set('startDate', state.report.dutyStartDate || (getLocalYm() + '-01'));
+        q.set('endDate', state.report.dutyEndDate || getLocalYmd());
+      } else {
+        q.set('month', state.report.month || getLocalYm());
+      }
+      q.set('dutyStatus', state.report.dutyStatus || 'active');
+      q.set('attendanceFilter', state.report.dutyAttendanceFilter || 'all');
     }
 
     if (state.report.group && state.report.group !== 'all') {
@@ -3471,7 +3594,36 @@ function renderReportKPIBanner(data) {
   const banner = document.getElementById('reportSummaryCardsBanner');
   if (!banner) return;
 
-  if (state.report.type === 'daily_leaves') {
+  if (state.report.type === 'duty_leave') {
+    const stats = data.stats || {};
+    banner.innerHTML = `
+      <div class="report-kpi-card" style="border-left: 4px solid #4f46e5;">
+        <span class="report-kpi-label" style="color: #4f46e5;">🏛️ Duty Leave Days</span>
+        <span class="report-kpi-val" style="color: #4f46e5;">${stats.totalDutyDays || 0}</span>
+        <span class="report-kpi-sub">${stats.totalRequests || 0} request(s) &bull; ${stats.uniqueEmployees || 0} staff</span>
+      </div>
+      <div class="report-kpi-card" style="border-left: 4px solid #16a34a;">
+        <span class="report-kpi-label" style="color: #16a34a;">🟢 Approved Duty</span>
+        <span class="report-kpi-val" style="color: #16a34a;">${stats.approvedEntries || 0}</span>
+        <span class="report-kpi-sub">${stats.pendingEntries || 0} pending / Stage 2</span>
+      </div>
+      <div class="report-kpi-card" style="border-left: 4px solid #0284c7;">
+        <span class="report-kpi-label" style="color: #0284c7;">⏱️ With Biometric Punch</span>
+        <span class="report-kpi-val" style="color: #0284c7;">${stats.withBiometricPunch || 0}</span>
+        <span class="report-kpi-sub">${stats.fullCheckInOut || 0} In+Out &bull; ${stats.singlePunchPartial || 0} 1-Punch</span>
+      </div>
+      <div class="report-kpi-card" style="border-left: 4px solid #7c3aed;">
+        <span class="report-kpi-label" style="color: #7c3aed;">🚗 Full Off-Site Duty</span>
+        <span class="report-kpi-val" style="color: #7c3aed;">${stats.offSiteNoPunch || 0}</span>
+        <span class="report-kpi-sub">0 terminal punches recorded</span>
+      </div>
+      <div class="report-kpi-card" style="border-left: 4px solid #0d9488;">
+        <span class="report-kpi-label" style="color: #0d9488;">⌛ On-Site Worked Time</span>
+        <span class="report-kpi-val" style="color: #0d9488;">${escapeHtml(stats.totalWorkedFormatted || '0h 0m')}</span>
+        <span class="report-kpi-sub">${stats.totalOtHours ? `+${stats.totalOtHours}H OT on duty days` : 'Biometric hours on duty days'}</span>
+      </div>
+    `;
+  } else if (state.report.type === 'daily_leaves') {
     const stats = data.stats || {};
     banner.innerHTML = `
       <div class="report-kpi-card">
@@ -4783,6 +4935,7 @@ function renderMonthlyMatrixTable(data) {
 // Column definitions are defined at top level of file
 
 function getCurrentReportViewMode() {
+  if (state.report.type === 'duty_leave') return 'duty_leave';
   if (state.report.scope === 'monthly_matrix') return 'monthly_matrix';
   if (state.report.scope === 'single') return 'timesheet';
   if (state.report.type === 'daily_leaves') return 'daily_leaves';
@@ -4920,7 +5073,9 @@ function applyReportColumnStyles() {
   const subEl = document.getElementById('reportColumnsSubtitle');
   if (subEl) {
     let modeName = 'Daily Report';
-    if (viewMode === 'weekly_all') modeName = 'Weekly Summary';
+    if (viewMode === 'duty_leave') modeName = 'Duty Leave & Attendance';
+    else if (viewMode === 'daily_leaves') modeName = 'Daily Status & Leaves';
+    else if (viewMode === 'weekly_all') modeName = 'Weekly Summary';
     else if (viewMode === 'monthly_all') modeName = 'Monthly Payroll Summary';
     else if (viewMode === 'timesheet') modeName = 'Employee Timesheet';
     else if (viewMode === 'monthly_matrix') modeName = 'All Days Matrix';
@@ -5229,10 +5384,113 @@ function renderMonthlyAllUsersRow(r, i) {
   `;
 }
 
+function renderDutyLeaveReportRow(r, i) {
+  const dayBadgeClass = r.day_type === 'WEEKEND' ? 'badge-weekend' : (r.day_type === 'HOLIDAY' ? 'badge-holiday' : 'badge-weekday');
+  const hasPunch = Number(r.punch_count || 0) > 0;
+
+  const checkInPill = !hasPunch
+    ? `<span class="badge-tag" style="background:#f5f3ff; color:#6d28d9; border:1px solid #ddd6fe; font-size:0.74rem; font-weight:600;">🏛️ Off-Site (No Punch)</span>`
+    : (r.check_in_time && r.check_in_time !== '-')
+      ? `<div style="display:flex; flex-direction:column; gap:2px;">
+           <strong class="font-mono" style="font-size:0.86rem; color:#15803d;">${escapeHtml(r.check_in_time)}</strong>
+           <span class="${r.check_in_badge || 'badge-on-time'}" style="width:fit-content; font-size:0.72rem;">${escapeHtml(r.check_in_label || 'In')}</span>
+         </div>`
+      : `<span class="text-muted">-</span>`;
+
+  const checkOutPill = !hasPunch
+    ? `<span class="text-muted">&mdash;</span>`
+    : (r.check_out_time && r.check_out_time !== '-')
+      ? `<div style="display:flex; flex-direction:column; gap:2px;">
+           <strong class="font-mono" style="font-size:0.86rem; color:#15803d;">${escapeHtml(r.check_out_time)}</strong>
+           <span class="${r.check_out_badge || 'badge-on-time'}" style="width:fit-content; font-size:0.72rem;">${escapeHtml(r.check_out_label || 'Out')}</span>
+         </div>`
+      : `<span class="badge-tag" style="background:#fef3c7; color:#b45309; border:1px solid #fde68a; font-size:0.73rem;">Single Punch</span>`;
+
+  let statusPill = `<span class="badge-tag" style="font-size:0.74rem;">${escapeHtml(r.leave_status || '-')}</span>`;
+  if (r.leave_status === 'APPROVED') {
+    statusPill = `<span class="badge-on-time" style="font-size:0.75rem; background:#dcfce7; color:#15803d; border:1px solid #bbf7d0;">🟢 Approved</span>`;
+  } else if (r.leave_status === 'AWAITING_CONFIRMATION') {
+    statusPill = `<span class="badge-tag" style="font-size:0.75rem; background:#ede9fe; color:#6d28d9; border:1px solid #c4b5fd; font-weight:700;">🟣 Stage 2 Pending</span>`;
+  } else if (r.leave_status === 'PENDING') {
+    statusPill = `<span class="badge-late-in" style="font-size:0.75rem; background:#fef3c7; color:#b45309; border:1px solid #fde68a;">⏳ Pending</span>`;
+  } else if (r.leave_status === 'REJECTED') {
+    statusPill = `<span class="badge-absent" style="font-size:0.75rem; background:#fee2e2; color:#b91c1c; border:1px solid #fecaca;">❌ Rejected</span>`;
+  }
+
+  let reconStyle = 'background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe;';
+  if (r.reconciliation_code === 'ONSITE_FULL_AND_DUTY') {
+    reconStyle = 'background:#dcfce7; color:#15803d; border:1px solid #bbf7d0;';
+  } else if (r.reconciliation_code === 'ONSITE_PARTIAL_AND_DUTY') {
+    reconStyle = 'background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd;';
+  } else if (r.reconciliation_code === 'PENDING_WITH_PUNCH' || r.reconciliation_code === 'PENDING_NO_PUNCH') {
+    reconStyle = 'background:#fef3c7; color:#b45309; border:1px solid #fde68a;';
+  }
+
+  const isMultiDayReq = r.request_start_date && r.request_end_date && r.request_start_date !== r.request_end_date;
+  const rangeHint = isMultiDayReq
+    ? `<span class="text-muted" style="font-size:0.71rem;">Span: ${escapeHtml(r.request_start_date)} &rarr; ${escapeHtml(r.request_end_date)} (${r.request_total_days}d)</span>`
+    : '';
+
+  const coverHint = r.work_cover_user_name
+    ? `<span style="font-size:0.73rem; color:#0369a1; font-weight:600;">🤝 Cover: ${escapeHtml(r.work_cover_user_name)}${r.work_cover_user_id ? ` (#${escapeHtml(String(r.work_cover_user_id))})` : ''}</span>`
+    : '';
+
+  return `
+    <tr>
+      <td data-col="col-idx" class="text-muted font-mono">${i + 1}</td>
+      <td data-col="col-date">
+        <div style="display:flex; flex-direction:column; gap:2px;">
+          <strong class="font-mono">${escapeHtml(r.date)}</strong>
+          <span class="${dayBadgeClass}" style="width:fit-content; font-size:0.7rem;">${escapeHtml(r.day_name || '')}</span>
+        </div>
+      </td>
+      <td data-col="col-uid" class="font-mono"><strong>${escapeHtml(r.user_id)}</strong></td>
+      <td data-col="col-emp"><strong>${escapeHtml(r.employee_name || 'Unassigned')}</strong></td>
+      <td data-col="col-dept">${escapeHtml(r.department || 'General')}</td>
+      <td data-col="col-duty-type">
+        <div style="display:flex; flex-direction:column; gap:2px;">
+          <span class="badge-tag" style="background:${r.leave_type_color || '#6366f1'}18; color:${r.leave_type_color || '#4f46e5'}; border:1px solid ${r.leave_type_color || '#a5b4fc'}; font-weight:700; font-size:0.75rem; width:fit-content;">
+            🏛️ ${escapeHtml(r.leave_type_name || 'Duty Leave')} &bull; ${escapeHtml(r.duty_duration_label || 'Full Day')}
+          </span>
+          ${rangeHint}
+        </div>
+      </td>
+      <td data-col="col-reason" style="max-width: 240px; white-space: normal;">
+        <div style="display:flex; flex-direction:column; gap:2px;">
+          <span style="font-size:0.81rem; color:var(--text-main); line-height:1.3;">${r.reason ? escapeHtml(r.reason) : '<span class="text-muted">&mdash;</span>'}</span>
+          ${coverHint}
+        </div>
+      </td>
+      <td data-col="col-leave-stat">
+        <div style="display:flex; flex-direction:column; gap:2px;">
+          ${statusPill}
+          ${r.approver_summary ? `<span class="text-muted" style="font-size:0.7rem;">${escapeHtml(r.approver_summary)}</span>` : ''}
+        </div>
+      </td>
+      <td data-col="col-shift" style="font-size:0.8rem;">${escapeHtml(r.shift_name || 'General')}</td>
+      <td data-col="col-checkin">${checkInPill}</td>
+      <td data-col="col-checkout">${checkOutPill}</td>
+      <td data-col="col-punches" class="font-mono text-center"><strong>${r.punch_count || 0}</strong></td>
+      <td data-col="col-worked" class="font-mono">
+        ${r.worked_formatted && r.worked_formatted !== '-' ? `<strong>${escapeHtml(r.worked_formatted)}</strong>` : '<span class="text-muted">-</span>'}
+        ${r.ot_hours > 0 ? `<div style="margin-top:2px;"><span class="badge-tag" style="background:#f3e8ff;color:#7e22ce;font-weight:700;font-size:0.7rem;">+${r.ot_hours}H OT</span></div>` : ''}
+      </td>
+      <td data-col="col-status">
+        <span class="badge-tag" style="${reconStyle} font-weight:700; font-size:0.75rem; white-space:normal; display:inline-block; line-height:1.25;">
+          ${escapeHtml(r.reconciliation_status || '-')}
+        </span>
+      </td>
+    </tr>
+  `;
+}
+
 function initProgressiveTableRender(tbody, sentinel, rowRenderer) {
   const rows = state.report.activeRows || [];
   if (rows.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="15" class="text-center py-4 text-muted">No attendance records found for this period.</td></tr>`;
+    const emptyMsg = state.report.type === 'duty_leave'
+      ? 'No Duty Leave requests found for the selected period and filters.'
+      : 'No attendance records found for this period.';
+    tbody.innerHTML = `<tr><td colspan="15" class="text-center py-4 text-muted">${emptyMsg}</td></tr>`;
     if (sentinel) sentinel.style.display = 'none';
     applyReportColumnStyles();
     renderReportColumnSelector();
@@ -5340,7 +5598,28 @@ function renderReportTable(data) {
     return;
   }
 
-  if (state.report.type === 'daily_leaves') {
+  if (state.report.type === 'duty_leave') {
+    thead.innerHTML = `
+      <tr>
+        <th data-col="col-idx">#</th>
+        <th data-col="col-date">Duty Date</th>
+        <th data-col="col-uid">User ID</th>
+        <th data-col="col-emp">Employee Name</th>
+        <th data-col="col-dept">Department</th>
+        <th data-col="col-duty-type">Duty Type &amp; Duration</th>
+        <th data-col="col-reason">Duty Purpose &amp; Cover</th>
+        <th data-col="col-leave-stat">Approval Status</th>
+        <th data-col="col-shift">Shift</th>
+        <th data-col="col-checkin">Check-In (Biometric)</th>
+        <th data-col="col-checkout">Check-Out (Biometric)</th>
+        <th data-col="col-punches">Punches</th>
+        <th data-col="col-worked">Worked Time</th>
+        <th data-col="col-status">Attendance &amp; Duty Remarks</th>
+      </tr>
+    `;
+    state.report.activeRows = data.records || [];
+    initProgressiveTableRender(tbody, sentinel, renderDutyLeaveReportRow);
+  } else if (state.report.type === 'daily_leaves') {
     thead.innerHTML = `
       <tr>
         <th data-col="col-idx">#</th>
@@ -5462,7 +5741,7 @@ function renderReportTable(data) {
   }
 }
 
-function triggerReportExport(format) {
+async function triggerReportExport(format) {
   const q = new URLSearchParams();
   q.set('type', state.report.type);
   q.set('scope', state.report.scope);
@@ -5482,6 +5761,17 @@ function triggerReportExport(format) {
       ? state.report.months
       : [state.report.month || getLocalYm()];
     q.set('months', selectedMonths.join(','));
+  } else if (state.report.type === 'duty_leave') {
+    const pMode = state.report.dutyPeriodMode || 'month';
+    q.set('periodMode', pMode);
+    if (pMode === 'range') {
+      q.set('startDate', state.report.dutyStartDate || (getLocalYm() + '-01'));
+      q.set('endDate', state.report.dutyEndDate || getLocalYmd());
+    } else {
+      q.set('month', state.report.month || getLocalYm());
+    }
+    q.set('dutyStatus', state.report.dutyStatus || 'active');
+    q.set('attendanceFilter', state.report.dutyAttendanceFilter || 'all');
   }
 
   if (state.report.group && state.report.group !== 'all') {
@@ -5495,8 +5785,38 @@ function triggerReportExport(format) {
   }
 
   showToast(`Generating ${state.report.type.toUpperCase()} Report ${format.toUpperCase()} export...`, 'info');
-  const org = getActiveOrgFilter(); if (org && org !== 'ALL') q.set('orgId', org);
-  window.location.href = `/api/reports/export?${q.toString()}`;
+  const org = getActiveOrgFilter();
+  if (org && org !== 'ALL') q.set('orgId', org);
+
+  try {
+    const res = await fetch(`/api/reports/export?${q.toString()}`, {
+      headers: { 'x-organization-id': org || '' }
+    });
+    if (!res.ok) {
+      let errMsg = `Export failed (HTTP ${res.status})`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) errMsg = errJson.error;
+      } catch (_) {}
+      throw new Error(errMsg);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    const filename = match && match[1]
+      ? match[1]
+      : `${state.report.type}_report.${format === 'csv' ? 'csv' : 'xlsx'}`;
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+  } catch (err) {
+    showToast(`Export error: ${err.message}`, 'error');
+  }
 }
 
 // ==========================================
@@ -10158,7 +10478,7 @@ function initWebSocket() {
     }
 
     try {
-      state.ws = new WebSocket(wsUrl);
+      state.ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(getEffectiveAuthToken() || '')}`);
     } catch (e) {
       showDisconnectedBanner('Unable to connect to Attendance Server. Retrying...');
       scheduleReconnect();
@@ -15376,6 +15696,7 @@ function initSystemAuth() {
         syncAllPartitionBadges(cleanOrgId, data.user.orgName || cleanOrgId);
 
         unlockSystem();
+        if (data.passwordWarning) { setTimeout(() => { try { alert('\u26A0\uFE0F Security: ' + data.passwordWarning); } catch (e) {} }, 600); }
         applyRolePermissions(data.user);
         if (typeof renderLicenseStatusUI === 'function' && cachedLicenseStatus) {
           renderLicenseStatusUI(cachedLicenseStatus);
@@ -17090,6 +17411,16 @@ function enforceLicenseLockScreen(lic) {
     } catch (e) {}
 
     const res = await origFetch(fetchInput, fetchInit);
+    try {
+      const u401 = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (res && res.status === 401 && u401.includes('/api/') && !u401.includes('/api/auth/login') && getEffectiveAuthToken()) {
+        if (!window.__sessionExpiring) {
+          window.__sessionExpiring = true;
+          ['speedface_auth_token', 'speedface_auth_user'].forEach((k) => { localStorage.removeItem(k); sessionStorage.removeItem(k); });
+          window.location.reload();
+        }
+      }
+    } catch (e) {}
     if (res && res.status === 402) {
       try {
         const clone = res.clone();

@@ -26,6 +26,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'");
+  if (req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
   next();
 });
 
@@ -40,7 +45,9 @@ app.use(compression({
 
 // 3. CORS Configuration
 app.use(cors({
-  origin: config.corsOrigin,
+  origin: config.corsOrigin
+    ? String(config.corsOrigin).split(',').map((o) => o.trim()).filter(Boolean)
+    : false,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
 }));
@@ -211,7 +218,20 @@ app.use((req, res, next) => {
 });
 
 // 12. WebSocket Server with Heartbeat / Ping-Pong
-const wss = new WebSocket.Server({ server, path: '/ws' });
+const { verifyToken } = require('./src/security/tokens');
+const wss = new WebSocket.Server({
+  server,
+  path: '/ws',
+  // SECURITY: live attendance feed requires a valid signed session token (?token=...)
+  verifyClient: (info, done) => {
+    try {
+      const url = new URL(info.req.url, 'http://localhost');
+      const payload = verifyToken(url.searchParams.get('token') || '');
+      if (payload) return done(true);
+    } catch (e) {}
+    done(false, 401, 'Unauthorized');
+  }
+});
 
 function broadcastToClients(messageObj) {
   const jsonStr = JSON.stringify(messageObj);

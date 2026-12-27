@@ -854,6 +854,7 @@
                   <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeWeekly" title="Weekly Timesheet & Summaries">📅 Weekly</button>
                   <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeMonthly" title="Monthly Payroll & Attendance">📆 Monthly</button>
                   <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeMultiMonth" title="Select multiple months (contiguous or custom) for combined attendance reports">🗓️ Multi-Month</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btnReportTypeDutyLeave" title="Duty Leave Requests reconciled with Biometric Attendance (Check-In, Check-Out, Worked Hours &amp; Off-Site Duty)">🏛️ Duty Leave</button>
                 </div>
               </div>
 
@@ -933,6 +934,51 @@
                   </fieldset>
 
                   <div id="multiMonthSelectedPills" class="multi-month-pills" aria-live="polite"></div>
+                </div>
+
+                <!-- Duty Leave Period Controls (Month OR Custom Date Range) -->
+                <div id="ctrlPeriodDutyLeave" style="display: none; align-items: center; gap: 8px; flex-wrap: wrap;">
+                  <span style="font-size: 0.82rem; font-weight: 600; color: var(--text-main);">Period:</span>
+                  <select id="selectDutyLeavePeriodMode" style="padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.84rem; font-weight: 600; background: #fff; color: var(--text-main); cursor: pointer;">
+                    <option value="month" selected>📆 By Month</option>
+                    <option value="range">📅 Custom Date Range</option>
+                  </select>
+                  <div id="ctrlDutyLeaveMonthWrap" style="display: inline-flex; align-items: center; gap: 6px;">
+                    <button type="button" class="btn btn-sm btn-outline" id="btnDutyLeavePrevMonth" title="Previous Month">◀</button>
+                    <input type="month" id="inputDutyLeaveMonth" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-weight: 600; font-family: monospace; font-size: 0.88rem; background: #fff;">
+                    <button type="button" class="btn btn-sm btn-outline" id="btnDutyLeaveNextMonth" title="Next Month">▶</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="btnDutyLeaveCurrentMonth">Current Month</button>
+                  </div>
+                  <div id="ctrlDutyLeaveRangeWrap" style="display: none; align-items: center; gap: 6px; flex-wrap: wrap;">
+                    <input type="date" id="inputDutyLeaveStart" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-weight: 600; font-family: monospace; font-size: 0.86rem; background: #fff;">
+                    <span style="font-size: 0.8rem; color: var(--text-muted); font-weight: 600;">to</span>
+                    <input type="date" id="inputDutyLeaveEnd" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-weight: 600; font-family: monospace; font-size: 0.86rem; background: #fff;">
+                    <button type="button" class="btn btn-sm btn-primary" id="btnDutyLeaveApplyRange">Apply</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Duty Leave Specific Status & Biometric Attendance Filters -->
+              <div id="ctrlDutyLeaveFilters" style="display: none; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <div style="display: inline-flex; align-items: center; gap: 6px;">
+                  <span style="font-size: 0.82rem; font-weight: 600; color: var(--text-main);">Approval:</span>
+                  <select id="selectDutyLeaveStatus" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.84rem; font-weight: 600; background: #fff; color: var(--text-main); cursor: pointer;">
+                    <option value="active" selected>All Active (Approved &amp; Pending)</option>
+                    <option value="approved">🟢 Approved Only</option>
+                    <option value="pending">⏳ Pending / Stage 2 Only</option>
+                    <option value="rejected">❌ Rejected Only</option>
+                    <option value="all">All Statuses</option>
+                  </select>
+                </div>
+                <div style="display: inline-flex; align-items: center; gap: 6px;">
+                  <span style="font-size: 0.82rem; font-weight: 600; color: var(--text-main);">Attendance:</span>
+                  <select id="selectDutyLeaveAttendance" style="padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.84rem; font-weight: 600; background: #fff; color: var(--text-main); cursor: pointer;">
+                    <option value="all" selected>All (With &amp; Without Punch)</option>
+                    <option value="with_punch">🟢 With Biometric Punch (On-Site + Duty)</option>
+                    <option value="complete_punches">✅ Both Check-In &amp; Check-Out</option>
+                    <option value="single_punch">🟡 Single / Partial Punch (1 Punch)</option>
+                    <option value="no_punch">🏛️ Full Off-Site Duty (No Punch)</option>
+                  </select>
                 </div>
               </div>
 

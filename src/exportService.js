@@ -584,6 +584,109 @@ function generateMonthlyMatrixCsvString(data) {
   return XLSX.utils.sheet_to_csv(worksheet);
 }
 
+/**
+ * Formats Duty Leave + Attendance rows for Excel / CSV export.
+ */
+function formatDutyLeaveForExport(rows) {
+  return (rows || []).map((r, i) => ({
+    '#': i + 1,
+    'Duty Date': r.date,
+    'Day': r.day_name || '',
+    'User ID': r.user_id,
+    'Employee Name': r.employee_name || 'Unassigned',
+    'Department': r.department || 'General',
+    'Duty Type': `${r.leave_type_name || 'Duty Leave'} (${r.duty_duration_label || 'Full Day'})`,
+    'Duty Days': r.day_unit !== undefined ? r.day_unit : 1,
+    'Request Period': r.request_start_date === r.request_end_date
+      ? r.request_start_date
+      : `${r.request_start_date} to ${r.request_end_date} (${r.request_total_days}d)`,
+    'Duty Purpose / Reason': r.reason || '-',
+    'Work Cover Person': r.work_cover_user_name
+      ? `${r.work_cover_user_name}${r.work_cover_user_id ? ` (ID ${r.work_cover_user_id})` : ''}`
+      : '-',
+    'Leave Status': r.leave_status === 'AWAITING_CONFIRMATION' ? 'STAGE 2 PENDING' : (r.leave_status || '-'),
+    'Approved / Confirmed By': r.approver_summary || '-',
+    'Shift': r.shift_name ? `${r.shift_name} (${r.shift_start}-${r.shift_end})` : 'General Shift',
+    'Check-In (Biometric)': r.check_in_time || '-',
+    'Check-Out (Biometric)': r.check_out_time || '-',
+    'Punches': r.punch_count !== undefined ? r.punch_count : 0,
+    'On-Site Worked Time': r.worked_formatted || '-',
+    'OT (Hours)': r.ot_hours ? `${r.ot_hours} H` : '0 H',
+    'Attendance & Duty Reconciliation': r.reconciliation_status || '-'
+  }));
+}
+
+/**
+ * Generates an Excel (.xlsx) buffer for Duty Leave Report with Attendance (2 sheets: Detailed Log + Staff Summary).
+ */
+function generateDutyLeaveExcelBuffer(data) {
+  const rows = formatDutyLeaveForExport(data?.records || []);
+  const wb = XLSX.utils.book_new();
+
+  const wsLog = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ 'Info': `No Duty Leave records found for ${data?.periodLabel || 'selected period'}` }]
+  );
+  wsLog['!cols'] = [
+    { wch: 5 },  // #
+    { wch: 13 }, // Duty Date
+    { wch: 10 }, // Day
+    { wch: 10 }, // User ID
+    { wch: 24 }, // Employee Name
+    { wch: 18 }, // Department
+    { wch: 26 }, // Duty Type
+    { wch: 10 }, // Duty Days
+    { wch: 24 }, // Request Period
+    { wch: 34 }, // Duty Purpose / Reason
+    { wch: 22 }, // Work Cover Person
+    { wch: 16 }, // Leave Status
+    { wch: 24 }, // Approved / Confirmed By
+    { wch: 22 }, // Shift
+    { wch: 18 }, // Check-In
+    { wch: 18 }, // Check-Out
+    { wch: 10 }, // Punches
+    { wch: 18 }, // Worked Time
+    { wch: 12 }, // OT
+    { wch: 36 }  // Reconciliation
+  ];
+  XLSX.utils.book_append_sheet(wb, wsLog, 'Duty Leave & Attendance');
+
+  const empSummary = (data?.employeeSummary || []).map((s, idx) => ({
+    '#': idx + 1,
+    'User ID': s.user_id,
+    'Employee Name': s.employee_name || 'Unassigned',
+    'Department': s.department || 'General',
+    'Shift': s.shift_name || 'General Shift',
+    'Total Duty Days': s.duty_days || 0,
+    'Approved Duty Days': s.approved_days || 0,
+    'Pending Duty Days': s.pending_days || 0,
+    'Duty Days With Biometric Punch': s.days_with_punch || 0,
+    'Full Off-Site Duty Days (No Punch)': s.days_offsite_no_punch || 0,
+    'Total On-Site Worked Time': s.total_worked_formatted || '0h 0m',
+    'Total OT (Hours)': s.ot_hours || 0
+  }));
+  if (empSummary.length > 0) {
+    const wsSum = XLSX.utils.json_to_sheet(empSummary);
+    wsSum['!cols'] = [
+      { wch: 5 }, { wch: 10 }, { wch: 24 }, { wch: 18 }, { wch: 18 },
+      { wch: 16 }, { wch: 18 }, { wch: 18 }, { wch: 28 }, { wch: 30 }, { wch: 24 }, { wch: 16 }
+    ];
+    XLSX.utils.book_append_sheet(wb, wsSum, 'Staff Duty Summary');
+  }
+
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
+/**
+ * Generates a CSV string for Duty Leave Report with Attendance.
+ */
+function generateDutyLeaveCsvString(rows) {
+  const formatted = formatDutyLeaveForExport(rows);
+  const ws = XLSX.utils.json_to_sheet(formatted);
+  return XLSX.utils.sheet_to_csv(ws);
+}
+
 module.exports = {
   generateExcelBuffer,
   generateCsvString,
@@ -600,5 +703,7 @@ module.exports = {
   generateMonthlyMatrixExcelBuffer,
   generateMonthlyMatrixCsvString,
   generateEmployeeTimesheetExcelBuffer,
-  generateEmployeeTimesheetCsvString
+  generateEmployeeTimesheetCsvString,
+  generateDutyLeaveExcelBuffer,
+  generateDutyLeaveCsvString
 };

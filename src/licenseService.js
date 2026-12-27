@@ -4,8 +4,16 @@ const fs = require('fs');
 const { dbGet, dbRun } = require('./db');
 
 // Secret salt used for HMAC-SHA256 signature verification.
-// Can be customized via environment variable LICENSE_SECRET
-const LICENSE_SECRET = process.env.LICENSE_SECRET || 'SPEEDFACE_V5L_ATTENDANCE_ENTERPRISE_HMAC_SECRET_SECURE_SALT_2026';
+// Override via environment variable LICENSE_SECRET or data/credentials/license-secret.key in production.
+const LEGACY_DEFAULT_LICENSE_SECRET = 'SPEEDFACE_V5L_ATTENDANCE_ENTERPRISE_HMAC_SECRET_SECURE_SALT_2026';
+const LICENSE_SECRET_FILE = path.join(__dirname, '..', 'data', 'credentials', 'license-secret.key');
+const CUSTOM_LICENSE_SECRET =
+  (process.env.LICENSE_SECRET && String(process.env.LICENSE_SECRET).trim()) ||
+  (fs.existsSync(LICENSE_SECRET_FILE) ? fs.readFileSync(LICENSE_SECRET_FILE, 'utf8').trim() : '');
+if (!CUSTOM_LICENSE_SECRET) {
+  console.warn('[SECURITY] LICENSE_SECRET is not set; falling back to built-in default. Set LICENSE_SECRET in .env or data/credentials/license-secret.key.');
+}
+const LICENSE_SECRET = CUSTOM_LICENSE_SECRET || LEGACY_DEFAULT_LICENSE_SECRET;
 
 const LICENSE_HEADER = '-----BEGIN SPEEDFACE LICENSE-----';
 const LICENSE_FOOTER = '-----END SPEEDFACE LICENSE-----';

@@ -1762,11 +1762,460 @@ async function getUserCalculatedAttendance(userId, options = {}) {
   };
 }
 
+/**
+ * Generates Duty Leave Report paired day-by-day with Biometric Attendance
+ * Supports either a calendar month (`month: 'YYYY-MM'`) or custom date range (`startDate`, `endDate`).
+ */
+async function generateDutyLeaveReport({
+  month = null,
+  startDate = null,
+  endDate = null,
+  periodMode = 'month',
+  userId = null,
+  search = '',
+  scope = 'all',
+  dutyStatus = 'active',
+  attendanceFilter = 'all',
+  activeOnly = true,
+  orgId = null,
+  group = null
+} = {}) {
+  const now = new Date();
+  let rangeStart = '';
+  let rangeEnd = '';
+  let periodLabel = '';
+
+  if (periodMode === 'range' && (startDate || endDate)) {
+    rangeStart = String(startDate || endDate || toYmd(now)).slice(0, 10);
+    rangeEnd = String(endDate || startDate || rangeStart).slice(0, 10);
+    if (rangeStart > rangeEnd) {
+      const tmp = rangeStart;
+      rangeStart = rangeEnd;
+      rangeEnd = tmp;
+    }
+    periodLabel = rangeStart === rangeEnd ? rangeStart : `${rangeStart} to ${rangeEnd}`;
+  } else {
+    const ym = (month && /^\d{4}-\d{2}$/.test(String(month).trim()))
+      ? String(month).trim()
+      : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const [yNum, mNum] = ym.split('-').map(Number);
+    const lastDay = new Date(yNum, mNum, 0).getDate();
+    rangeStart = `${ym}-01`;
+    rangeEnd = `${ym}-${String(lastDay).padStart(2, '0')}`;
+    const monthName = new Date(yNum, mNum - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
+    periodLabel = `${monthName} (${rangeStart} to ${rangeEnd})`;
+  }
+
+  // Build calendar date list (cap at 400 days to prevent unbounded expansion)
+  const dateList = [];
+  {
+    const cur = new Date(rangeStart + 'T00:00:00');
+    const last = new Date(rangeEnd + 'T00:00:00');
+    while (cur <= last && dateList.length < 400) {
+      dateList.push(toYmd(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+  }
+  if (dateList.length === 0) {
+    dateList.push(rangeStart);
+  }
+  const effectiveEnd = dateList[dateList.length - 1];
+
+  const effectiveUserId = (scope === 'single' && userId) ? String(userId) : (userId ? String(userId) : null);
+  const enrolledEmployees = await getEnrolledEmployees(effectiveUserId, '', { activeOnly, orgId, group });
+  const empMap = new Map();
+  for (const emp of enrolledEmployees) {
+    empMap.set(String(emp.user_id), emp);
+  }
+
+  // Query all Duty Leave requests overlapping [rangeStart, effectiveEnd]
+  const leaveConds = [
+    'lr.start_date <= ?',
+    'lr.end_date >= ?',
+    `(COALESCE(lt.is_duty_leave, 0) = 1 OR UPPER(TRIM(COALESCE(lt.code, ''))) IN ('DL', 'DUTY') OR LOWER(COALESCE(lt.name, '')) LIKE '%duty%')`
+  ];
+  const leaveParams = [effectiveEnd, rangeStart];
+
+  if (effectiveUserId) {
+    leaveConds.push('lr.user_id = ?');
+    leaveParams.push(effectiveUserId);
+  }
+  if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+    leaveConds.push("UPPER(TRIM(COALESCE(lr.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(?))");
+    leaveParams.push(String(orgId));
+  }
+
+  const dutyRequests = await dbAll(
+    `SELECT lr.*,
+            lt.name as leave_type_name,
+            lt.code as leave_type_code,
+            lt.color as leave_type_color,
+            lt.is_duty_leave,
+            lt.is_paid
+     FROM leave_requests lr
+     LEFT JOIN leave_types lt ON lr.leave_type_id = lt.id
+     WHERE ${leaveConds.join(' AND ')}
+     ORDER BY lr.start_date ASC, CAST(lr.user_id AS INTEGER) ASC, lr.id ASC`,
+    leaveParams
+  );
+
+  // Filter duty requests to employees in current active/group scope
+  const scopedRequests = dutyRequests.filter(r => empMap.has(String(r.user_id)));
+  const involvedUserIds = Array.from(new Set(scopedRequests.map(r => String(r.user_id))));
+  const involvedEmployees = involvedUserIds.map(id => empMap.get(id)).filter(Boolean);
+
+  // Fetch biometric punches & all overlapping leaves for involved employees so daily attendance summary is exact
+  const attMap = new Map();
+  if (involvedEmployees.length > 0) {
+    const punchQueryStart = rangeStart.slice(0, 7) + '-01';
+    const placeholders = involvedUserIds.map(() => '?').join(',');
+    const attConds = [
+      `strftime('%Y-%m-%d', a.punch_time) >= ?`,
+      `strftime('%Y-%m-%d', a.punch_time) <= ?`,
+      `a.user_id IN (${placeholders})`
+    ];
+    const attParams = [punchQueryStart, effectiveEnd, ...involvedUserIds];
+    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+      attConds.push(`UPPER(TRIM(COALESCE(a.org_id, e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(?))`);
+      attParams.push(String(orgId));
+    }
+
+    const punchRows = await dbAll(
+      `SELECT
+        a.id, a.user_sn, a.user_id, a.punch_time,
+        a.verify_mode, a.verify_name, a.punch_state, a.punch_state_name,
+        a.work_code, a.temperature, a.mask_status, a.device_ip, a.source,
+        e.name as employee_name, e.department, e.role, e.photo as employee_photo, e.shift_id,
+        e.user_group,
+        s.name as shift_name, s.start_time as shift_start, s.end_time as shift_end,
+        s.grace_period_mins, s.monthly_grace_days, s.late_cover_end, s.half_day_hours, s.late_half_day_hours, s.full_day_hours,
+        s.monthly_short_leaves, s.morning_short_leave_start, s.morning_short_leave_end, s.evening_short_leave_start, s.evening_short_leave_end, s.disallow_grace_and_short_leave_same_day,
+        s.ot_min_mins, s.ot_step_mins,
+        s.enable_morning_grace, s.enable_short_leave, s.enable_half_day_calc, s.enable_overtime, s.rule_priority,
+        s.work_days, s.color as shift_color
+      FROM attendance_records a
+      LEFT JOIN employees e ON a.user_id = e.user_id
+        AND UPPER(TRIM(COALESCE(e.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(COALESCE(a.org_id, 'DSOFFICE_LUNUGAMWEHERA')))
+      LEFT JOIN working_shifts s ON COALESCE(e.shift_id, 1) = s.id
+      WHERE ${attConds.join(' AND ')}
+      ORDER BY a.punch_time ASC`,
+      attParams
+    );
+
+    const allLeaveConds = [
+      'lr.start_date <= ?',
+      'lr.end_date >= ?',
+      `lr.user_id IN (${placeholders})`
+    ];
+    const allLeaveParams = [effectiveEnd, punchQueryStart, ...involvedUserIds];
+    if (orgId && orgId !== 'ALL' && orgId !== 'all') {
+      allLeaveConds.push("UPPER(TRIM(COALESCE(lr.org_id, 'DSOFFICE_LUNUGAMWEHERA'))) = UPPER(TRIM(?))");
+      allLeaveParams.push(String(orgId));
+    }
+    const allOverlappingLeaves = await dbAll(
+      `SELECT lr.*, lt.name as leave_type_name, lt.code as leave_type_code,
+              lt.color as leave_type_color, lt.is_duty_leave, lt.is_compensatory_leave, lt.is_paid
+       FROM leave_requests lr
+       LEFT JOIN leave_types lt ON lr.leave_type_id = lt.id
+       WHERE ${allLeaveConds.join(' AND ')}`,
+      allLeaveParams
+    );
+
+    const holidays = await getHolidaysByOrg(orgId);
+    const computedRows = computeDailyAttendanceSummary(
+      punchRows,
+      holidays,
+      involvedEmployees,
+      dateList,
+      allOverlappingLeaves
+    );
+    for (const r of computedRows) {
+      attMap.set(`${r.user_id}_${r.date}`, r);
+    }
+  }
+
+  const searchLower = String(search || '').trim().toLowerCase();
+  const normalizedDutyStatus = String(dutyStatus || 'active').trim().toLowerCase();
+  const normalizedAttFilter = String(attendanceFilter || 'all').trim().toLowerCase();
+
+  let expandedRows = [];
+  for (const req of scopedRequests) {
+    const emp = empMap.get(String(req.user_id));
+    if (!emp) continue;
+
+    const statusUpper = String(req.status || 'PENDING').toUpperCase();
+    // Apply Duty Leave approval status filter
+    if (normalizedDutyStatus === 'active') {
+      if (statusUpper === 'CANCELLED' || statusUpper === 'REJECTED') continue;
+    } else if (normalizedDutyStatus === 'approved') {
+      if (statusUpper !== 'APPROVED') continue;
+    } else if (normalizedDutyStatus === 'pending') {
+      if (statusUpper !== 'PENDING' && statusUpper !== 'AWAITING_CONFIRMATION') continue;
+    } else if (normalizedDutyStatus === 'rejected') {
+      if (statusUpper !== 'REJECTED') continue;
+    }
+    // 'all' includes every status
+
+    const effStart = req.start_date < rangeStart ? rangeStart : req.start_date;
+    const effEnd = req.end_date > effectiveEnd ? effectiveEnd : req.end_date;
+    if (effStart > effEnd) continue;
+
+    const dayTypeRaw = String(req.day_type || 'FULL_DAY').toUpperCase();
+    const isHalf = dayTypeRaw.includes('HALF') || (req.start_date === req.end_date && Number(req.days_requested) > 0 && Number(req.days_requested) < 1);
+    const dayTypeLabel = dayTypeRaw === 'HALF_DAY_MORNING' || dayTypeRaw === 'MORNING_HALF'
+      ? 'Half Day (Morning)'
+      : dayTypeRaw === 'HALF_DAY_AFTERNOON' || dayTypeRaw === 'HALF_DAY_EVENING' || dayTypeRaw === 'EVENING_HALF'
+      ? 'Half Day (Afternoon)'
+      : isHalf
+      ? `Partial / Half Day (${Number(req.days_requested) || 0.5}d)`
+      : 'Full Day';
+
+    const cur = new Date(effStart + 'T00:00:00');
+    const last = new Date(effEnd + 'T00:00:00');
+    while (cur <= last) {
+      const dStr = toYmd(cur);
+      cur.setDate(cur.getDate() + 1);
+
+      const att = attMap.get(`${req.user_id}_${dStr}`) || null;
+      const dObj = new Date(dStr + 'T00:00:00');
+      const dayName = att?.day_name || DAY_NAMES[dObj.getDay()] || '';
+      const punchCount = Number(att?.punch_count || 0);
+      const checkInTime = (punchCount > 0 && att?.check_in_time && att.check_in_time !== '-') ? att.check_in_time : '-';
+      const checkOutTime = (punchCount > 1 && att?.check_out_time && att.check_out_time !== '-') ? att.check_out_time : '-';
+      const workedMinutes = Number(att?.worked_minutes || 0);
+      const workedFormatted = (punchCount > 0 && att?.worked_formatted && att.worked_formatted !== '-') ? att.worked_formatted : '-';
+      const otHours = Number(att?.ot_hours || 0);
+
+      let reconciliationStatus = '';
+      let reconciliationCode = '';
+      if (statusUpper === 'APPROVED') {
+        if (punchCount >= 2 && checkInTime !== '-' && checkOutTime !== '-') {
+          reconciliationStatus = 'On-Site + Duty Leave (Check-In & Out)';
+          reconciliationCode = 'ONSITE_FULL_AND_DUTY';
+        } else if (punchCount === 1 || (punchCount > 0 && checkOutTime === '-')) {
+          reconciliationStatus = 'Partial On-Site + Duty Leave (1 Punch)';
+          reconciliationCode = 'ONSITE_PARTIAL_AND_DUTY';
+        } else {
+          reconciliationStatus = 'Full Off-Site Official Duty (No Punch)';
+          reconciliationCode = 'OFFSITE_DUTY';
+        }
+      } else if (statusUpper === 'AWAITING_CONFIRMATION' || statusUpper === 'PENDING') {
+        const stLabel = statusUpper === 'AWAITING_CONFIRMATION' ? 'Stage 2 Pending' : 'Approval Pending';
+        if (punchCount > 0) {
+          reconciliationStatus = `Punched On-Site (${stLabel})`;
+          reconciliationCode = 'PENDING_WITH_PUNCH';
+        } else {
+          reconciliationStatus = `No Biometric Punch (${stLabel})`;
+          reconciliationCode = 'PENDING_NO_PUNCH';
+        }
+      } else {
+        reconciliationStatus = punchCount > 0
+          ? `Punched On-Site (Duty ${statusUpper})`
+          : `No Punch (Duty ${statusUpper})`;
+        reconciliationCode = 'INACTIVE_DUTY';
+      }
+
+      const dayUnit = isHalf ? (Number(req.days_requested) || 0.5) : 1.0;
+      const approverChain = [
+        req.approved_by ? `S1: ${req.approved_by}` : null,
+        req.confirmed_by ? `S2: ${req.confirmed_by}` : null,
+        (!req.approved_by && !req.confirmed_by && req.action_by) ? req.action_by : null
+      ].filter(Boolean).join(' • ');
+
+      const row = {
+        request_id: req.id,
+        date: dStr,
+        day_name: dayName,
+        day_type: att?.day_type || 'WEEKDAY',
+        user_id: String(req.user_id),
+        employee_service_id: emp.employee_service_id || '',
+        employee_name: emp.employee_name || 'Unassigned',
+        department: emp.department || 'General',
+        user_group: emp.user_group || '',
+        shift_name: att?.shift_name || emp.shift_name || 'General Shift',
+        shift_start: att?.shift_start || emp.shift_start || '08:30',
+        shift_end: att?.shift_end || emp.shift_end || '16:15',
+        leave_type_name: req.leave_type_name || 'Duty Leave',
+        leave_type_code: req.leave_type_code || 'DL',
+        leave_type_color: req.leave_type_color || '#6366f1',
+        duty_day_type: dayTypeRaw,
+        duty_duration_label: dayTypeLabel,
+        day_unit: dayUnit,
+        request_start_date: req.start_date,
+        request_end_date: req.end_date,
+        request_total_days: Number(req.days_requested || 1),
+        reason: req.reason || '',
+        emergency_contact: req.emergency_contact || '',
+        work_cover_user_id: req.work_cover_user_id || '',
+        work_cover_user_name: req.work_cover_user_name || '',
+        leave_status: statusUpper,
+        approver_summary: approverChain,
+        action_remarks: req.confirmation_remarks || req.approval_remarks || req.action_remarks || '',
+        punch_count: punchCount,
+        check_in_time: checkInTime,
+        check_in_label: att?.check_in_label || (punchCount > 0 ? 'Punched' : '-'),
+        check_in_badge: att?.check_in_badge || 'badge-on-time',
+        check_out_time: checkOutTime,
+        check_out_label: att?.check_out_label || '-',
+        check_out_badge: att?.check_out_badge || 'badge-on-time',
+        worked_minutes: workedMinutes,
+        worked_formatted: workedFormatted,
+        ot_hours: otHours,
+        daily_status: att?.daily_status || (punchCount > 0 ? 'Present' : 'Duty Leave'),
+        reconciliation_status: reconciliationStatus,
+        reconciliation_code: reconciliationCode
+      };
+
+      if (searchLower) {
+        const hay = [
+          row.user_id,
+          row.employee_service_id,
+          row.employee_name,
+          row.department,
+          row.reason,
+          row.work_cover_user_name,
+          row.approver_summary,
+          row.reconciliation_status
+        ].join(' ').toLowerCase();
+        if (!hay.includes(searchLower)) continue;
+      }
+
+      expandedRows.push(row);
+    }
+  }
+
+  // Apply Biometric Attendance presence filter
+  if (normalizedAttFilter === 'with_punch') {
+    expandedRows = expandedRows.filter(r => r.punch_count > 0);
+  } else if (normalizedAttFilter === 'no_punch') {
+    expandedRows = expandedRows.filter(r => r.punch_count === 0);
+  } else if (normalizedAttFilter === 'complete_punches') {
+    expandedRows = expandedRows.filter(r => r.punch_count >= 2 && r.check_in_time !== '-' && r.check_out_time !== '-');
+  } else if (normalizedAttFilter === 'single_punch') {
+    expandedRows = expandedRows.filter(r => r.punch_count === 1 || (r.punch_count > 0 && r.check_out_time === '-'));
+  }
+
+  // Sort chronologically by Date ASC, then numeric User ID ASC
+  expandedRows.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    const idA = parseInt(a.user_id, 10);
+    const idB = parseInt(b.user_id, 10);
+    if (!isNaN(idA) && !isNaN(idB) && idA !== idB) return idA - idB;
+    return a.user_id.localeCompare(b.user_id);
+  });
+
+  // Compute KPI summary & per-employee rollup
+  const distinctReqs = new Set();
+  const distinctEmps = new Set();
+  let totalDutyDays = 0;
+  let approvedEntries = 0;
+  let pendingEntries = 0;
+  let rejectedEntries = 0;
+  let withBiometricPunch = 0;
+  let fullCheckInOut = 0;
+  let singlePunchPartial = 0;
+  let offSiteNoPunch = 0;
+  let totalWorkedMinutes = 0;
+  let totalOtHours = 0;
+
+  const perEmpMap = new Map();
+  for (const r of expandedRows) {
+    distinctReqs.add(r.request_id);
+    distinctEmps.add(r.user_id);
+    totalDutyDays += Number(r.day_unit || 1);
+    if (r.leave_status === 'APPROVED') approvedEntries++;
+    else if (r.leave_status === 'PENDING' || r.leave_status === 'AWAITING_CONFIRMATION') pendingEntries++;
+    else if (r.leave_status === 'REJECTED') rejectedEntries++;
+
+    if (r.punch_count > 0) {
+      withBiometricPunch++;
+      if (r.punch_count >= 2 && r.check_in_time !== '-' && r.check_out_time !== '-') fullCheckInOut++;
+      else singlePunchPartial++;
+    } else {
+      offSiteNoPunch++;
+    }
+    totalWorkedMinutes += Number(r.worked_minutes || 0);
+    totalOtHours += Number(r.ot_hours || 0);
+
+    if (!perEmpMap.has(r.user_id)) {
+      perEmpMap.set(r.user_id, {
+        user_id: r.user_id,
+        employee_name: r.employee_name,
+        department: r.department,
+        shift_name: r.shift_name,
+        duty_entries: 0,
+        duty_days: 0,
+        approved_days: 0,
+        pending_days: 0,
+        days_with_punch: 0,
+        days_offsite_no_punch: 0,
+        worked_minutes: 0,
+        ot_hours: 0
+      });
+    }
+    const es = perEmpMap.get(r.user_id);
+    es.duty_entries += 1;
+    es.duty_days += Number(r.day_unit || 1);
+    if (r.leave_status === 'APPROVED') es.approved_days += Number(r.day_unit || 1);
+    if (r.leave_status === 'PENDING' || r.leave_status === 'AWAITING_CONFIRMATION') es.pending_days += Number(r.day_unit || 1);
+    if (r.punch_count > 0) es.days_with_punch += 1;
+    else es.days_offsite_no_punch += 1;
+    es.worked_minutes += Number(r.worked_minutes || 0);
+    es.ot_hours += Number(r.ot_hours || 0);
+  }
+
+  const employeeSummary = Array.from(perEmpMap.values()).map(es => {
+    const wh = Math.floor(es.worked_minutes / 60);
+    const wm = es.worked_minutes % 60;
+    return {
+      ...es,
+      duty_days: Number(es.duty_days.toFixed(1)),
+      approved_days: Number(es.approved_days.toFixed(1)),
+      pending_days: Number(es.pending_days.toFixed(1)),
+      total_worked_formatted: es.worked_minutes > 0 ? `${wh}h ${wm}m` : '0h 0m',
+      ot_hours: Number(es.ot_hours.toFixed(2))
+    };
+  });
+
+  const totWh = Math.floor(totalWorkedMinutes / 60);
+  const totWm = totalWorkedMinutes % 60;
+
+  return {
+    type: 'duty_leave',
+    scope,
+    periodMode,
+    startDate: rangeStart,
+    endDate: effectiveEnd,
+    periodLabel,
+    employee: (scope === 'single' && enrolledEmployees.length > 0) ? enrolledEmployees[0] : null,
+    stats: {
+      totalEnrolled: enrolledEmployees.length,
+      totalDutyEntries: expandedRows.length,
+      totalDutyDays: Number(totalDutyDays.toFixed(1)),
+      totalRequests: distinctReqs.size,
+      uniqueEmployees: distinctEmps.size,
+      approvedEntries,
+      pendingEntries,
+      rejectedEntries,
+      withBiometricPunch,
+      fullCheckInOut,
+      singlePunchPartial,
+      offSiteNoPunch,
+      totalWorkedMinutes,
+      totalWorkedFormatted: totalWorkedMinutes > 0 ? `${totWh}h ${totWm}m` : '0h 0m',
+      totalOtHours: Number(totalOtHours.toFixed(2))
+    },
+    records: expandedRows,
+    employeeSummary
+  };
+}
+
 module.exports = {
   getEnrolledEmployees,
   generateDailyReport,
   generateWeeklyReport,
   generateMonthlyReport,
   generateMultiMonthReport,
+  generateDutyLeaveReport,
   getUserCalculatedAttendance
 };

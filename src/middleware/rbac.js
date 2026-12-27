@@ -10,6 +10,7 @@ const {
   getEffectiveModuleLevel,
 } = require('../rbacPolicy');
 const logger = require('../logger');
+const { verifyToken } = require('../security/tokens');
 
 /**
  * Tenant-Level & Module-Level Role-Based Access Control (RBAC) Middleware Suite
@@ -120,13 +121,12 @@ async function authenticateToken(req, res, next) {
       });
     }
 
-    let payload = null;
-    try {
-      payload = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8'));
-    } catch (e) {
+    const payload = verifyToken(tokenStr);
+    if (!payload) {
       return res.status(401).json({
         success: false,
-        error: 'Invalid authentication session token.',
+        error: 'Invalid or expired authentication session token. Please sign in again.',
+        code: 'AUTH_INVALID',
       });
     }
 
@@ -154,8 +154,8 @@ async function optionalAuth(req, res, next) {
   try {
     const tokenStr = authHeader.replace(/^Bearer\s+/i, '').trim();
     if (tokenStr) {
-      const payload = JSON.parse(Buffer.from(tokenStr, 'base64').toString('utf8'));
-      const resolved = await resolveUserFromTokenPayload(payload);
+      const payload = verifyToken(tokenStr);
+      const resolved = payload ? await resolveUserFromTokenPayload(payload) : null;
       if (resolved) {
         req.user = resolved;
         req.userRole = resolved.role;
@@ -235,15 +235,17 @@ function requireModuleAccess(moduleKey, minLevel = 'manage') {
         req.body?.orgId ||
         'DSOFFICE_LUNUGAMWEHERA';
 
-      // If an authenticated user OR explicit x-user-role header is present, enforce module policy strictly
-      const headerRole = String(req.headers['x-user-role'] || req.body?.role || '').trim().toLowerCase();
-      if (!req.user && !headerRole) {
-        // Local unauthenticated UI fallback (when no session token or role header was sent)
-        return next();
+      // Role is ONLY ever taken from the verified session token (never from client headers/body).
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: 'Authentication required.',
+          code: 'AUTH_REQUIRED',
+        });
       }
 
-      const role = req.user ? req.user.role : headerRole;
-      const isApprover = req.user ? Boolean(req.user.isApprover) : false;
+      const role = req.user.role;
+      const isApprover = Boolean(req.user.isApprover);
       const policy = await getOrgRbacPolicy(orgId);
       const allowed = checkModulePermission(policy, role, isApprover, moduleKey, minLevel);
 

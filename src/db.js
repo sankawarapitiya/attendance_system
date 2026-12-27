@@ -1085,6 +1085,8 @@ async function initDatabase() {
     console.log('[DB] Seeded tenant-level users for DSOFFICE_TISSAMAHARAMA (admin_tissa, manager_tissa, staff_tissa).');
   }
 
+  await hardenSystemUserPasswords();
+
   // Seed default shifts if empty
   const shiftCount = await dbGet(`SELECT COUNT(*) as count FROM working_shifts`);
   if (!shiftCount || shiftCount.count === 0) {
@@ -1848,6 +1850,55 @@ async function getSystemUsersByOrg(orgId) {
   `, [orgId]);
 }
 
+/**
+ * One-time security hardening for stored credentials:
+ *  - rotates the well-known seeded default accounts (admin123/manager123/staff123) to random passwords
+ *    (written once to data/credentials/initial-passwords.txt, which is git-ignored)
+ *  - converts every remaining plain-text password to a scrypt hash
+ */
+async function hardenSystemUserPasswords() {
+  try {
+    const fs = require('fs');
+    const nodePath = require('path');
+    const { hashPassword, isHashed, isWeakPassword, generateTempPassword } = require('./security/passwords');
+    const SEEDED_UIDS = new Set([
+      'usr_admin_1', 'usr_manager_1', 'usr_staff_1', 'usr_superadmin',
+      'usr_admin_tissa', 'usr_manager_tissa', 'usr_staff_tissa',
+    ]);
+    const rows = await dbAll(`SELECT uid, username, org_id, password_hash FROM system_users`);
+    const rotated = [];
+    const weakExisting = [];
+    for (const row of rows) {
+      const current = String(row.password_hash || '');
+      if (isHashed(current)) continue;
+      if (SEEDED_UIDS.has(row.uid) && (!current || isWeakPassword(current))) {
+        const fresh = generateTempPassword();
+        await dbRun(`UPDATE system_users SET password_hash = ? WHERE uid = ?`, [hashPassword(fresh), row.uid]);
+        rotated.push(`${row.org_id} | ${row.username} | ${fresh}`);
+        continue;
+      }
+      if (!current) {
+        await dbRun(`UPDATE system_users SET password_hash = ? WHERE uid = ?`, [hashPassword(generateTempPassword()), row.uid]);
+        continue;
+      }
+      if (isWeakPassword(current)) weakExisting.push(`${row.org_id}/${row.username}`);
+      await dbRun(`UPDATE system_users SET password_hash = ? WHERE uid = ?`, [hashPassword(current), row.uid]);
+    }
+    if (rotated.length) {
+      const dir = nodePath.join(__dirname, '..', 'data', 'credentials');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = nodePath.join(dir, 'initial-passwords.txt');
+      fs.appendFileSync(file, `# Generated ${new Date().toISOString()} - sign in, change these, then delete this file\n${rotated.join('\n')}\n`, { mode: 0o600 });
+      console.log(`[SECURITY] Rotated ${rotated.length} default account password(s). New credentials saved to ${file}`);
+    }
+    if (weakExisting.length) {
+      console.warn('[SECURITY] Accounts still using a weak/default password (ask these users to change it): ' + weakExisting.join(', '));
+    }
+  } catch (e) {
+    console.warn('[SECURITY] Password hardening skipped:', e.message);
+  }
+}
+
 // Create or update a system user
 async function saveSystemUser(userData) {
   const uid = userData.uid || ('usr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
@@ -1866,7 +1917,9 @@ async function saveSystemUser(userData) {
   const existing = userData.uid
     ? await dbGet(`SELECT uid FROM system_users WHERE uid = ? LIMIT 1`, [uid])
     : null;
-  const passwordHash = existing ? rawPassword : (rawPassword || '123456');
+  const { hashPassword: _hashPw, isHashed: _isHashed, generateTempPassword: _tempPw } = require('./security/passwords');
+  let passwordHash = existing ? rawPassword : (rawPassword || _tempPw());
+  if (passwordHash && !_isHashed(passwordHash)) passwordHash = _hashPw(passwordHash);
   const firebaseUid = userData.firebase_uid || userData.firebaseUid || null;
 
   await dbRun(`

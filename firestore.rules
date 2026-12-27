@@ -1,6 +1,14 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // SECURITY NOTE
+    // The mobile app signs in with an Employee PIN (not Firebase Auth), so these rules cannot identify
+    // individual users. Admin-only data is therefore read-only for clients (the web server writes it
+    // with the Admin SDK, which bypasses these rules) and clients can never DELETE documents.
+    // App-update metadata (`_app_update`, `app_settings`) is NEVER client-writable: it decides which
+    // APK every phone downloads, so it may only be published with scripts/publish-app-update.js.
+
     // Organizations and partitioned data
     match /organizations/{orgId} {
       allow read: if true;
@@ -23,7 +31,9 @@ service cloud.firestore {
 
       // Mobile app users registered under organization with biometric Fingerprint ID
       match /mobile_app_users/{userId} {
-        allow read, write: if true;
+        allow read: if true;
+        allow create, update: if userId != '_app_update';
+        allow delete: if false;
       }
 
       match /holidays/{holidayId} {
@@ -36,42 +46,41 @@ service cloud.firestore {
         allow write: if false;
       }
 
-      match /departments/{deptId} {
-        allow read, write: if true;
-      }
-
       match /leave_categories/{catId} {
-        allow read, write: if true;
+        allow read: if true;
+        allow write: if false;
       }
 
       match /leave_requests/{requestId} {
-        allow read, write: if true;
+        allow read: if true;
+        allow create, update: if true;
+        allow delete: if false;
       }
 
       match /leave_balances/{userId} {
-        allow read, write: if true;
+        allow read: if true;
+        allow create, update: if true;
+        allow delete: if false;
       }
 
       match /users/{userId} {
-        allow read, write: if true;
-      }
-
-      match /settings/{settingId} {
-        allow read, write: if true;
+        allow read: if true;
+        allow create, update: if userId != '_app_update';
+        allow delete: if false;
       }
     }
 
-    match /app_settings/{docId} {
-      allow read, write: if true;
-    }
-
-    // Leave Management Collections
+    // Leave Management Collections (legacy top-level)
     match /leave_requests/{requestId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if true;
+      allow delete: if false;
     }
 
     match /leave_balances/{userId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if true;
+      allow delete: if false;
     }
 
     match /company_holidays/{id} {
@@ -80,7 +89,9 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if userId != '_app_update';
+      allow delete: if false;
     }
 
     // Legacy attendance_records collection
@@ -94,5 +105,7 @@ service cloud.firestore {
       allow read: if true;
       allow write: if false;
     }
+
+    // Everything else (including app_settings/*, settings/*, departments/*) is denied to clients.
   }
 }

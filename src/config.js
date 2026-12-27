@@ -32,7 +32,8 @@ const config = {
   host: process.env.HOST || '0.0.0.0',
   nodeEnv: process.env.NODE_ENV || 'production',
   isProduction: (process.env.NODE_ENV === 'production'),
-  corsOrigin: process.env.CORS_ORIGIN || '*',
+  // SECURITY: cross-origin access is OFF by default. Set CORS_ORIGIN=https://host1,https://host2 to allow specific origins.
+  corsOrigin: process.env.CORS_ORIGIN || '',
   isCloudDeploy: (process.env.CLOUD_DEPLOY === 'true' || process.env.CLOUD_MODE === 'true' || process.env.DEPLOY_ENV === 'cloud'),
 
   // SpeedFace Terminal defaults

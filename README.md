@@ -189,6 +189,24 @@ Organized into 5 tabbed categories (plus **View All**):
 4. **System Monitoring & Updates**: Production System Health & Diagnostics (uptime, memory, WAL, WebSockets, live logs), Git Software Updates.
 5. **Backup, Maintenance & Reset**: System Backup & Snapshots, Automated SQLite Pruning & Cold Storage Export, Data Management & System Reset.
 
+### 3.4 Backup & Zero-Loss Restore Guide
+
+| Method | Captures 100% of Data? | One-Click UI Restore? | Notes & Limitations |
+| :--- | :--- | :--- | :--- |
+| **SQLite `.db` Snapshot** *(Manual + Auto Scheduler)* | **Yes** (`VACUUM INTO` consistent live snapshot of all SQLite tables) | **No** (Create & Download only) | Stored in `data/backups/attendance_backup_*.db`. Does not include external files such as `data/credentials/firebase-service-account.json` or `data/archives/`. |
+| **Cloud Disaster Recovery** *(Restore from Firestore)* | **Partial** | **Yes** | Restores settings, license, shifts, holidays, leave categories/types, employees, system users, and attendance logs from `fromDate`. Does **not** restore `leave_requests`, `leave_balances`, `departments`/approvers, `terminals`, `employee_groups`, or unsynced/older punches. |
+| **JSON Export** (`/api/device/backup-download`) | **No** | **No** | Exports only 5 tables (`attendance_records`, `employees`, `working_shifts`, `holidays`, `settings`); omits leave management, users, departments, and terminals. |
+
+**How to Back Up & Restore with Zero Data Loss:**
+1. **Back Up**:
+   - Create/download a live `.db` snapshot from **System Settings → Backup, Maintenance & Reset → System Backup & Snapshots** (or copy the latest file from `data/backups/`).
+   - Keep an off-machine copy (e.g., Google Drive or external drive) of both the `.db` snapshot and `data/credentials/firebase-service-account.json` (plus `data/archives/` if cold-storage pruning is used).
+2. **Restore**:
+   - **Stop** the backend server (`node server.js`).
+   - Replace `data/attendance.db` with your chosen backup `.db` file.
+   - **Delete** the old WAL/SHM files (`data/attendance.db-wal` and `data/attendance.db-shm`) if present so SQLite does not replay stale transactions.
+   - **Restart** `node server.js` and verify your dashboard, employees, attendance logs, and leave balances.
+
 ## 4. Mobile App Guide (`http://localhost:8081` & Android/iOS)
 
 - **Intro Video**: Plays the short 9:16 intro video on first launch with an end-of-video logo reveal (`splash-logo.png`), Sound On/Off toggle, and Skip Intro. Replay anytime via **Profile → Watch App Intro Video**.
