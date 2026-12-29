@@ -2030,6 +2030,10 @@ class FirebaseService {
         ? Boolean(d.isMobileEnabled)
         : (String(d.status || 'active').toLowerCase() !== 'disabled');
       const status = isEnabled ? 'active' : 'disabled';
+      const locationTrackingEnabled = Boolean(d.locationTrackingEnabled === true);
+      const lastLocation = d.lastLocation && typeof d.lastLocation === 'object' ? d.lastLocation : null;
+      const locationUpdatedAt = d.locationUpdatedAt || lastLocation?.updatedAt || null;
+      const locationPermissionStatus = d.locationPermissionStatus || 'unknown';
 
       users.push({
         docId: doc.id,
@@ -2044,6 +2048,10 @@ class FirebaseService {
         phone: d.phone || (matchedEmp ? matchedEmp.phone : '') || '',
         role: String(d.role || 'employee').toLowerCase(),
         isMobileEnabled: isEnabled,
+        locationTrackingEnabled,
+        lastLocation,
+        locationUpdatedAt,
+        locationPermissionStatus,
         status,
         hasPin,
         pinLength: rawPin.length,
@@ -2066,11 +2074,18 @@ class FirebaseService {
       return String(a.fullName || '').localeCompare(String(b.fullName || ''));
     });
 
+    const nowMs = Date.now();
     const stats = {
       total: users.length,
       active: users.filter(u => u.isMobileEnabled).length,
       disabled: users.filter(u => !u.isMobileEnabled).length,
-      pinSet: users.filter(u => u.hasPin).length
+      pinSet: users.filter(u => u.hasPin).length,
+      trackingEnabled: users.filter(u => u.locationTrackingEnabled).length,
+      liveRecent: users.filter(u => {
+        if (!u.locationTrackingEnabled || !u.locationUpdatedAt) return false;
+        const ts = new Date(u.locationUpdatedAt).getTime();
+        return Number.isFinite(ts) && (nowMs - ts) <= 15 * 60 * 1000;
+      }).length
     };
 
     return { success: true, orgId: targetOrg, users, stats };
@@ -2119,6 +2134,11 @@ class FirebaseService {
       ? Boolean(userData.isMobileEnabled)
       : (existing ? Boolean(existing.isMobileEnabled !== false && existing.status !== 'disabled') : true);
 
+    // Disabled by default for both existing and newly enrolled mobile users unless explicitly turned on
+    const locationTrackingEnabled = userData.locationTrackingEnabled !== undefined
+      ? Boolean(userData.locationTrackingEnabled)
+      : Boolean(existing?.locationTrackingEnabled === true);
+
     const nowIso = new Date().toISOString();
     const effectiveFpId = fpId || String(existing?.fingerprintId || existing?.fingerprint_id || rawDocId).trim();
 
@@ -2137,6 +2157,7 @@ class FirebaseService {
       phone: String(userData.phone ?? existing?.phone ?? empRow?.phone ?? '').trim(),
       role: cleanRole,
       isMobileEnabled: isEnabled,
+      locationTrackingEnabled,
       status: isEnabled ? 'active' : 'disabled',
       orgId: targetOrg,
       orgName: existing?.orgName || targetOrgName,
@@ -2212,6 +2233,139 @@ class FirebaseService {
       orgId: targetOrg,
       isMobileEnabled: isEnabled,
       status: isEnabled ? 'active' : 'disabled'
+    };
+  }
+
+  /**
+   * Toggle live GPS location tracking (locationTrackingEnabled) for a single mobile user
+   */
+  async setMobileUserLocationTracking(orgId, docId, enabled) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+    const cleanId = String(docId || '').trim();
+    if (!cleanId || cleanId.startsWith('_') || cleanId.includes('/')) {
+      return { success: false, error: 'Invalid Mobile App User document ID' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const isTracking = Boolean(enabled);
+    const nowIso = new Date().toISOString();
+
+    await this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${cleanId}`).set({
+      locationTrackingEnabled: isTracking,
+      updatedAt: nowIso
+    }, { merge: true });
+
+    return {
+      success: true,
+      docId: cleanId,
+      orgId: targetOrg,
+      locationTrackingEnabled: isTracking
+    };
+  }
+
+  /**
+   * Bulk enable or disable GPS location tracking across all (or selected) mobile app users
+   */
+  async bulkSetMobileUsersLocationTracking(orgId, enabled, docIds = null) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const isTracking = Boolean(enabled);
+    const nowIso = new Date().toISOString();
+
+    const colRef = this.firestore.collection(`organizations/${targetOrg}/mobile_app_users`);
+    let targetIds = [];
+    if (Array.isArray(docIds) && docIds.length > 0) {
+      targetIds = docIds.map(id => String(id || '').trim()).filter(id => id && !id.startsWith('_') && !id.includes('/'));
+    } else {
+      const snap = await colRef.get();
+      for (const doc of snap.docs) {
+        if (doc.id && !doc.id.startsWith('_')) {
+          targetIds.push(doc.id);
+        }
+      }
+    }
+
+    let updatedCount = 0;
+    const CHUNK = 400;
+    for (let i = 0; i < targetIds.length; i += CHUNK) {
+      const slice = targetIds.slice(i, i + CHUNK);
+      const batch = this.firestore.batch();
+      for (const id of slice) {
+        batch.set(colRef.doc(id), {
+          locationTrackingEnabled: isTracking,
+          updatedAt: nowIso
+        }, { merge: true });
+        updatedCount++;
+      }
+      await batch.commit();
+    }
+
+    return {
+      success: true,
+      orgId: targetOrg,
+      locationTrackingEnabled: isTracking,
+      updatedCount
+    };
+  }
+
+  /**
+   * Fetch a mobile user's daily GPS route log + current lastLocation snapshot
+   */
+  async getMobileUserLocationHistory(orgId, docId, dateStr) {
+    await this.init();
+    if (!this.firestore) {
+      return { success: false, error: 'Firebase Firestore is not configured or offline' };
+    }
+    const cleanId = String(docId || '').trim();
+    if (!cleanId || cleanId.startsWith('_') || cleanId.includes('/')) {
+      return { success: false, error: 'Invalid Mobile App User document ID' };
+    }
+
+    const orgConfig = await this.getOrganizationConfig();
+    const targetOrg = String(orgId || orgConfig.orgId || 'DSOFFICE_LUNUGAMWEHERA').trim().toUpperCase();
+    const now = new Date();
+    const fallbackDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const cleanDate = (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr).trim()))
+      ? String(dateStr).trim()
+      : fallbackDate;
+
+    const [userSnap, logSnap] = await Promise.all([
+      this.firestore.doc(`organizations/${targetOrg}/mobile_app_users/${cleanId}`).get(),
+      this.firestore.doc(`organizations/${targetOrg}/mobile_location_logs/${cleanId}_${cleanDate}`).get()
+    ]);
+
+    const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+    const logData = logSnap.exists ? (logSnap.data() || {}) : null;
+    const points = Array.isArray(logData?.points) ? logData.points : [];
+
+    return {
+      success: true,
+      orgId: targetOrg,
+      docId: cleanId,
+      date: cleanDate,
+      user: {
+        docId: cleanId,
+        fullName: userData.fullName || logData?.fullName || `User #${cleanId}`,
+        fingerprintId: userData.fingerprintId || userData.rawUserId || logData?.fingerprintId || cleanId,
+        department: userData.department || logData?.department || 'General',
+        locationTrackingEnabled: Boolean(userData.locationTrackingEnabled === true),
+        locationPermissionStatus: userData.locationPermissionStatus || 'unknown',
+        lastLocation: userData.lastLocation || null,
+        locationUpdatedAt: userData.locationUpdatedAt || userData.lastLocation?.updatedAt || null
+      },
+      firstSeenAt: logData?.firstSeenAt || (points[0]?.ts || null),
+      lastSeenAt: logData?.lastSeenAt || (points[points.length - 1]?.ts || null),
+      pointsCount: points.length,
+      points
     };
   }
 

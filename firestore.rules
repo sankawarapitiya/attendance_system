@@ -30,9 +30,20 @@ service cloud.firestore {
       }
 
       // Mobile app users registered under organization with biometric Fingerprint ID
+      // SECURITY: locationTrackingEnabled is controlled exclusively by Admin SDK (Web Console).
       match /mobile_app_users/{userId} {
         allow read: if true;
-        allow create, update: if userId != '_app_update';
+        allow create: if userId != '_app_update'
+          && (!('locationTrackingEnabled' in request.resource.data) || request.resource.data.locationTrackingEnabled == false);
+        allow update: if userId != '_app_update'
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['locationTrackingEnabled']);
+        allow delete: if false;
+      }
+
+      // Daily mobile GPS route logs ({docId}_{YYYY-MM-DD})
+      match /mobile_location_logs/{logId} {
+        allow read: if true;
+        allow create, update: if true;
         allow delete: if false;
       }
 

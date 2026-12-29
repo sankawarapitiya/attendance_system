@@ -24,6 +24,8 @@ RUN npm install --omit=dev --build-from-source=sqlite3
 COPY server.js ./
 COPY src/ ./src/
 COPY public/ ./public/
+COPY scripts/ ./scripts/
+COPY firestore.rules ./
 
 # Create persistent directories
 RUN mkdir -p /app/data/backups /app/data/credentials /app/logs

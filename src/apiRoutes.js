@@ -248,7 +248,7 @@ function resolveRouteRbacRequirement(method, reqPath) {
   if (p.startsWith('/shifts') || p.startsWith('/holidays')) {
     return { moduleKey: 'shifts_holidays', minLevel: 'manage' };
   }
-  if (p.startsWith('/settings') || p.startsWith('/system-users') || p === '/auth/users' || p.startsWith('/auth/users/') || p.startsWith('/users') || p.startsWith('/maintenance') || p.startsWith('/rbac/policy')) {
+  if (p.startsWith('/settings') || p.startsWith('/system-users') || p === '/auth/users' || p.startsWith('/auth/users/') || p.startsWith('/users') || p.startsWith('/mobile-users') || p.startsWith('/maintenance') || p.startsWith('/rbac/policy')) {
     return { moduleKey: 'api_settings', minLevel: 'manage' };
   }
   return null;
@@ -5352,6 +5352,67 @@ router.delete('/mobile-users/:docId', async (req, res) => {
       ...result,
       message: 'Mobile app user deleted from Firestore'
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5. Toggle Location Tracking for a Single Mobile App User
+router.patch('/mobile-users/:docId/location-tracking', async (req, res) => {
+  try {
+    const docId = req.params.docId;
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.body?.orgId || req.query.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const enabled = Boolean(req.body?.enabled);
+    const result = await firebaseService.setMobileUserLocationTracking(targetOrg, docId, enabled);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json({
+      ...result,
+      message: enabled
+        ? 'Live GPS location tracking enabled for mobile user'
+        : 'Location tracking disabled for mobile user'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 6. Bulk Enable / Disable Location Tracking for Mobile App Users
+router.post('/mobile-users/location-tracking/bulk', async (req, res) => {
+  try {
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.body?.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const enabled = Boolean(req.body?.enabled);
+    const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds : null;
+    const result = await firebaseService.bulkSetMobileUsersLocationTracking(targetOrg, enabled, docIds);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json({
+      ...result,
+      message: enabled
+        ? `Location tracking enabled for ${result.updatedCount} mobile user(s)`
+        : `Location tracking disabled for ${result.updatedCount} mobile user(s)`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7. Get Daily Location History & Live Position for a Mobile App User
+router.get('/mobile-users/:docId/location-history', async (req, res) => {
+  try {
+    const docId = req.params.docId;
+    const orgSetting = await dbGet(`SELECT value FROM settings WHERE key = 'firestore_org_id'`);
+    const targetOrg = (req.query.orgId || req.headers['x-organization-id'] || (orgSetting ? orgSetting.value : 'DSOFFICE_LUNUGAMWEHERA')).trim().toUpperCase();
+    const date = req.query.date ? String(req.query.date) : undefined;
+    const result = await firebaseService.getMobileUserLocationHistory(targetOrg, docId, date);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

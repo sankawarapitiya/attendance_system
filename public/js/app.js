@@ -16356,6 +16356,10 @@ function initMobileAppUsersPanel() {
   const searchInput = document.getElementById('searchMobileUsersInput');
   const roleFilter = document.getElementById('selectFilterMobileUserRole');
   const statusFilter = document.getElementById('selectFilterMobileUserStatus');
+  const trackingFilter = document.getElementById('selectFilterMobileUserTracking');
+  const btnOpenAllMap = document.getElementById('btnOpenAllUsersLocationMap');
+  const btnBulkEnableLoc = document.getElementById('btnBulkEnableLocationTracking');
+  const btnBulkDisableLoc = document.getElementById('btnBulkDisableLocationTracking');
   const empSelect = document.getElementById('mobileUserEmployeeSelect');
   const btnTogglePin = document.getElementById('btnToggleMobilePinVis');
   const btnGenPin = document.getElementById('btnGenerateMobilePin');
@@ -16364,12 +16368,17 @@ function initMobileAppUsersPanel() {
 
   btnOpen?.addEventListener('click', () => openMobileAppUserModal(null));
   btnRefresh?.addEventListener('click', () => loadMobileAppUsers());
+  btnOpenAllMap?.addEventListener('click', () => openMobileLocationMapModal(null));
+  btnBulkEnableLoc?.addEventListener('click', () => bulkToggleMobileLocationTracking(true));
+  btnBulkDisableLoc?.addEventListener('click', () => bulkToggleMobileLocationTracking(false));
   btnClose?.addEventListener('click', () => dialog?.close());
   btnCancel?.addEventListener('click', () => dialog?.close());
 
   searchInput?.addEventListener('input', renderMobileAppUsersTable);
   roleFilter?.addEventListener('change', renderMobileAppUsersTable);
   statusFilter?.addEventListener('change', renderMobileAppUsersTable);
+  trackingFilter?.addEventListener('change', renderMobileAppUsersTable);
+  initMobileLocationMapDialogControls();
 
   // Progressive enhancement: light-dismiss fallback when <dialog closedby> is unsupported (Safari)
   if (dialog && !('closedBy' in HTMLDialogElement.prototype)) {
@@ -16431,6 +16440,7 @@ function initMobileAppUsersPanel() {
     const designation = document.getElementById('mobileUserDesignation')?.value.trim() || 'Staff';
     const role = document.getElementById('mobileUserRole')?.value || 'employee';
     const isMobileEnabled = document.getElementById('mobileUserEnabled')?.value === 'true';
+    const locationTrackingEnabled = document.getElementById('mobileUserLocationTracking')?.value === 'true';
     const pin = pinInput?.value.trim() || '';
     const clearPin = Boolean(clearPinChk?.checked);
 
@@ -16463,6 +16473,7 @@ function initMobileAppUsersPanel() {
           designation,
           role,
           isMobileEnabled,
+          locationTrackingEnabled,
           pin: pin || undefined,
           clearPin
         })
@@ -16517,9 +16528,10 @@ async function loadMobileAppUsers() {
   const badgeTotal = document.getElementById('badgeMobileUsersTotal');
   const badgeActive = document.getElementById('badgeMobileUsersActive');
   const badgeDisabled = document.getElementById('badgeMobileUsersDisabled');
+  const badgeTracking = document.getElementById('badgeMobileUsersTracking');
 
   if (tbody) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:26px; color:#94a3b8;"><span class="spin" style="width:16px; height:16px; border:2px solid #0f766e; border-top-color:transparent; border-radius:50%; display:inline-block; vertical-align:middle; margin-right:8px;"></span>Loading mobile app users from Firestore...</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:26px; color:#94a3b8;"><span class="spin" style="width:16px; height:16px; border:2px solid #0f766e; border-top-color:transparent; border-radius:50%; display:inline-block; vertical-align:middle; margin-right:8px;"></span>Loading mobile app users from Firestore...</td></tr>`;
   }
 
   try {
@@ -16530,20 +16542,27 @@ async function loadMobileAppUsers() {
       const stats = data.stats || {
         total: data.users.length,
         active: data.users.filter(u => u.isMobileEnabled).length,
-        disabled: data.users.filter(u => !u.isMobileEnabled).length
+        disabled: data.users.filter(u => !u.isMobileEnabled).length,
+        trackingEnabled: data.users.filter(u => u.locationTrackingEnabled).length
       };
       if (badgeTotal) badgeTotal.textContent = `${stats.total} User${stats.total === 1 ? '' : 's'}`;
       if (badgeActive) badgeActive.textContent = `${stats.active} Active`;
       if (badgeDisabled) badgeDisabled.textContent = `${stats.disabled} Disabled`;
+      if (badgeTracking) {
+        const trackCnt = stats.trackingEnabled !== undefined
+          ? stats.trackingEnabled
+          : data.users.filter(u => u.locationTrackingEnabled).length;
+        badgeTracking.textContent = `📍 ${trackCnt} Tracking`;
+      }
       renderMobileAppUsersTable();
     } else {
       if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:#ef4444;">Failed to load mobile users: ${escapeHtml(data.error || 'Firestore unavailable')}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:24px; color:#ef4444;">Failed to load mobile users: ${escapeHtml(data.error || 'Firestore unavailable')}</td></tr>`;
       }
     }
   } catch (err) {
     if (tbody) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:#ef4444;">Network error: ${escapeHtml(err.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:24px; color:#ef4444;">Network error: ${escapeHtml(err.message)}</td></tr>`;
     }
   }
 }
@@ -16555,11 +16574,19 @@ function renderMobileAppUsersTable() {
   const q = (document.getElementById('searchMobileUsersInput')?.value || '').trim().toLowerCase();
   const roleFilter = (document.getElementById('selectFilterMobileUserRole')?.value || 'all').toLowerCase();
   const statusFilter = (document.getElementById('selectFilterMobileUserStatus')?.value || 'all').toLowerCase();
+  const trackingFilter = (document.getElementById('selectFilterMobileUserTracking')?.value || 'all').toLowerCase();
+  const nowMs = Date.now();
 
   const filtered = mobileAppUsersList.filter(u => {
     if (roleFilter !== 'all' && (u.role || 'employee').toLowerCase() !== roleFilter) return false;
     if (statusFilter === 'active' && !u.isMobileEnabled) return false;
     if (statusFilter === 'disabled' && u.isMobileEnabled) return false;
+    if (trackingFilter === 'on' && !u.locationTrackingEnabled) return false;
+    if (trackingFilter === 'off' && u.locationTrackingEnabled) return false;
+    if (trackingFilter === 'live') {
+      const ts = u.locationUpdatedAt ? new Date(u.locationUpdatedAt).getTime() : NaN;
+      if (!u.locationTrackingEnabled || !Number.isFinite(ts) || (nowMs - ts) > 15 * 60 * 1000) return false;
+    }
     if (q) {
       return (u.fullName || '').toLowerCase().includes(q)
         || (u.fingerprintId || '').toLowerCase().includes(q)
@@ -16571,7 +16598,7 @@ function renderMobileAppUsersTable() {
   });
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:30px; color:#94a3b8; font-size:0.88rem;">No mobile app users found matching filters.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:30px; color:#94a3b8; font-size:0.88rem;">No mobile app users found matching filters.</td></tr>`;
     return;
   }
 
@@ -16597,6 +16624,67 @@ function renderMobileAppUsersTable() {
     const authTag = u.isAuthRecord
       ? `<span style="display:inline-block; margin-top:2px; font-size:0.68rem; color:#6366f1; background:#eef2ff; padding:1px 5px; border-radius:4px; font-family:monospace;" title="Firebase Auth UID: ${safeDocId}">Auth UID</span>`
       : '';
+
+    const isLocOn = Boolean(u.locationTrackingEnabled);
+    const locToggleHtml = `
+      <button type="button" class="mobile-access-toggle-btn ${isLocOn ? 'active' : 'disabled'}"
+        style="${isLocOn ? 'background:#eef2ff; color:#4338ca; border-color:#a5b4fc;' : ''}"
+        onclick="toggleMobileUserLocationTracking('${jsDocId}', ${isLocOn ? 'false' : 'true'})"
+        title="Click to ${isLocOn ? 'disable' : 'enable'} GPS location tracking for ${safeName}">
+        <span>${isLocOn ? '📍 Tracking ON' : '○ Off'}</span>
+      </button>
+    `;
+
+    const loc = u.lastLocation && typeof u.lastLocation.lat === 'number' && typeof u.lastLocation.lng === 'number'
+      ? u.lastLocation
+      : null;
+    const updTs = u.locationUpdatedAt || loc?.updatedAt || null;
+    const ageLabel = updTs ? formatRelativeLocationAge(updTs) : '';
+    const isFresh = updTs ? (nowMs - new Date(updTs).getTime() <= 15 * 60 * 1000) : false;
+    const perm = String(u.locationPermissionStatus || 'unknown');
+
+    let lastLocHtml = '';
+    if (loc) {
+      const dotColor = isFresh ? '#16a34a' : '#d97706';
+      const permHint = perm === 'granted_foreground'
+        ? `<span style="font-size:0.68rem; color:#b45309; background:#fef3c7; padding:1px 5px; border-radius:4px;" title="User granted While-In-Use permission only">FG Only</span>`
+        : (perm === 'denied' || perm === 'services_disabled')
+        ? `<span style="font-size:0.68rem; color:#b91c1c; background:#fee2e2; padding:1px 5px; border-radius:4px;">GPS Off</span>`
+        : '';
+      lastLocHtml = `
+        <div style="display:flex; flex-direction:column; gap:3px; font-size:0.76rem;">
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:${dotColor};"></span>
+            <strong style="color:#1e293b;">${escapeHtml(ageLabel || 'Recorded')}</strong>
+            ${permHint}
+          </div>
+          <div style="font-family:monospace; font-size:0.72rem; color:#64748b;">
+            ${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}${loc.accuracy ? ` (±${Math.round(loc.accuracy)}m)` : ''}
+          </div>
+          <div>
+            <button type="button" class="btn btn-sm btn-outline" onclick="openMobileLocationMapModal('${jsDocId}')" style="padding:2px 8px; font-size:0.71rem; font-weight:700; color:#4338ca; border-color:#c7d2fe;">
+              🗺️ Map / Route
+            </button>
+          </div>
+        </div>
+      `;
+    } else if (isLocOn) {
+      const waitMsg = perm === 'denied'
+        ? '<span style="color:#b91c1c; font-weight:600;">⚠️ Permission Denied</span>'
+        : perm === 'services_disabled'
+        ? '<span style="color:#b45309; font-weight:600;">⚠️ Device GPS Off</span>'
+        : '<span style="color:#6366f1;">⏳ Waiting for app GPS...</span>';
+      lastLocHtml = `
+        <div style="display:flex; flex-direction:column; gap:4px; font-size:0.75rem;">
+          ${waitMsg}
+          <button type="button" class="btn btn-sm btn-outline" onclick="openMobileLocationMapModal('${jsDocId}')" style="padding:2px 8px; font-size:0.71rem; width:fit-content;">
+            🗺️ History
+          </button>
+        </div>
+      `;
+    } else {
+      lastLocHtml = `<span style="color:#94a3b8; font-size:0.76rem;">&mdash;</span>`;
+    }
 
     return `
       <tr style="border-bottom: 1px solid #f1f5f9; transition: background 0.15s ease;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='transparent'">
@@ -16625,6 +16713,12 @@ function renderMobileAppUsersTable() {
           <button type="button" class="mobile-access-toggle-btn ${u.isMobileEnabled ? 'active' : 'disabled'}" onclick="toggleMobileAppUserAccess('${jsDocId}', ${u.isMobileEnabled ? 'false' : 'true'})" title="Click to ${u.isMobileEnabled ? 'disable' : 'enable'} mobile app access">
             <span>${u.isMobileEnabled ? '● Active' : '○ Disabled'}</span>
           </button>
+        </td>
+        <td style="padding: 11px 14px; text-align: center;">
+          ${locToggleHtml}
+        </td>
+        <td style="padding: 11px 14px;">
+          ${lastLocHtml}
         </td>
         <td style="padding: 11px 14px; text-align: right; white-space: nowrap;">
           <button type="button" class="btn btn-sm btn-outline" onclick="openMobileAppUserModal('${jsDocId}')" style="padding: 4px 9px; font-size: 0.75rem; margin-right: 4px;" title="Edit user, role, or reset PIN">
@@ -16676,6 +16770,8 @@ async function openMobileAppUserModal(docId = null) {
     document.getElementById('mobileUserDesignation').value = user.designation || 'Staff';
     document.getElementById('mobileUserRole').value = ['employee', 'manager', 'admin'].includes(user.role) ? user.role : 'employee';
     document.getElementById('mobileUserEnabled').value = user.isMobileEnabled ? 'true' : 'false';
+    const locSel = document.getElementById('mobileUserLocationTracking');
+    if (locSel) locSel.value = user.locationTrackingEnabled ? 'true' : 'false';
     if (pinInput) pinInput.placeholder = user.hasPin ? 'Leave blank to keep current PIN' : 'Set a 4-digit login PIN';
     if (pinHint) pinHint.textContent = user.hasPin ? 'Current status: PIN configured' : 'Current status: No PIN set';
     if (clearPinWrap) clearPinWrap.style.display = user.hasPin ? 'flex' : 'none';
@@ -16695,6 +16791,8 @@ async function openMobileAppUserModal(docId = null) {
     document.getElementById('mobileUserDesignation').value = 'Staff';
     document.getElementById('mobileUserRole').value = 'employee';
     document.getElementById('mobileUserEnabled').value = 'true';
+    const locSelNew = document.getElementById('mobileUserLocationTracking');
+    if (locSelNew) locSelNew.value = 'false';
     if (pinInput) pinInput.placeholder = 'Enter 4-digit PIN (e.g. 1234)';
     if (pinHint) pinHint.textContent = 'Recommended: 4-digit numeric PIN';
     if (clearPinWrap) clearPinWrap.style.display = 'none';
@@ -16746,6 +16844,547 @@ async function deleteMobileAppUserRecord(docId, fullName) {
 window.openMobileAppUserModal = openMobileAppUserModal;
 window.toggleMobileAppUserAccess = toggleMobileAppUserAccess;
 window.deleteMobileAppUserRecord = deleteMobileAppUserRecord;
+
+// ============================================================================
+// MOBILE LOCATION TRACKING MANAGEMENT, LIVE MAP & DAILY ROUTE TIMELINE
+// ============================================================================
+
+function formatRelativeLocationAge(isoStr) {
+  if (!isoStr) return '';
+  const ts = new Date(isoStr).getTime();
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+async function toggleMobileUserLocationTracking(docId, enable) {
+  try {
+    const res = await fetch(`/api/mobile-users/${encodeURIComponent(docId)}/location-tracking`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orgId: getActiveMobileOrgId(), enabled: Boolean(enable) })
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(data.message || (enable ? 'Location tracking enabled' : 'Location tracking disabled'), 'success');
+      await loadMobileAppUsers();
+    } else {
+      showToast(data.error || 'Failed to update location tracking', 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+async function bulkToggleMobileLocationTracking(enable) {
+  const count = mobileAppUsersList.length;
+  const actionWord = enable ? 'ENABLE' : 'DISABLE';
+  if (!confirm(`${actionWord} live GPS location tracking for all ${count || ''} mobile app users in "${getActiveMobileOrgId()}"?`)) {
+    return;
+  }
+  try {
+    const res = await fetch('/api/mobile-users/location-tracking/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orgId: getActiveMobileOrgId(), enabled: Boolean(enable) })
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(data.message || 'Location tracking updated for all users', 'success');
+      await loadMobileAppUsers();
+    } else {
+      showToast(data.error || 'Bulk location update failed', 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+let leafletLoadPromise = null;
+let mobileLocationMapInstance = null;
+let mobileLocationMapLayerGroup = null;
+let mobileLocationAutoRefreshTimer = null;
+let currentLocationMapState = {
+  targetDocId: '__ALL__',
+  date: getLocalYmd(),
+  lastHistoryPoints: [],
+  lastHistoryUser: null
+};
+
+function ensureLeafletLoaded() {
+  if (window.L && typeof window.L.map === 'function') {
+    return Promise.resolve(window.L);
+  }
+  if (leafletLoadPromise) return leafletLoadPromise;
+
+  leafletLoadPromise = new Promise((resolve, reject) => {
+    if (!document.getElementById('leafletCssCdn')) {
+      const link = document.createElement('link');
+      link.id = 'leafletCssCdn';
+      link.rel = 'stylesheet';
+      link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+      document.head.appendChild(link);
+    }
+    const script = document.createElement('script');
+    script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.L) resolve(window.L);
+      else reject(new Error('Leaflet failed to initialize'));
+    };
+    script.onerror = () => {
+      leafletLoadPromise = null;
+      reject(new Error('Unable to load Leaflet map library (check internet connection)'));
+    };
+    document.head.appendChild(script);
+  });
+  return leafletLoadPromise;
+}
+
+function createColoredDotIcon(L, bgColor, labelText = '') {
+  const safeLbl = escapeHtml(labelText);
+  return L.divIcon({
+    className: 'custom-gps-marker',
+    html: `<div style="display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:${bgColor};color:#fff;font-weight:800;font-size:10px;border:2.5px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.38);">${safeLbl}</div>`,
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    popupAnchor: [0, -12]
+  });
+}
+
+function initMobileLocationMapDialogControls() {
+  const dialog = document.getElementById('mobileLocationMapDialog');
+  if (!dialog || dialog.dataset.mapBound === '1') return;
+  dialog.dataset.mapBound = '1';
+
+  const btnClose = document.getElementById('btnCloseMobileLocationMap');
+  const selTarget = document.getElementById('selectMapTargetUser');
+  const dateInput = document.getElementById('inputMapHistoryDate');
+  const btnPrev = document.getElementById('btnMapPrevDay');
+  const btnNext = document.getElementById('btnMapNextDay');
+  const btnToday = document.getElementById('btnMapToday');
+  const btnRefresh = document.getElementById('btnRefreshLocationMap');
+  const chkAuto = document.getElementById('chkAutoRefreshLocationMap');
+  const btnCsv = document.getElementById('btnExportLocationRouteCsv');
+
+  if (dateInput) dateInput.value = currentLocationMapState.date;
+
+  btnClose?.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => {
+    if (mobileLocationAutoRefreshTimer) {
+      clearInterval(mobileLocationAutoRefreshTimer);
+      mobileLocationAutoRefreshTimer = null;
+    }
+  });
+
+  selTarget?.addEventListener('change', () => {
+    currentLocationMapState.targetDocId = selTarget.value || '__ALL__';
+    refreshMobileLocationMapData();
+  });
+
+  dateInput?.addEventListener('change', () => {
+    if (dateInput.value) {
+      currentLocationMapState.date = dateInput.value;
+      refreshMobileLocationMapData();
+    }
+  });
+
+  const shiftDate = (deltaDays) => {
+    const base = new Date((currentLocationMapState.date || getLocalYmd()) + 'T00:00:00');
+    base.setDate(base.getDate() + deltaDays);
+    const nextYmd = getLocalYmd(base);
+    currentLocationMapState.date = nextYmd;
+    if (dateInput) dateInput.value = nextYmd;
+    refreshMobileLocationMapData();
+  };
+
+  btnPrev?.addEventListener('click', () => shiftDate(-1));
+  btnNext?.addEventListener('click', () => shiftDate(1));
+  btnToday?.addEventListener('click', () => {
+    const today = getLocalYmd();
+    currentLocationMapState.date = today;
+    if (dateInput) dateInput.value = today;
+    refreshMobileLocationMapData();
+  });
+
+  btnRefresh?.addEventListener('click', () => refreshMobileLocationMapData());
+  chkAuto?.addEventListener('change', () => syncLocationMapAutoRefreshTimer());
+  btnCsv?.addEventListener('click', () => exportCurrentRouteHistoryCsv());
+}
+
+function syncLocationMapAutoRefreshTimer() {
+  if (mobileLocationAutoRefreshTimer) {
+    clearInterval(mobileLocationAutoRefreshTimer);
+    mobileLocationAutoRefreshTimer = null;
+  }
+  const dialog = document.getElementById('mobileLocationMapDialog');
+  const chkAuto = document.getElementById('chkAutoRefreshLocationMap');
+  if (dialog?.open && chkAuto?.checked) {
+    mobileLocationAutoRefreshTimer = setInterval(() => {
+      if (dialog.open) refreshMobileLocationMapData(true);
+    }, 30000);
+  }
+}
+
+async function openMobileLocationMapModal(docId = null) {
+  const dialog = document.getElementById('mobileLocationMapDialog');
+  if (!dialog) return;
+
+  initMobileLocationMapDialogControls();
+  if (!mobileAppUsersList || mobileAppUsersList.length === 0) {
+    await loadMobileAppUsers();
+  }
+
+  const selTarget = document.getElementById('selectMapTargetUser');
+  if (selTarget) {
+    const opts = [`<option value="__ALL__">🌍 All Tracked Staff (Live Map Overview)</option>`];
+    mobileAppUsersList.forEach(u => {
+      const tag = u.locationTrackingEnabled ? '📍' : '○';
+      const fp = u.fingerprintId ? `FP #${u.fingerprintId}` : u.docId;
+      opts.push(`<option value="${escapeHtml(u.docId)}">${tag} ${escapeHtml(u.fullName || fp)} (${escapeHtml(fp)})</option>`);
+    });
+    selTarget.innerHTML = opts.join('');
+    currentLocationMapState.targetDocId = docId || '__ALL__';
+    selTarget.value = currentLocationMapState.targetDocId;
+  }
+
+  const dateInput = document.getElementById('inputMapHistoryDate');
+  if (dateInput && !dateInput.value) {
+    currentLocationMapState.date = getLocalYmd();
+    dateInput.value = currentLocationMapState.date;
+  }
+
+  if (!dialog.open) dialog.showModal();
+
+  try {
+    const L = await ensureLeafletLoaded();
+    const mapEl = document.getElementById('mobileLocationLeafletMap');
+    if (mapEl && !mobileLocationMapInstance) {
+      // Default center: Lunugamwehera / Southern Sri Lanka
+      mobileLocationMapInstance = L.map(mapEl).setView([6.3515, 81.2035], 12);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(mobileLocationMapInstance);
+      mobileLocationMapLayerGroup = L.layerGroup().addTo(mobileLocationMapInstance);
+    }
+    setTimeout(() => {
+      if (mobileLocationMapInstance) mobileLocationMapInstance.invalidateSize();
+    }, 120);
+  } catch (err) {
+    const mapEl = document.getElementById('mobileLocationLeafletMap');
+    if (mapEl) {
+      mapEl.innerHTML = `<div style="padding:24px; text-align:center; color:#b91c1c; font-size:0.86rem;">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  await refreshMobileLocationMapData();
+  syncLocationMapAutoRefreshTimer();
+}
+
+async function refreshMobileLocationMapData(isSilentAuto = false) {
+  const targetDocId = currentLocationMapState.targetDocId || '__ALL__';
+  const wrapDate = document.getElementById('wrapMapDateControls');
+  const btnCsv = document.getElementById('btnExportLocationRouteCsv');
+  const extLink = document.getElementById('linkOpenExternalGoogleMaps');
+  const titleEl = document.getElementById('mobileLocationMapTitle');
+  const subEl = document.getElementById('mobileLocationMapSubtitle');
+  const sideHeader = document.getElementById('mobileLocationSideSummary');
+  const sideList = document.getElementById('mobileLocationTimelineList');
+
+  if (targetDocId === '__ALL__') {
+    if (wrapDate) wrapDate.style.display = 'none';
+    if (btnCsv) btnCsv.style.display = 'none';
+    if (extLink) extLink.style.display = 'none';
+    if (titleEl) titleEl.textContent = '🗺️ Live Location Overview — All Tracked Mobile Users';
+    if (subEl) subEl.textContent = `Organization: ${getActiveMobileOrgId()} • Click any marker or staff card to inspect their daily route.`;
+
+    try {
+      const res = await fetch(`/api/mobile-users?orgId=${encodeURIComponent(getActiveMobileOrgId())}`);
+      const data = await res.json();
+      if (data.success && Array.isArray(data.users)) {
+        mobileAppUsersList = data.users;
+        if (!isSilentAuto) renderMobileAppUsersTable();
+      }
+    } catch (_) {}
+
+    const trackedOrLocated = mobileAppUsersList.filter(u =>
+      u.locationTrackingEnabled || (u.lastLocation && typeof u.lastLocation.lat === 'number')
+    );
+    if (sideHeader) {
+      const withFix = trackedOrLocated.filter(u => u.lastLocation && typeof u.lastLocation.lat === 'number').length;
+      sideHeader.textContent = `Tracked Staff (${trackedOrLocated.length}) • ${withFix} With GPS Fix`;
+    }
+
+    const L = window.L;
+    const bounds = [];
+    const markerByDoc = new Map();
+    if (L && mobileLocationMapInstance && mobileLocationMapLayerGroup) {
+      mobileLocationMapLayerGroup.clearLayers();
+      const nowMs = Date.now();
+      trackedOrLocated.forEach(u => {
+        const loc = u.lastLocation;
+        if (!loc || typeof loc.lat !== 'number' || typeof loc.lng !== 'number') return;
+        const updTs = u.locationUpdatedAt || loc.updatedAt;
+        const isFresh = updTs ? (nowMs - new Date(updTs).getTime() <= 15 * 60 * 1000) : false;
+        const color = isFresh ? '#16a34a' : '#d97706';
+        const fpLbl = String(u.fingerprintId || u.docId).slice(-3);
+        const marker = L.marker([loc.lat, loc.lng], { icon: createColoredDotIcon(L, color, fpLbl) });
+        const jsDoc = u.docId.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        marker.bindPopup(`
+          <div style="min-width:190px; font-family:system-ui,sans-serif;">
+            <div style="font-weight:800; color:#0f172a; font-size:0.88rem;">${escapeHtml(u.fullName)}</div>
+            <div style="font-size:0.75rem; color:#64748b;">FP #${escapeHtml(u.fingerprintId || u.docId)} • ${escapeHtml(u.department || 'General')}</div>
+            <div style="margin-top:5px; font-size:0.76rem; color:#1e293b;">
+              <strong>Seen:</strong> ${escapeHtml(formatRelativeLocationAge(updTs) || updTs || '-')}
+            </div>
+            <div style="font-family:monospace; font-size:0.72rem; color:#475569;">
+              ${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}${loc.accuracy ? ` (±${Math.round(loc.accuracy)}m)` : ''}
+            </div>
+            <div style="margin-top:7px;">
+              <button type="button" onclick="openMobileLocationMapModal('${jsDoc}')" style="background:#4f46e5;color:#fff;border:none;border-radius:5px;padding:4px 9px;font-size:0.74rem;font-weight:700;cursor:pointer;">
+                View Daily Route &rarr;
+              </button>
+            </div>
+          </div>
+        `);
+        marker.addTo(mobileLocationMapLayerGroup);
+        markerByDoc.set(u.docId, marker);
+        bounds.push([loc.lat, loc.lng]);
+      });
+
+      if (bounds.length === 1) {
+        mobileLocationMapInstance.setView(bounds[0], 15);
+      } else if (bounds.length > 1 && !isSilentAuto) {
+        mobileLocationMapInstance.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
+      }
+    }
+
+    if (sideList) {
+      if (!trackedOrLocated.length) {
+        sideList.innerHTML = `<div style="text-align:center; color:#94a3b8; padding:26px 12px; font-size:0.83rem;">No users currently have Location Tracking enabled.<br><br>Enable tracking on any user in the table to start receiving live GPS coordinates.</div>`;
+      } else {
+        const nowMs = Date.now();
+        sideList.innerHTML = trackedOrLocated.map(u => {
+          const loc = u.lastLocation;
+          const updTs = u.locationUpdatedAt || loc?.updatedAt;
+          const isFresh = updTs ? (nowMs - new Date(updTs).getTime() <= 15 * 60 * 1000) : false;
+          const jsDoc = u.docId.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          return `
+            <div style="border:1px solid #e2e8f0; border-radius:8px; padding:9px 11px; background:#fff; cursor:pointer; transition:background 0.15s;"
+              onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='#fff'"
+              onclick="focusOrInspectTrackedUser('${jsDoc}')">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <strong style="font-size:0.83rem; color:#0f172a;">${escapeHtml(u.fullName)}</strong>
+                <span style="font-size:0.7rem; font-weight:700; padding:2px 7px; border-radius:999px; background:${loc ? (isFresh ? '#dcfce7' : '#fef3c7') : '#f1f5f9'}; color:${loc ? (isFresh ? '#15803d' : '#b45309') : '#64748b'};">
+                  ${loc ? escapeHtml(formatRelativeLocationAge(updTs)) : 'Waiting GPS'}
+                </span>
+              </div>
+              <div style="font-size:0.73rem; color:#64748b; margin-top:2px;">FP #${escapeHtml(u.fingerprintId || u.docId)} • ${escapeHtml(u.department || 'General')}</div>
+              ${loc ? `<div style="font-family:monospace; font-size:0.72rem; color:#475569; margin-top:3px;">${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+    }
+
+    window.focusOrInspectTrackedUser = (docId) => {
+      const m = markerByDoc.get(docId);
+      if (m && mobileLocationMapInstance) {
+        mobileLocationMapInstance.setView(m.getLatLng(), 16);
+        m.openPopup();
+      } else {
+        openMobileLocationMapModal(docId);
+      }
+    };
+    return;
+  }
+
+  // Single User Daily Route & Live Location View
+  if (wrapDate) wrapDate.style.display = 'inline-flex';
+  const targetDate = currentLocationMapState.date || getLocalYmd();
+
+  try {
+    const res = await fetch(
+      `/api/mobile-users/${encodeURIComponent(targetDocId)}/location-history?orgId=${encodeURIComponent(getActiveMobileOrgId())}&date=${encodeURIComponent(targetDate)}`
+    );
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Failed to load location history');
+
+    const u = data.user || {};
+    const pts = Array.isArray(data.points) ? data.points : [];
+    currentLocationMapState.lastHistoryPoints = pts;
+    currentLocationMapState.lastHistoryUser = u;
+
+    if (titleEl) {
+      titleEl.textContent = `📍 ${u.fullName || targetDocId} (FP #${u.fingerprintId || targetDocId}) — Daily Route`;
+    }
+    if (subEl) {
+      const st = u.locationTrackingEnabled ? 'Tracking ENABLED' : 'Tracking OFF';
+      const perm = u.locationPermissionStatus && u.locationPermissionStatus !== 'unknown'
+        ? ` • Permission: ${u.locationPermissionStatus}`
+        : '';
+      subEl.textContent = `Date: ${data.date} • ${st}${perm} • ${pts.length} route point(s)`;
+    }
+    if (btnCsv) btnCsv.style.display = pts.length > 0 ? 'inline-block' : 'none';
+
+    const latestCoord = pts.length > 0
+      ? pts[pts.length - 1]
+      : (u.lastLocation && typeof u.lastLocation.lat === 'number' ? u.lastLocation : null);
+
+    if (extLink) {
+      if (latestCoord && typeof latestCoord.lat === 'number') {
+        extLink.href = `https://www.google.com/maps?q=${latestCoord.lat},${latestCoord.lng}`;
+        extLink.style.display = 'inline-block';
+      } else {
+        extLink.style.display = 'none';
+      }
+    }
+
+    const L = window.L;
+    const pointMarkers = [];
+    if (L && mobileLocationMapInstance && mobileLocationMapLayerGroup) {
+      mobileLocationMapLayerGroup.clearLayers();
+      const latlngs = [];
+
+      pts.forEach((p, idx) => {
+        if (typeof p.lat !== 'number' || typeof p.lng !== 'number') return;
+        const ll = [p.lat, p.lng];
+        latlngs.push(ll);
+        const isFirst = idx === 0;
+        const isLast = idx === pts.length - 1;
+        let marker;
+        if (isLast) {
+          marker = L.marker(ll, { icon: createColoredDotIcon(L, '#16a34a', '●') });
+          if (p.acc && p.acc > 0) {
+            L.circle(ll, { radius: p.acc, color: '#16a34a', fillColor: '#22c55e', fillOpacity: 0.12, weight: 1 }).addTo(mobileLocationMapLayerGroup);
+          }
+        } else if (isFirst) {
+          marker = L.marker(ll, { icon: createColoredDotIcon(L, '#2563eb', 'S') });
+        } else {
+          marker = L.circleMarker(ll, { radius: 5, color: '#4f46e5', fillColor: '#6366f1', fillOpacity: 0.85, weight: 1.5 });
+        }
+        const timeStr = p.ts ? new Date(p.ts).toLocaleTimeString() : '-';
+        marker.bindPopup(`
+          <div style="font-family:system-ui,sans-serif; font-size:0.78rem;">
+            <strong>#${idx + 1} • ${escapeHtml(timeStr)}</strong> (${escapeHtml(p.src || 'gps')})<br>
+            <span style="font-family:monospace;">${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}</span>
+            ${p.acc ? `<br>Accuracy: ±${Math.round(p.acc)}m` : ''}
+            ${p.spd ? ` • Speed: ${p.spd} m/s` : ''}
+          </div>
+        `);
+        marker.addTo(mobileLocationMapLayerGroup);
+        pointMarkers.push({ idx, marker, ll });
+      });
+
+      if (latlngs.length >= 2) {
+        L.polyline(latlngs, { color: '#4f46e5', weight: 3.5, opacity: 0.82 }).addTo(mobileLocationMapLayerGroup);
+      }
+
+      // If no points logged on this specific date, show lastLocation if available on today
+      if (latlngs.length === 0 && u.lastLocation && typeof u.lastLocation.lat === 'number' && targetDate === getLocalYmd()) {
+        const ll = [u.lastLocation.lat, u.lastLocation.lng];
+        const m = L.marker(ll, { icon: createColoredDotIcon(L, '#16a34a', '●') });
+        m.bindPopup(`<strong>Last Known Position</strong><br>${u.lastLocation.lat.toFixed(6)}, ${u.lastLocation.lng.toFixed(6)}`);
+        m.addTo(mobileLocationMapLayerGroup);
+        latlngs.push(ll);
+      }
+
+      if (latlngs.length === 1 && !isSilentAuto) {
+        mobileLocationMapInstance.setView(latlngs[0], 16);
+      } else if (latlngs.length > 1 && !isSilentAuto) {
+        mobileLocationMapInstance.fitBounds(latlngs, { padding: [32, 32], maxZoom: 17 });
+      }
+    }
+
+    if (sideHeader) {
+      const firstStr = data.firstSeenAt ? new Date(data.firstSeenAt).toLocaleTimeString() : '—';
+      const lastStr = data.lastSeenAt ? new Date(data.lastSeenAt).toLocaleTimeString() : '—';
+      sideHeader.textContent = `${pts.length} Point(s) • First: ${firstStr} • Last: ${lastStr}`;
+    }
+
+    if (sideList) {
+      if (!pts.length) {
+        sideList.innerHTML = `<div style="text-align:center; color:#94a3b8; padding:26px 12px; font-size:0.83rem;">No route points recorded on <strong>${escapeHtml(data.date)}</strong>.</div>`;
+      } else {
+        // Show newest first in timeline
+        sideList.innerHTML = [...pts].map((p, idx) => ({ p, idx })).reverse().map(({ p, idx }) => {
+          const timeStr = p.ts ? new Date(p.ts).toLocaleTimeString() : '-';
+          const badgeBg = p.src === 'background' ? '#ede9fe' : '#dcfce7';
+          const badgeCol = p.src === 'background' ? '#6d28d9' : '#15803d';
+          return `
+            <div style="border:1px solid #e2e8f0; border-radius:7px; padding:8px 10px; background:#fff; cursor:pointer;"
+              onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='#fff'"
+              onclick="focusRouteTimelinePoint(${idx})">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong style="font-size:0.8rem; color:#0f172a;">#${idx + 1} &bull; ${escapeHtml(timeStr)}</strong>
+                <span style="font-size:0.68rem; font-weight:700; padding:1px 6px; border-radius:999px; background:${badgeBg}; color:${badgeCol}; text-transform:uppercase;">
+                  ${escapeHtml(p.src || 'gps')}
+                </span>
+              </div>
+              <div style="font-family:monospace; font-size:0.73rem; color:#475569; margin-top:3px;">
+                ${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}${p.acc ? ` (±${Math.round(p.acc)}m)` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+    }
+
+    window.focusRouteTimelinePoint = (idx) => {
+      const found = pointMarkers.find(x => x.idx === idx);
+      if (found && mobileLocationMapInstance) {
+        mobileLocationMapInstance.setView(found.ll, 17);
+        found.marker.openPopup();
+      }
+    };
+  } catch (err) {
+    if (sideList) {
+      sideList.innerHTML = `<div style="text-align:center; color:#ef4444; padding:24px 12px; font-size:0.83rem;">Error: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+}
+
+function exportCurrentRouteHistoryCsv() {
+  const pts = currentLocationMapState.lastHistoryPoints || [];
+  const u = currentLocationMapState.lastHistoryUser || {};
+  if (!pts.length) {
+    showToast('No route points to export for this date', 'info');
+    return;
+  }
+  const header = ['#', 'Timestamp', 'Employee Name', 'Fingerprint ID', 'Latitude', 'Longitude', 'Accuracy (m)', 'Speed (m/s)', 'Source'];
+  const lines = [header.join(',')];
+  pts.forEach((p, idx) => {
+    const row = [
+      idx + 1,
+      `"${String(p.ts || '').replace(/"/g, '""')}"`,
+      `"${String(u.fullName || '').replace(/"/g, '""')}"`,
+      `"${String(u.fingerprintId || u.docId || '').replace(/"/g, '""')}"`,
+      p.lat,
+      p.lng,
+      p.acc ?? '',
+      p.spd ?? '',
+      `"${String(p.src || 'gps').replace(/"/g, '""')}"`
+    ];
+    lines.push(row.join(','));
+  });
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `Location_Route_FP${u.fingerprintId || u.docId || 'user'}_${currentLocationMapState.date}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+window.toggleMobileUserLocationTracking = toggleMobileUserLocationTracking;
+window.bulkToggleMobileLocationTracking = bulkToggleMobileLocationTracking;
+window.openMobileLocationMapModal = openMobileLocationMapModal;
 
 let isOrgSettingsTabFormInitialized = false;
 
